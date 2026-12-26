@@ -335,6 +335,47 @@ impl Writers {
         }
     }
 
+    /// Adds the blocks that a block reads as `reads` tells, but not at its own samples.
+    fn find_read(
+        &self,
+        (list, start): (&mut Vec<u32>, usize),
+        plane: usize,
+        site: &Site,
+        reads: Reads,
+    ) {
+        let (above, left, corner, luma) = match reads {
+            Reads::Nothing => return,
+            Reads::Around => return self.find_around((list, start), plane, site, true),
+            Reads::Edges { above, left, corner } => (above, left, corner, false),
+            Reads::EdgesAndLuma { above, left } => (above, left, false, true),
+        };
+        let (above, left) = (usize::from(above), usize::from(left));
+        let (x, y) = (site.x / 4, site.y / 4);
+        let mut find = |plane: usize, at, size| {
+            self.find((&mut *list, start), plane, at, size);
+        };
+        let corner = usize::from(corner);
+        if above + corner > 0 {
+            find(plane, (x - corner, y - 1), (corner + above, 1));
+        }
+        if left > 0 {
+            find(plane, (x - 1, y), (1, left));
+        }
+        if luma {
+            // The same area of luma with the block itself. The filters reach three samples
+            // beyond it.
+            let (x, y) = (x << self.ss.0, y << self.ss.1);
+            let (w, h) = ((site.w / 4) << self.ss.0, (site.h / 4) << self.ss.1);
+            if above > 0 {
+                find(0, (x, y - 1), (w, 1));
+            }
+            if left > 0 {
+                find(0, (x - 1, y), (1, h));
+            }
+            find(0, (x, y), (w, h));
+        }
+    }
+
     /// Adds the blocks that a block reads around it to `list`, as in [`Writers::find`].
     /// For steps that use luma, also those in the luma block at the same position.
     fn find_around(
@@ -383,6 +424,12 @@ impl Dependencies {
             lists: Vec::new(),
             around: Vec::new(),
         }
+    }
+
+    /// Lets the next blocks read what a block at `site` needs for its prediction.
+    fn read(&mut self, plane: usize, site: &Site, reads: Reads) {
+        self.around.clear();
+        self.writers.find_read((&mut self.around, 0), plane, site, reads);
     }
 
     /// Lets the next blocks read around a block, see [`Writers::find_around`].
@@ -468,11 +515,7 @@ impl Blocks {
     /// Adds a transform block.
     fn push_tx(&mut self, from: &Reconstruction, tx: &TxBlock, record: u32, reads: Reads) {
         let (site, plane) = (from.site(tx), usize::from(tx.plane));
-        match reads {
-            Reads::Nothing => self.dependencies.read_nothing(),
-            Reads::Plane => self.dependencies.read_around(plane, &site, false),
-            Reads::PlaneAndLuma => self.dependencies.read_around(plane, &site, true),
-        }
+        self.dependencies.read(plane, &site, reads);
         // Only the steps of the same block write to the same samples.
         let is_first = self.last_blended != Some(tx.block);
         self.dependencies.add(plane, (site.x, site.y), (site.w, site.h), is_first);
@@ -595,7 +638,7 @@ impl Blocks {
                     block.map = 1 << 16 | u32::from(sign) << 17 | u32::from(index);
                 }
                 block.map_stride = size.0 as u32 | (size.1 as u32) << 16;
-                self.dependencies.read_around(plane, &site, false);
+                self.dependencies.read(plane, &site, Reads::of(&block, &site));
                 self.push(plane, (site.x, site.y), (site.w, site.h), block);
             }
             Blend::Copy(copy) => {
@@ -653,10 +696,81 @@ impl Blocks {
 #[derive(Clone, Copy)]
 enum Reads {
     Nothing,
-    /// The blocks around it.
-    Plane,
-    /// The blocks around it, and luma at the same position.
-    PlaneAndLuma,
+    /// Units above it from its left side on, units to the left from its top on, and the unit
+    /// above and to the left.
+    Edges {
+        above: u8,
+        left: u8,
+        corner: bool,
+    },
+    /// The same, and luma at the same position with a row above and a column to the left.
+    EdgesAndLuma {
+        above: u8,
+        left: u8,
+    },
+    /// Everything around it, also in luma.
+    Around,
+}
+
+impl Reads {
+    /// What the shader reads for an intra block. It loads more samples than that, but they
+    /// do not change the result. The fewer blocks wait for each other, the more of them the
+    /// device can handle at the same time.
+    fn of(block: &Block, site: &Site) -> Self {
+        let &Site { w, h, .. } = site;
+        let has = |flag: u32| block.info & flag != 0;
+        let kind = block.info >> 8 & 15;
+        // The number of samples of each edge
+        let (mut above, mut left, corner) = match kind {
+            PALETTE => return Self::Nothing,
+            CFL_MULTI => return Self::Around,
+            DC | CFL_EXPLICIT | CFL_DERIVED => (w, h, false),
+            PAETH => (w, h, true),
+            // One more sample at the end of one or both edges
+            SMOOTH => (w + 1, h + 1, false),
+            SMOOTH_V => (w, h + 1, false),
+            SMOOTH_H => (w + 1, h, false),
+            DIP => (w + w / 4, h + h / 4, true),
+            _ => {
+                let angle = block.direction as usize & 0xffff;
+                let line = block.direction as usize >> 16 & 15;
+                // How far a direction leads along an edge. The filters for the samples between
+                // two others and for the edge add two samples each.
+                let reach = |own: usize, other: usize, angle: usize| {
+                    let slope = usize::from(DR_INTRA_DERIVATIVE[angle]);
+                    own + (((other + line) * slope) >> 6) + 4
+                };
+                let (above, left) = match angle {
+                    90 => (w, 0),
+                    180 => (0, h),
+                    ..90 => {
+                        (reach(w, h, angle), if has(IBP) { reach(h, w, 90 - angle) } else { 0 })
+                    }
+                    91..180 => (w, h),
+                    _ => (
+                        if has(IBP) { reach(w, h, angle - 180) } else { 0 },
+                        reach(h, w, 270 - angle),
+                    ),
+                };
+                // The filter for the corner reads the first sample of both.
+                let least = usize::from(has(CORNER));
+                (above.max(least), left.max(least), true)
+            }
+        };
+        // The shader takes the first sample of the other edge for one that is missing.
+        if !site.have_left {
+            (above, left) = (above.max(1), 0);
+        }
+        if !site.have_above {
+            (above, left) = (0, if site.have_left { left.max(1) } else { 0 });
+        }
+        let above = above.min(w + site.above_right).div_ceil(4) as u8;
+        let left = left.min(h + site.below_left).div_ceil(4) as u8;
+        match kind {
+            CFL_EXPLICIT | CFL_DERIVED => Self::EdgesAndLuma { above, left },
+            _ => Self::Edges { above, left, corner: corner && site.have_above && site.have_left },
+        }
+    }
 }
 
 /// What some transform blocks of a band need, without their order.
@@ -709,13 +823,8 @@ impl Piece {
             let block = Block::inter(INTER, tx.plane, (site.x, site.y), (site.w, site.h));
             (block, Reads::Nothing)
         } else {
-            let step = reconstruction.step(tx);
-            let reads = match step {
-                Step::Palette { .. } => Reads::Nothing,
-                Step::Cfl { .. } | Step::CflMulti { .. } => Reads::PlaneAndLuma,
-                Step::Intra(_) => Reads::Plane,
-            };
-            (Block::new(tx.plane, &site, &step, layout), reads)
+            let block = Block::new(tx.plane, &site, &reconstruction.step(tx), layout);
+            (block, Reads::of(&block, &site))
         };
         match reconstruction.residual(tx) {
             None => {}
