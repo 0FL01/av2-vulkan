@@ -23,8 +23,8 @@ const QUEUE_LENGTH: usize = 4;
 /// Most threads that decode frames. Each needs memory for one.
 const MAX_FRAME_THREADS: usize = 48;
 /// More threads, which look for key frames further ahead in the stream. These take much longer
-/// than others, and all later frames wait for them.
-const KEY_FRAME_THREADS: usize = 2;
+/// than others, all later frames wait for them, and a thread keeps its frame until the device has it.
+const KEY_FRAME_THREADS: usize = 4;
 /// How many frames after those that have a thread are searched for key frames.
 const FRAMES_SEARCHED: usize = 32;
 /// Frames whose input is uploaded while they wait for their turn on the device.
