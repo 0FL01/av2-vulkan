@@ -75,7 +75,8 @@ const MAX_QUEUES: usize = 4;
 /// A Vulkan device with its compute queues.
 ///
 /// `AV2_QUEUES` sets how many queues are used, and `AV2_QUEUE_FAMILY` the index of their
-/// family.
+/// family. `AV2_COPY_QUEUE` set to 0 turns the queue that only copies off, and set to 1
+/// replaces a missing one, for tests.
 ///
 /// Set `AV2_VALIDATION=1` to enable the Khronos validation layer; its errors
 /// are printed and counted in [`Context::validation_errors`].
@@ -92,8 +93,12 @@ pub struct Context {
     /// Kept between frames
     pub(crate) writers: crate::predict::WriterPool,
     pub(crate) device: ash::Device,
+    /// Those for shaders, then perhaps one that only copies
     queues: Vec<Queue>,
-    queue_family: u32,
+    /// Number of queues for shaders
+    shader_queues: usize,
+    /// The families of the queues for shaders and copies
+    families: [u32; 2],
     pipelines: Mutex<Pipelines>,
     blocks: Mutex<Blocks>,
     timestamp_bits: u32,
@@ -143,9 +148,15 @@ impl Context {
         let available = families[family as usize].queue_count as usize;
         let count = count.unwrap_or(available.min(MAX_QUEUES)).max(1);
         let priorities = vec![1.0; available.min(count)];
-        let queues = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(family)
-            .queue_priorities(&priorities)];
+        let copy_queue = std::env::var("AV2_COPY_QUEUE").ok();
+        let copy_family = copy_family(&families).filter(|_| copy_queue.as_deref() != Some("0"));
+        let has_copy_queue = copy_family.is_some() || copy_queue.as_deref() == Some("1");
+        let queue_info = |family, priorities| {
+            let info = vk::DeviceQueueCreateInfo::default().queue_family_index(family);
+            info.queue_priorities(priorities)
+        };
+        let mut queues = vec![queue_info(family, &priorities)];
+        queues.extend(copy_family.map(|family| queue_info(family, &[1.0])));
         // Every Vulkan 1.3 device has these features, but they must be enabled.
         let mut features = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
         let mut addresses = vk::PhysicalDeviceVulkan12Features::default()
@@ -165,6 +176,13 @@ impl Context {
         };
         let shared = |i| Arc::new(Mutex::new(unsafe { device.get_device_queue(family, i) }));
         let raw: Vec<_> = (0..priorities.len() as u32).map(shared).collect();
+        let mut used: Vec<_> = raw.iter().cycle().take(count).cloned().collect();
+        if let Some(family) = copy_family {
+            let queue = unsafe { device.get_device_queue(family, 0) };
+            used.push(Arc::new(Mutex::new(queue)));
+        } else if has_copy_queue {
+            used.push(raw[0].clone());
+        }
         let mut context = Self {
             memory: unsafe { instance.get_physical_device_memory_properties(physical) },
             limits: properties.limits,
@@ -177,7 +195,8 @@ impl Context {
             validation_errors,
             device,
             queues: Vec::new(),
-            queue_family: family,
+            shader_queues: count,
+            families: [family, copy_family.unwrap_or(family)],
             pipelines: Mutex::default(),
             blocks: Mutex::default(),
             timestamp_bits: families[family as usize].timestamp_valid_bits,
@@ -193,12 +212,11 @@ impl Context {
             let messenger = unsafe { debug.create_debug_utils_messenger(&info, None)? };
             context.debug = Some((debug, messenger));
         }
-        for i in 0..count {
+        for raw in used {
             let mut kind =
                 vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
             let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
             let timeline = unsafe { context.device.create_semaphore(&info, None)? };
-            let raw = raw[i % raw.len()].clone();
             context.queues.push(Queue { raw, last: Mutex::new(0), timeline });
         }
         Ok(Arc::new(context))
@@ -292,17 +310,24 @@ impl Context {
         };
         let is_pending = |point: &Point| {
             let queue = &self.queues[point.queue];
-            queue.last() == point.number && waiting(queue) > 0
+            let runs_shaders = point.queue < self.shader_queues;
+            runs_shaders && queue.last() == point.number && waiting(queue) > 0
         };
         let pending = after.into_iter().filter(is_pending).last();
         // The first one is for urgent work.
-        let first = usize::from(self.queues.len() > 1);
-        let least = || (first..self.queues.len()).min_by_key(|&i| waiting(&self.queues[i]));
+        let first = usize::from(self.shader_queues > 1);
+        let least = || (first..self.shader_queues).min_by_key(|&i| waiting(&self.queues[i]));
         pending.map(|point| point.queue).or_else(least).unwrap_or(0)
     }
 
     /// The queue for short commands whose result the host waits for.
     pub(crate) const URGENT_QUEUE: usize = 0;
+
+    /// The queue that only copies, for a [`Submission::for_copies`]. Its commands run next to
+    /// those of the other queues.
+    pub(crate) fn copy_queue(&self) -> Option<usize> {
+        (self.queues.len() > self.shader_queues).then_some(self.shader_queues)
+    }
 
     /// Waits until this submission and all before it on its queue are complete.
     pub(crate) fn wait(&self, point: Point) -> Result<()> {
@@ -498,6 +523,15 @@ pub(crate) struct Submission {
 
 impl Submission {
     pub fn new(context: &Arc<Context>) -> Result<Self> {
+        Self::with_family(context, context.families[0], context.timestamp_bits != 0)
+    }
+
+    /// For [`Context::copy_queue`].
+    pub fn for_copies(context: &Arc<Context>) -> Result<Self> {
+        Self::with_family(context, context.families[1], false)
+    }
+
+    fn with_family(context: &Arc<Context>, family: u32, has_timestamps: bool) -> Result<Self> {
         let mut new = Self {
             context: context.clone(),
             pool: vk::CommandPool::null(),
@@ -508,10 +542,10 @@ impl Submission {
         };
         let device = &context.device;
         let info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(context.queue_family)
+            .queue_family_index(family)
             .flags(vk::CommandPoolCreateFlags::TRANSIENT);
         new.pool = unsafe { device.create_command_pool(&info, None)? };
-        if context.timestamp_bits != 0 {
+        if has_timestamps {
             let info = vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::TIMESTAMP)
                 .query_count(TIMESTAMPS as u32);
@@ -694,6 +728,17 @@ fn select_device(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32)> 
     best.map(|(_, physical, family)| (physical, family)).ok_or(too_old.unwrap_or(Error::NoDevice))
 }
 
+/// The family of a queue that can only copy, which works while the others run shaders.
+fn copy_family(families: &[vk::QueueFamilyProperties]) -> Option<u32> {
+    use vk::QueueFlags as Q;
+    let is_usable = |family: &vk::QueueFamilyProperties| {
+        let others = Q::GRAPHICS | Q::COMPUTE | Q::VIDEO_DECODE_KHR | Q::VIDEO_ENCODE_KHR;
+        let flags = family.queue_flags;
+        family.queue_count > 0 && flags.contains(Q::TRANSFER) && !flags.intersects(others)
+    };
+    families.iter().position(is_usable).map(|i| i as u32)
+}
+
 type Access = (vk::PipelineStageFlags2, vk::AccessFlags2);
 
 /// Reads and writes of storage buffers by compute shaders.
@@ -784,7 +829,7 @@ impl<T: Copy> Buffer<T> {
             return Err(Error::Limit("maxStorageBufferRange"));
         }
         let device = &context.device;
-        let info = vk::BufferCreateInfo::default()
+        let mut info = vk::BufferCreateInfo::default()
             .size(size)
             .usage(
                 vk::BufferUsageFlags::STORAGE_BUFFER
@@ -793,6 +838,10 @@ impl<T: Copy> Buffer<T> {
                     | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
             )
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let families = context.families;
+        if families[0] != families[1] && memory_use != MemoryUse::Upload {
+            info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&families);
+        }
         let raw = unsafe { device.create_buffer(&info, None)? };
         // Dropping this on an error path frees what exists; null handles are ignored.
         let mut buffer = Self {

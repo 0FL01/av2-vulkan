@@ -12,12 +12,23 @@ const GROUP_SAMPLES: usize = 1024;
 
 /// Everything for one copy.
 struct Slot {
-    /// The first field, because dropping it waits for the device.
+    /// The first fields, because dropping them waits for the device.
     submission: Submission,
+    /// For the queue that only copies, if there is one
+    copies: Option<Submission>,
     program: Program,
+    /// Samples of 8 bits in device memory
+    packed: Option<Buffer<u8>>,
     bytes: Option<Buffer<u8>>,
     /// The picture that the device may still read.
     source: Option<Arc<Picture>>,
+}
+
+impl Slot {
+    fn wait(&self) -> Result<()> {
+        self.submission.wait()?;
+        self.copies.as_ref().map_or(Ok(()), Submission::wait)
+    }
 }
 
 /// Slots that are not in use.
@@ -66,28 +77,55 @@ impl Downloader {
             Some(slot) => slot,
             None => Slot {
                 submission: Submission::new(context)?,
+                copies: context
+                    .copy_queue()
+                    .map(|_| Submission::for_copies(context))
+                    .transpose()?,
                 program: Program::new(context, 2, 4, &[(shader!("download"), &[])])?,
+                packed: None,
                 bytes: None,
                 source: None,
             },
         };
         slot.submission.reset()?;
+        slot.copies.as_mut().map_or(Ok(()), Submission::reset)?;
         let samples = picture.layouts.last().map_or(0, |plane| plane.offset + plane.len);
         let is_packed = picture.bit_depth <= 8;
-        let size = if is_packed { samples } else { samples * 2 };
+        // Queues that only copy need whole words. The planes contain pairs of samples.
+        let size = (if is_packed { samples } else { samples * 2 }).next_multiple_of(4);
         let bytes = Buffer::reserve(&mut slot.bytes, context, size, MemoryUse::Readback)?.raw;
-        let program = &slot.program;
-        program.set_buffers(&[picture.samples.raw, bytes]);
-        let after = Some(picture.progress.end()?);
-        slot.submission.submit(context.choose_queue(after), after, |commands| {
-            if is_packed {
-                program.bind(commands, 0);
-                program.dispatch_range(commands, 0..samples.div_ceil(GROUP_SAMPLES));
+        let mut after = Some(picture.progress.end()?);
+        // Writing to host memory takes much longer than packing. So the queue that only copies
+        // does it, while the others decode.
+        let mut source = picture.samples.raw;
+        if is_packed {
+            let target = if slot.copies.is_some() {
+                Buffer::reserve(&mut slot.packed, context, size, MemoryUse::Device)?.raw
             } else {
-                context.copy_buffer(commands, picture.samples.raw, bytes, size as u64);
-            }
-            barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
-        })?;
+                bytes
+            };
+            let program = &slot.program;
+            program.set_buffers(&[source, target]);
+            after =
+                Some(slot.submission.submit(context.choose_queue(after), after, |commands| {
+                    program.bind(commands, 0);
+                    program.dispatch_range(commands, 0..samples.div_ceil(GROUP_SAMPLES));
+                    if target == bytes {
+                        barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
+                    }
+                })?);
+            source = target;
+        }
+        if source != bytes {
+            let copy = |commands| {
+                context.copy_buffer(commands, source, bytes, size as u64);
+                barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
+            };
+            match (&mut slot.copies, context.copy_queue()) {
+                (Some(copies), Some(queue)) => copies.submit(queue, after, copy)?,
+                _ => slot.submission.submit(context.choose_queue(after), after, copy)?,
+            };
+        }
         slot.source = Some(picture.clone());
         Ok(HostPicture {
             slot: Some(slot),
@@ -105,7 +143,7 @@ impl HostPicture {
     /// The planes. Waits until the copy is complete.
     pub fn planes(&self) -> Result<Vec<HostPlane<'_>>> {
         let slot = self.slot.as_ref().expect("only drop() removes it");
-        slot.submission.wait()?;
+        slot.wait()?;
         let bytes = if self.bit_depth <= 8 { 1 } else { 2 };
         let count = self.layouts.last().map_or(0, |plane| plane.offset + plane.len) * bytes;
         let all = slot.bytes.as_ref().map_or(Ok(&[][..]), |buffer| buffer.slice(count))?;
@@ -122,7 +160,7 @@ impl Drop for HostPicture {
     fn drop(&mut self) {
         if let Some(mut slot) = self.slot.take() {
             // Usually complete by now. The decoder needs the picture's memory.
-            if slot.submission.wait().is_ok() {
+            if slot.wait().is_ok() {
                 slot.source = None;
                 self.pool.lock().unwrap_or_else(|e| e.into_inner()).push(slot);
             }
