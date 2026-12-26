@@ -7,10 +7,13 @@ use crate::{
 };
 use ash::vk;
 use av2_bitstream::*;
-use av2_decoder::{filters::gdf_tables, Stage, SubPu, SubPus};
+use av2_decoder::{
+    filters::gdf_tables,
+    plan::{self, SubPuArea},
+    Stage, SubPu,
+};
 use av2_dsp::{ccso, deblock, plane::Plane, restoration::Classifier, tables::restoration::*};
 use std::{
-    ops::Range,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -58,6 +61,12 @@ struct FrameInfo {
     gdf: i32,
     gdf_reference: i32,
     gdf_pix_scale: i32,
+    transform_lists: [i32; 2],
+    block_list: i32,
+    part_list: i32,
+    has_parts: i32,
+    across_tiles: i32,
+    tip_part: i32,
     planes: [PlaneInfo; 3],
 }
 
@@ -85,8 +94,21 @@ fn table_data() -> Vec<i32> {
 /// Everything about a frame that the shaders read, except its samples.
 pub(crate) struct FilterInput {
     frame: FrameInfo,
-    units: Vec<u32>,
+    /// After the transform blocks of the frame in the buffer
+    lists: Vec<u32>,
+    counts: ListCounts,
     side: Vec<i32>,
+}
+
+/// Lengths of the lists for shaders/rasterize.comp.
+#[derive(Clone, Copy, Debug, Default)]
+struct ListCounts {
+    /// Of luma and of chroma
+    transforms: [usize; 2],
+    blocks: usize,
+    parts: usize,
+    /// The units of luma and chroma
+    units: usize,
 }
 
 fn pack_filter(filter: &[i8; 18]) -> impl Iterator<Item = i32> + '_ {
@@ -100,9 +122,7 @@ fn pack_filter(filter: &[i8; 18]) -> impl Iterator<Item = i32> + '_ {
 }
 
 impl FilterInput {
-    pub fn new(frame: &CodedFrame, sub_pus: &SubPus, planes: &[PlaneLayout]) -> Self {
-        let units = planes.iter().map(|plane| plane.width / 4 * (plane.height / 4)).sum();
-        let mut units = Vec::with_capacity(units);
+    pub fn new(frame: &CodedFrame, planes: &[PlaneLayout]) -> Self {
         let CodedFrame { sequence: seq, header: h, parsed, .. } = frame;
         let tip = tip_output(h);
         let bit_depth = u32::from(seq.bit_depth);
@@ -180,6 +200,8 @@ impl FilterInput {
         side.extend(classifier.bias.as_flattened());
         let gdf = h.gdf.as_ref().map(|gdf| gdf_tables(h, gdf, bit_depth));
 
+        let units = |plane: &PlaneLayout| plane.width / 4 * (plane.height / 4);
+        let luma_units = units(&planes[0]);
         let mut infos = [PlaneInfo::default(); 3];
         for (i, plane) in planes.iter().enumerate() {
             let (ss_x, ss_y) = if i > 0 { seq.chroma_format.subsampling() } else { (0, 0) };
@@ -188,12 +210,9 @@ impl FilterInput {
             info.stride = plane.stride as i32;
             info.offset = plane.offset as i32;
             info.subsampling = [ss_x as i32, ss_y as i32];
-            info.unit_offset = units.len() as i32;
+            // Both chroma planes have the same units.
+            info.unit_offset = if i > 0 { luma_units as i32 } else { 0 };
             info.unit_stride = (plane.width / 4) as i32;
-            match tip {
-                Some(tip) => tip_units(seq, h, tip, plane, (ss_x, ss_y), &mut units),
-                None => plane_units(frame, sub_pus, i, (ss_x, ss_y), &mut units),
-            }
 
             let lr = &h.lr[i];
             if lr.restoration_type != RestorationType::None {
@@ -231,7 +250,23 @@ impl FilterInput {
                 side.extend(offsets.iter().map(|&v| i32::from(v)));
             }
         }
+        let has_parts = h.inter.as_ref().is_some_and(|inter| inter.allow_df_sub_pu);
+        let mut counts =
+            ListCounts { units: planes.iter().take(2).map(units).sum(), ..ListCounts::default() };
+        let mut lists = Vec::new();
+        if tip.is_none() {
+            counts.transforms = parsed.tx_areas.each_ref().map(Vec::len);
+            (counts.blocks, counts.parts) = add_lists(frame, planes.len() > 1, &mut lists);
+        }
+        let [luma, chroma] = counts.transforms;
+        let block_list = (luma + chroma) * 2;
         let frame = FrameInfo {
+            transform_lists: [0, luma as i32 * 2],
+            block_list: block_list as i32,
+            part_list: (block_list + counts.blocks * BLOCK_WORDS) as i32,
+            has_parts: has_parts.into(),
+            across_tiles: (!seq.disable_loopfilters_across_tiles).into(),
+            tip_part: tip.map_or(0, |tip| tip_part(seq, tip)),
             bit_depth: bit_depth as i32,
             mi_rows: mi_rows as i32,
             mi_cols: mi_cols as i32,
@@ -248,7 +283,7 @@ impl FilterInput {
             gdf_pix_scale: h.gdf.as_ref().map_or(0, |g| g.pix_scale),
             planes: infos,
         };
-        Self { frame, units, side }
+        Self { frame, lists, counts, side }
     }
 }
 
@@ -257,329 +292,76 @@ fn tip_output(h: &FrameHeader) -> Option<&TipParams> {
     h.inter.as_ref().map(|inter| &inter.tip).filter(|tip| tip.mode == TipFrameMode::AsOutput)
 }
 
-/// Like [`UnitPlane`] for the deblocking filter for TIP process, section 7.16.
-fn tip_units(
-    seq: &SequenceHeader,
-    h: &FrameHeader,
-    tip: &TipParams,
-    plane: &PlaneLayout,
-    (ss_x, ss_y): (u32, u32),
-    units: &mut Vec<u32>,
-) {
+/// The size of the parts of a frame that is only made of the motion field, for the deblocking
+/// filter for TIP process, section 7.16. In 4x4 luma units.
+fn tip_part(seq: &SequenceHeader, tip: &TipParams) -> i32 {
     let fine = seq.enable_tip_refinemv && tip.interp_filter == interp_filter::SHARP;
-    let part = if fine { 2 } else { 4 };
-    let starts = |starts: &[u32], count: usize, ss: u32| -> Vec<bool> {
-        let is_start = |at: usize| starts.iter().any(|&s| (s as usize) << h.tiles.sb_shift == at);
-        (0..count).map(|at| is_start(at << ss)).collect()
-    };
-    let (rows, cols) = (plane.height / 4, plane.width / 4);
-    let tile_cols = starts(&h.tiles.col_starts, cols, ss_x);
-    let tile_rows = starts(&h.tiles.row_starts, rows, ss_y);
-    let across_tiles = !seq.disable_loopfilters_across_tiles;
-    let edge = |at: usize, ss: u32, tile_edge: bool| {
-        at > 0 && (at << ss).is_multiple_of(part) && (across_tiles || !tile_edge)
-    };
-    let sizes = (part.ilog2() - ss_x) << 3 | (part.ilog2() - ss_y) << 6;
-    for row in 0..rows {
-        let top = u32::from(edge(row, ss_y, tile_rows[row])) << 1;
-        units.extend((0..cols).map(|col| {
-            let left = u32::from(edge(col, ss_x, tile_cols[col]));
-            left | top | u32::from(tile_cols[col]) << 2 | sizes
-        }));
+    if fine {
+        2
+    } else {
+        4
     }
 }
 
-/// What the deblocking filter needs to know about a block.
-#[derive(Clone, Copy, Default)]
-struct BlockEdges {
-    /// The bits of the block in each word, and those below.
-    word: u32,
-    /// The whole block
-    size: SubPu,
-}
+/// Only the edges of the block itself are filtered. This and the next are the constants in
+/// shaders/units.glsl.
+const BLOCK_SKIP: u32 = 1 << 30;
+/// The left and top edges are not filtered at all: in copies of a reference.
+const BLOCK_INACTIVE: u32 = 1 << 31;
+/// Words of a block and of a [`SubPuArea`] in the lists.
+const BLOCK_WORDS: usize = 4;
+const PART_WORDS: usize = 5;
 
-impl BlockEdges {
-    /// Only the edges of the block itself are filtered.
-    const SKIP: u32 = 1 << 30;
-    /// The left and top edges are not filtered at all: in copies of a reference.
-    const INACTIVE: u32 = 1 << 31;
-}
-
-/// A row of units of one plane. The first entry repeats the first unit, so that it has no
-/// left edge.
-#[derive(Clone)]
-struct UnitRow {
-    transforms: Vec<TxInfo>,
-    /// The part of a block, or the whole block.
-    sub_pus: Vec<SubPu>,
-    blocks: Vec<u32>,
-    /// Copied from the blocks
-    words: Vec<u32>,
-    sizes: Vec<SubPu>,
-}
-
-impl UnitRow {
-    fn new(cols: usize) -> Self {
-        Self {
-            transforms: vec![TxInfo::default(); cols + 1],
-            sub_pus: vec![SubPu::default(); cols + 1],
-            blocks: vec![0; cols + 1],
-            words: vec![0; cols + 1],
-            sizes: vec![SubPu::default(); cols + 1],
-        }
-    }
-
-    fn repeat_first(&mut self) {
-        self.transforms[0] = self.transforms[1];
-        self.sub_pus[0] = self.sub_pus[1];
-        self.blocks[0] = self.blocks[1];
-    }
-
-    /// Copies what [`write_units`] needs of the row above.
-    fn copy_from(&mut self, other: &Self, range: Range<usize>) {
-        self.transforms[range.clone()].copy_from_slice(&other.transforms[range.clone()]);
-        self.sub_pus[range.clone()].copy_from_slice(&other.sub_pus[range.clone()]);
-        self.blocks[range.clone()].copy_from_slice(&other.blocks[range]);
-    }
-}
-
-/// A unit with the one on the other side of its edge.
-struct UnitPair {
-    transforms: [TxInfo; 2],
-    sub_pus: [SubPu; 2],
-    /// Whether these are different blocks.
-    block_edge: bool,
-    skip: bool,
-}
-
-impl UnitPair {
-    /// The bits for the edge between two units, without the shifts for the direction:
-    /// whether there is one, log2 of the size minus 2, whether it is weak. `length`
-    /// selects the width or the height.
-    ///
-    /// There are no branches, so that the compiler can do this for several units at once.
-    #[inline(always)]
-    fn edge(&self, length: impl Fn((u32, u32)) -> u32) -> [u32; 3] {
-        let Self { transforms: [tx_q, tx_p], sub_pus: [sub_q, sub_p], block_edge, skip } = *self;
-        let tx_edge = tx_q.position() != tx_p.position();
-        let sub_edge = sub_q.position() != sub_p.position();
-        // filt_max_size(): the part of a block limits the size of the transform.
-        let limit = |tx: u32, sub_pu: u32| {
-            let inside = !tx_edge & ((tx == 3) | ((tx == 4) & (sub_pu == 4)));
-            let limited = if inside { tx.wrapping_sub(1) } else { sub_pu };
-            let is_inside = tx < sub_pu;
-            (if is_inside | !sub_edge { tx } else { limited }, sub_edge & !is_inside)
-        };
-        let (size_q, is_edge) = limit(length(tx_q.log2_dims()), length(sub_q.log2_dims()));
-        let (size_p, _) = limit(length(tx_p.log2_dims()), length(sub_p.log2_dims()));
-        let on = (tx_edge & (block_edge | !skip)) | (is_edge & !block_edge);
-        let on = u32::from(on);
-        [on, on * size_q.min(size_p).wrapping_sub(2), on & u32::from(!tx_edge)]
-    }
-}
-
-/// Writes the words of some units of a row, from the column `first` on. `columns` has the bits
-/// that depend on the column, and those that stay, like `top_mask`.
-fn write_units(
-    units: &mut [u32],
-    own: &UnitRow,
-    above: &UnitRow,
-    columns: &[[u32; 2]],
-    first: usize,
-    top_mask: u32,
-) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        #[target_feature(enable = "avx2")]
-        fn with_avx2(
-            units: &mut [u32],
-            [own, above]: [&UnitRow; 2],
-            columns: &[[u32; 2]],
-            first: usize,
-            top_mask: u32,
-        ) {
-            write_units_portable(units, own, above, columns, first, top_mask);
-        }
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: the processor has the feature.
-            return unsafe { with_avx2(units, [own, above], columns, first, top_mask) };
-        }
-    }
-    write_units_portable(units, own, above, columns, first, top_mask);
-}
-
-#[inline(always)]
-fn write_units_portable(
-    units: &mut [u32],
-    own: &UnitRow,
-    above: &UnitRow,
-    columns: &[[u32; 2]],
-    first: usize,
-    top_mask: u32,
-) {
-    // Slices of the same length, so that the loop needs no checks.
-    let (cols, n) = (units.len(), units.len() + 1);
-    let UnitRow { transforms, sub_pus, blocks, words, .. } = own;
-    let (transforms, sub_pus) = (&transforms[first..][..n], &sub_pus[first..][..n]);
-    let (blocks, words) = (&blocks[first..][..n], &words[first..][..n]);
-    let above_transforms = &above.transforms[first..][..n];
-    let (above_sub_pus, above_blocks) = (&above.sub_pus[first..][..n], &above.blocks[first..][..n]);
-    let (units, columns) = (&mut units[..cols], &columns[first..][..cols]);
-    for at in 1..n {
-        let word = words[at];
-        let skip = word & BlockEdges::SKIP != 0;
-        let left = UnitPair {
-            transforms: [transforms[at], transforms[at - 1]],
-            sub_pus: [sub_pus[at], sub_pus[at - 1]],
-            block_edge: blocks[at] != blocks[at - 1],
-            skip,
-        };
-        let top = UnitPair {
-            transforms: [transforms[at], above_transforms[at]],
-            sub_pus: [sub_pus[at], above_sub_pus[at]],
-            block_edge: blocks[at] != above_blocks[at],
-            skip,
-        };
-        let ([on, size, weak], [top_on, top_size, top_weak]) =
-            (left.edge(|(w, _)| w), top.edge(|(_, h)| h));
-        let edges = on | size << 3 | weak << 11;
-        let edges = edges | top_on << 1 | top_size << 6 | top_weak << 12;
-        let edges = if word & BlockEdges::INACTIVE != 0 { 0 } else { edges };
-        let [tile, mask] = columns[at - 1];
-        units[at - 1] = word & !(BlockEdges::SKIP | BlockEdges::INACTIVE)
-            | u32::from(transforms[at].skip()) << 10
-            | tile
-            | edges & mask & top_mask;
-    }
-}
-
-/// Adds the words for the 4x4 units of a plane. The bits are those of the constants in
-/// shaders/filters.glsl, with log2 of the filter size for the left and the top edge minus 2
-/// from bits 3 and 6, and the quantizer index from bit 16.
-fn plane_units(
-    frame: &CodedFrame,
-    sub_pus: &SubPus,
-    plane: usize,
-    (ss_x, ss_y): (u32, u32),
-    units: &mut Vec<u32>,
-) {
+/// Adds the blocks of a frame and the areas with smaller parts, and returns how many there are
+/// of each. An entry starts with the rectangle in units of the plane and the plane.
+fn add_lists(frame: &CodedFrame, has_chroma: bool, lists: &mut Vec<u32>) -> (usize, usize) {
     let CodedFrame { sequence: seq, header: h, parsed, .. } = frame;
-    let blocks: Vec<_> = parsed
-        .blocks
-        .iter()
-        .map(|b| {
-            let qindex = h.qindex(b.segment_id.into(), Some(b.q_index.into()));
-            let (row, col, size) = if plane > 0 {
-                (b.chroma_mi_row, b.chroma_mi_col, b.chroma_mi_size)
-            } else {
-                (b.mi_row, b.mi_col, b.size)
-            };
-            let mut word = u32::from(b.lossless) << 9 | (qindex as u32) << 16;
-            if b.skip && b.is_inter && b.has_luma {
-                word |= BlockEdges::SKIP;
-            }
-            if !parsed.active.at(usize::from(b.mi_row) / 16, usize::from(b.mi_col) / 16) {
-                word |= BlockEdges::INACTIVE;
-            }
+    let ss = seq.chroma_format.subsampling();
+    // Units of chroma belong to the block of their first unit of luma.
+    let rectangle = |is_chroma: bool, (row, col): (usize, usize), (rows, cols): (usize, usize)| {
+        let (ss_x, ss_y) = if is_chroma { ss } else { (0, 0) };
+        let unit = |v: usize, ss: u32| ((v + (1 << ss) - 1) >> ss) as u32;
+        let (x, y) = (unit(col, ss_x), unit(row, ss_y));
+        let (w, h) = (unit(col + cols, ss_x) - x, unit(row + rows, ss_y) - y);
+        [x | y << 16, w | h << 8 | u32::from(is_chroma) << 16]
+    };
+    lists.reserve(parsed.blocks.len() * 2 * BLOCK_WORDS);
+    for b in &parsed.blocks {
+        let qindex = h.qindex(b.segment_id.into(), Some(b.q_index.into()));
+        let mut word = u32::from(b.lossless) << 9 | (qindex as u32) << 16;
+        if b.skip && b.is_inter && b.has_luma {
+            word |= BLOCK_SKIP;
+        }
+        if !parsed.active.at(usize::from(b.mi_row) / 16, usize::from(b.mi_col) / 16) {
+            word |= BLOCK_INACTIVE;
+        }
+        let luma = (false, b.mi_row, b.mi_col, b.size);
+        let chroma = (true, b.chroma_mi_row, b.chroma_mi_col, b.chroma_mi_size);
+        let trees = [(b.has_luma, luma), (b.has_chroma && has_chroma, chroma)];
+        for (_, (is_chroma, row, col, size)) in trees.into_iter().filter(|(exists, _)| *exists) {
+            let at = (row.into(), col.into());
+            let [first, second] = rectangle(is_chroma, at, (size.h4(), size.w4()));
+            // The low 7 bits of each coordinate, around the bit for lossless blocks.
+            let position = (u32::from(row) & 0x7f) | (u32::from(col) & 0x7f) << 7;
+            let position = position & 0x1ff | (position >> 9) << 10;
             // Max_Tx_Size_Rect
             let size = (size.width().min(64), size.height().min(64));
-            BlockEdges { word, size: SubPu::new((row.into(), col.into()), size) }
-        })
-        .collect();
-    let across_tiles = !seq.disable_loopfilters_across_tiles;
-    let (rows, cols) = (h.mi_rows as usize >> ss_y, h.mi_cols as usize >> ss_x);
-    let columns: Vec<[u32; 2]> = (0..cols)
-        .map(|col| {
-            let tile_edge = is_tile_start(h, &h.tiles.col_starts, col << ss_x);
-            let filtered = across_tiles || !tile_edge;
-            [u32::from(tile_edge) << 2, if filtered { !0 } else { !LEFT_EDGE }]
-        })
-        .collect();
-
-    let block_map = &parsed.block_map[usize::from(plane > 0)];
-    let tx_map = &parsed.tx_map[plane];
-    let filters_sub_pus = h.inter.as_ref().is_some_and(|inter| inter.allow_df_sub_pu);
-    let sub_pus = sub_pus.as_ref().filter(|_| filters_sub_pus);
-    let sub_pus = sub_pus.map(|sub_pus| &sub_pus[usize::from(plane > 0)]);
-    // Reads some columns. Entry 0 of each vector repeats that of column 0.
-    let read = |row: usize, cols: Range<usize>, to: &mut UnitRow| {
-        let to_cols = cols.start + 1..cols.end + 1;
-        to.transforms[to_cols.clone()].copy_from_slice(&tx_map.row(row)[cols.clone()]);
-        let (block_row, words) = (block_map.row(row << ss_y), &mut to.words[to_cols.clone()]);
-        let (own_blocks, sizes) = (&mut to.blocks[to_cols.clone()], &mut to.sizes[to_cols.clone()]);
-        for (i, col) in cols.clone().enumerate() {
-            let index = block_row[col << ss_x];
-            let block = &blocks[index as usize];
-            (own_blocks[i], words[i], sizes[i]) = (index, block.word, block.size);
-        }
-        if filters_sub_pus {
-            let own = &mut to.sub_pus[to_cols];
-            own.copy_from_slice(sizes);
-            if let Some(sub_pus) = sub_pus {
-                let sub_pus = sub_pus.row(row << ss_y);
-                for (own, col) in own.iter_mut().zip(cols.clone()) {
-                    let part = sub_pus[col << ss_x];
-                    *own = if part.is_none() { *own } else { part };
-                }
-            }
-        }
-        if cols.start == 0 {
-            to.repeat_first();
-        }
-    };
-    // Whether some columns are the same as in the row above, also in the column before them.
-    let is_repeated = |row: usize, cols: Range<usize>| {
-        let cols = cols.start.saturating_sub(1)..cols.end;
-        let luma_cols = cols.start << ss_x..cols.end << ss_x;
-        let [luma_row, luma_above] = [row << ss_y, (row - 1) << ss_y];
-        tx_map.row(row)[cols.clone()] == tx_map.row(row - 1)[cols]
-            && block_map.row(luma_row)[luma_cols.clone()]
-                == block_map.row(luma_above)[luma_cols.clone()]
-            && sub_pus.is_none_or(|sub_pus| {
-                sub_pus.row(luma_row)[luma_cols.clone()] == sub_pus.row(luma_above)[luma_cols]
-            })
-    };
-    let mut own = UnitRow::new(cols);
-    read(0, 0..cols, &mut own);
-    let mut above = own.clone();
-    let offset = units.len();
-    units.resize(offset + rows * cols, 0);
-    let units = &mut units[offset..];
-    for row in 0..rows {
-        let (earlier, units) = units.split_at_mut(row * cols);
-        let is_start = is_tile_start(h, &h.tiles.row_starts, row << ss_y);
-        let has_top = row > 0 && (across_tiles || !is_start);
-        let top_mask = if has_top { !0 } else { !TOP_EDGE };
-        for start in (0..cols).step_by(UNITS_AT_ONCE) {
-            let part = start..cols.min(start + UNITS_AT_ONCE);
-            let units = &mut units[part.clone()];
-            if row > 0 && is_repeated(row, part.clone()) {
-                // Then there are no edges between the rows.
-                let earlier = &earlier[(row - 1) * cols..][part];
-                units.iter_mut().zip(earlier).for_each(|(unit, &above)| *unit = above & !TOP_BITS);
-                continue;
-            }
-            if row > 0 {
-                above.copy_from(&own, part.start + 1..part.end + 1);
-                read(row, part.clone(), &mut own);
-            }
-            write_units(units, &own, &above, &columns, part.start, top_mask);
+            lists.extend([first, second, word | position, SubPu::new(at, size).bits()]);
         }
     }
+    let blocks = lists.len() / BLOCK_WORDS;
+    let areas = plan::sub_pu_areas(frame);
+    let parts = areas.iter().filter(|area| has_chroma || !area.is_chroma).map(|area| {
+        let SubPuArea { is_chroma, at, size, step, part } = *area;
+        let [first, second] = rectangle(is_chroma, at, size);
+        let steps = step.1.ilog2() | step.0.ilog2() << 8;
+        let size = SubPu::new((0, 0), part).bits();
+        [first, second, at.1 as u32 | (at.0 as u32) << 16, steps, size]
+    });
+    let end = lists.len();
+    lists.extend(parts.flatten());
+    (blocks, (lists.len() - end) / PART_WORDS)
 }
-
-/// Units in a row that are handled together: most have the same blocks and transforms as those
-/// above them.
-const UNITS_AT_ONCE: usize = 16;
-
-fn is_tile_start(h: &FrameHeader, starts: &[u32], at: usize) -> bool {
-    starts.iter().any(|&s| (s as usize) << h.tiles.sb_shift == at)
-}
-
-const LEFT_EDGE: u32 = 1;
-const TOP_EDGE: u32 = 2;
-/// Everything about the top edge
-const TOP_BITS: u32 = TOP_EDGE | 7 << 6 | 1 << 12;
 
 // Indices of the shaders in the program.
 const DEBLOCKING: usize = 0;
@@ -587,6 +369,9 @@ const CDEF: usize = 1;
 const CCSO: usize = 2;
 /// The first of those in [`RESTORATION_CONSTANTS`].
 const RESTORATION: usize = 3;
+/// Transform blocks, blocks, and parts.
+const RASTERIZE: usize = RESTORATION + RESTORATION_CONSTANTS.len();
+const UNITS: usize = RASTERIZE + 3;
 
 /// Specialization constants: chroma, with GDF, [`FilterPass::same_region`].
 const RESTORATION_CONSTANTS: [[u32; 3]; 6] =
@@ -607,7 +392,7 @@ pub struct FilterTimes {
     pub gpu: Option<[Duration; 5]>,
 }
 
-const BINDINGS: usize = 7;
+const BINDINGS: usize = 9;
 
 /// How many luma rows before the end of the reconstructed ones the filters stop. The blocks
 /// of the next band need the last rows without deblocking. A cell of 64 rows is more than
@@ -645,7 +430,11 @@ pub struct FilterPass {
     tables: Buffer<i32>,
     // Kept between runs, because allocating is slow.
     frame: Buffer<FrameInfo>,
+    lists: Option<Buffer<u32>>,
+    /// What shaders/rasterize.comp and shaders/units.comp make from the lists.
+    raw_units: Option<Buffer<[u32; 4]>>,
     units: Option<Buffer<u32>>,
+    counts: ListCounts,
     side: Option<Buffer<i32>>,
     /// CurrFrame, CdefFrame and LrFrame.
     samples: [Option<Buffer<u16>>; 3],
@@ -674,12 +463,19 @@ impl FilterPass {
         for constants in RESTORATION_CONSTANTS {
             program.add(shader!("restoration"), &constants)?;
         }
+        for kind in 0..3 {
+            program.add(shader!("rasterize"), &[kind])?;
+        }
+        program.add(shader!("units"), &[])?;
         Ok(Self {
             program,
             tables: Buffer::from_slice(context, &table_data())?,
             frame: Buffer::new(context, 1, MemoryUse::Upload)?,
             context: context.clone(),
+            lists: None,
+            raw_units: None,
             units: None,
+            counts: ListCounts::default(),
             side: None,
             samples: [None, None, None],
             raw_samples: [vk::Buffer::null(); 3],
@@ -724,19 +520,32 @@ impl FilterPass {
         Ok(())
     }
 
-    /// Uploads everything but the samples, after [`FilterPass::reserve`].
-    pub(crate) fn prepare(&mut self, input: &FilterInput) -> Result<()> {
-        let FilterInput { frame, units, side } = input;
+    /// Uploads everything but the samples, after [`FilterPass::reserve`]. `input` belongs to the
+    /// frame.
+    pub(crate) fn prepare(&mut self, coded: &CodedFrame, input: &FilterInput) -> Result<()> {
+        let FilterInput { frame, lists, counts, side } = input;
+        self.counts = *counts;
         let (context, upload) = (&self.context, MemoryUse::Upload);
         self.frame.write(0, &[*frame]);
-        let buffer = Buffer::reserve(&mut self.units, context, units.len(), upload)?;
-        buffer.write(0, units);
-        let units = buffer.raw;
+        let transforms = &coded.parsed.tx_areas;
+        let transforms = transforms.iter().zip(counts.transforms).map(|(list, n)| &list[..n]);
+        let first = counts.transforms.iter().sum::<usize>() * 2;
+        let buffer = Buffer::reserve(&mut self.lists, context, first + lists.len(), upload)?;
+        let mut at = 0;
+        for list in transforms.map(<[_]>::as_flattened).chain([lists.as_slice()]) {
+            buffer.write(at, list);
+            at += list.len();
+        }
+        let lists = buffer.raw;
+        let device = MemoryUse::Device;
+        let raw = Buffer::reserve(&mut self.raw_units, context, counts.units, device)?.raw;
+        let units = Buffer::reserve(&mut self.units, context, counts.units, device)?.raw;
         let buffer = Buffer::reserve(&mut self.side, context, side.len(), upload)?;
         buffer.write(0, side);
         let side = buffer.raw;
         let [a, b, c] = self.raw_samples;
-        self.program.set_buffers(&[self.frame.raw, units, a, b, c, side, self.tables.raw]);
+        let tables = self.tables.raw;
+        self.program.set_buffers(&[self.frame.raw, units, a, b, c, side, tables, lists, raw]);
         Ok(())
     }
 
@@ -811,6 +620,9 @@ impl FilterPass {
             context.copy_ranges(commands, from, to, ranges);
         };
 
+        if band == 0 {
+            self.record_units(commands);
+        }
         let tip = tip_output(h);
         let deblock = tip.map_or(h.deblock[0] || h.deblock[1], |tip| tip.deblock);
         if last >= Stage::Deblocking && deblock {
@@ -866,23 +678,44 @@ impl FilterPass {
         write_timestamp(3);
     }
 
+    /// Records the shaders that make the words of all 4x4 units from the lists.
+    fn record_units(&self, commands: Commands) {
+        let wait = || barrier(&self.context.device, commands, SHADER_ACCESS, SHADER_ACCESS);
+        let ListCounts { transforms, blocks, parts, .. } = self.counts;
+        let rasterize = |kind: usize, plane: usize, count: usize| {
+            if count > 0 {
+                self.program.bind(commands, RASTERIZE + kind);
+                self.program.push(commands, 1, &[plane as i32]);
+                self.program.dispatch_range(commands, 0..count);
+            }
+        };
+        rasterize(0, 0, transforms[0]);
+        rasterize(0, 1, transforms[1]);
+        rasterize(1, 0, blocks);
+        wait();
+        if parts > 0 {
+            rasterize(2, 0, parts);
+            wait();
+        }
+        self.program.bind(commands, UNITS);
+        for (i, plane) in self.layouts.iter().take(2).enumerate() {
+            self.program.push(commands, 0, &[i as i32, 0]);
+            self.program.dispatch(commands, (plane.width.div_ceil(32), plane.height.div_ceil(32)));
+        }
+        wait();
+    }
+
     /// Filters the reconstructed `planes` in place up to and including the stage
     /// `last`, and waits for the result.
-    pub fn run(
-        &mut self,
-        frame: &CodedFrame,
-        sub_pus: &SubPus,
-        planes: &mut [Plane],
-        last: Stage,
-    ) -> Result<()> {
+    pub fn run(&mut self, frame: &CodedFrame, planes: &mut [Plane], last: Stage) -> Result<()> {
         let layouts = PlaneLayout::of(planes);
         let mut times = FilterTimes::default();
         let start = Instant::now();
-        let input = FilterInput::new(frame, sub_pus, &layouts);
+        let input = FilterInput::new(frame, &layouts);
         times.prepare = start.elapsed();
         let start = Instant::now();
         self.reserve(frame, &layouts, MemoryUse::Upload)?;
-        self.prepare(&input)?;
+        self.prepare(frame, &input)?;
         let context = self.context.clone();
         let count = self.sample_count();
         let result = Buffer::reserve(&mut self.result, &context, count, MemoryUse::Readback)?.raw;

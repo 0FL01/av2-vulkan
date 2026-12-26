@@ -12,6 +12,8 @@ pub struct Filters<'a> {
     pub h: &'a FrameHeader,
     pub parsed: &'a ParsedFrame,
     pub sub_pus: &'a SubPus,
+    /// Those of luma and of chroma
+    pub tx_maps: [Grid<TxInfo>; 2],
 }
 
 impl Filters<'_> {
@@ -147,7 +149,7 @@ impl Filters<'_> {
         }
         let (previous_row, previous_col) =
             if vertical { (row, col - (1 << ss_x)) } else { (row - (1 << ss_y), col) };
-        let info = |row: usize, col: usize| self.parsed.tx_map[plane].at(row >> ss_y, col >> ss_x);
+        let info = |row: usize, col: usize| self.tx_maps[plane.min(1)].at(row >> ss_y, col >> ss_x);
         let (q, p) = (info(row, col), info(previous_row, previous_col));
         let tx_edge = q.position() != p.position();
         let sub_pus = self.h.inter.as_ref().is_some_and(|i| i.allow_df_sub_pu);
@@ -542,7 +544,7 @@ impl Stripe<'_> {
                     let last = end_y.min(self.start + 63).min(tile_rows.end as isize * 4 - 1);
                     classifier.class(&source, position, block_end, |x, y| {
                         let (x, y) = (x.clamp(block, block_end), y.clamp(first, last));
-                        parsed.tx_map[0].at(y as usize / 4, x as usize / 4).skip()
+                        self.filters.tx_maps[0].at(y as usize / 4, x as usize / 4).skip()
                     })
                 };
                 let mut write = |f: &dyn Fn((isize, isize)) -> u16| {

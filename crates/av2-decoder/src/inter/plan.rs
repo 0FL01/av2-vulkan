@@ -122,30 +122,65 @@ const PART: usize = 16;
 /// The sizes of the parts that the deblocking filter needs. They do not depend on motion
 /// vectors.
 pub fn sub_pus(frame: &CodedFrame) -> SubPus {
-    let motion = FrameMotion::default();
-    let header = frame.header.inter.as_ref().filter(|header| header.allow_df_sub_pu)?;
-    let mut predictor = InterPredictor::new(frame, header, &motion, &[]);
-    if predictor.is_tip_output() {
+    let areas = sub_pu_areas(frame);
+    if areas.is_empty() {
         return None;
+    }
+    let (rows, cols) = (frame.header.mi_rows as usize, frame.header.mi_cols as usize);
+    let mut sub_pus = [(); 2].map(|()| Grid::new(rows, cols, SubPu::default()));
+    for SubPuArea { is_chroma, at, size, step, part } in areas {
+        for row in (at.0..at.0 + size.0).step_by(step.0) {
+            for col in (at.1..at.1 + size.1).step_by(step.1) {
+                let end = ((at.0 + size.0).min(row + step.0), (at.1 + size.1).min(col + step.1));
+                let size = (end.0 - row, end.1 - col);
+                let sub_pu = SubPu::new((row, col), part);
+                sub_pus[usize::from(is_chroma)].fill((row, col), size, sub_pu);
+            }
+        }
+    }
+    Some(sub_pus)
+}
+
+/// The part of a block in the frame when it is predicted in smaller parts, which have edges for
+/// the deblocking filter. Rows come before columns, in 4x4 luma units.
+#[derive(Clone, Copy, Debug)]
+pub struct SubPuArea {
+    pub is_chroma: bool,
+    pub at: (usize, usize),
+    pub size: (usize, usize),
+    /// The size of the parts, which start at `at`
+    pub step: (usize, usize),
+    /// The same as width and height in samples of the plane.
+    pub part: (usize, usize),
+}
+
+/// What [`sub_pus`] returns, as a list.
+pub fn sub_pu_areas(frame: &CodedFrame) -> Vec<SubPuArea> {
+    let motion = FrameMotion::default();
+    let mut areas = Vec::new();
+    let header = frame.header.inter.as_ref().filter(|header| header.allow_df_sub_pu);
+    let Some(header) = header else { return areas };
+    let predictor = InterPredictor::new(frame, header, &motion, &[]);
+    if predictor.is_tip_output() {
+        return areas;
     }
     let blocks = &frame.parsed.blocks;
     for (index, b) in blocks.iter().enumerate() {
-        predictor.start_block(b);
         if !b.is_inter || b.inter.intrabc.is_some() {
             continue;
         }
         let (planes, shares_chroma) = predictor.planes_of(b);
-        predictor.plan_sub_pus(&predictor.outline(index), planes);
+        predictor.plan_sub_pus(&predictor.outline(index), planes, &mut areas);
         if shares_chroma {
             let (row, col) = (usize::from(b.chroma_mi_row), usize::from(b.chroma_mi_col));
             for part in predictor.chroma_parts(row, col, b.chroma_mi_size) {
                 let mut unit = predictor.outline(part);
                 unit.simplify();
-                predictor.plan_sub_pus(&unit, CHROMA);
+                predictor.plan_sub_pus(&unit, CHROMA, &mut areas);
             }
         }
     }
-    predictor.sub_pus
+    areas
 }
 
 /// The steps of some blocks, given by their indices in decoding order, that follow the
@@ -430,7 +465,7 @@ impl InterPredictor<'_> {
 
     /// Stores the sizes of the parts for which predict_subblock() is called, see
     /// `predict_part`.
-    fn plan_sub_pus(&mut self, unit: &Unit, planes: u32) {
+    fn plan_sub_pus(&self, unit: &Unit, planes: u32, areas: &mut Vec<SubPuArea>) {
         if !self.header.allow_df_sub_pu || !(unit.flow || unit.tip || unit.refine) {
             return;
         }
@@ -454,17 +489,13 @@ impl InterPredictor<'_> {
             if (w << ss_x, h << ss_y) == unit.size {
                 continue;
             }
-            let (step_rows, step_cols) = (h << ss_y >> 2, w << ss_x >> 2);
-            let new = || std::array::from_fn(|_| Grid::new(rows, cols, SubPu::default()));
-            let sub_pus = &mut self.sub_pus.get_or_insert_with(new)[plane];
-            for top in (row..rows.min(row + unit.size.1 / 4)).step_by(step_rows) {
-                for r in top..rows.min(top + step_rows) {
-                    let parts = sub_pus.row_mut(r)[col..][..end].chunks_mut(step_cols);
-                    for (left, part) in (col..).step_by(step_cols).zip(parts) {
-                        part.fill(SubPu::new((top, left), (w, h)));
-                    }
-                }
-            }
+            areas.push(SubPuArea {
+                is_chroma: plane > 0,
+                at: (row, col),
+                size: ((unit.size.1 / 4).min(rows - row), end),
+                step: (h << ss_y >> 2, w << ss_x >> 2),
+                part: (w, h),
+            });
         }
     }
 }

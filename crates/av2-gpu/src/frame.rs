@@ -139,7 +139,7 @@ impl PreparedFrame {
             Submissions::Split => Bands::of(&frame, &motion),
             Submissions::Frame => Bands::whole(&frame),
         };
-        let filters = FilterInput::new(&frame, &plan::sub_pus(&frame), &layouts);
+        let filters = FilterInput::new(&frame, &layouts);
         let (blocks, transforms) = PreparedBlocks::new(&frame, &layouts, bands);
         let blends = |band| band_blends(&frame, &motion, bands, band);
         let can_wait = context.runs_all_workgroups;
@@ -743,7 +743,7 @@ impl Slot {
             let (own_frame, own_layouts) = (&*frame, &*layouts);
             let uploads = scope.spawn(move || {
                 transform.set_target(residuals);
-                filters.prepare(&filter_input)?;
+                filters.prepare(own_frame, &filter_input)?;
                 predict.prepare(own_frame, &input, own_layouts, shared)?;
                 Ok::<_, Error>(UploadedPasses { transform, predict, filters })
             })?;

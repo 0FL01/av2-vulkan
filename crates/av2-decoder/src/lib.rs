@@ -101,7 +101,12 @@ pub fn filter(
 ) -> Frame {
     let CodedFrame { sequence: seq, header, parsed, .. } = frame;
     let mut deblocked = planes;
-    let filters = filters::Filters { seq, h: header, parsed, sub_pus };
+    let size = |plane: usize| {
+        let (x, y) = if plane > 0 { seq.chroma_format.subsampling() } else { (0, 0) };
+        (header.mi_rows as usize >> y, header.mi_cols as usize >> x)
+    };
+    let tx_maps = [0, 1].map(|plane| parsed.tx_map(plane, size(plane)));
+    let filters = filters::Filters { seq, h: header, parsed, sub_pus, tx_maps };
     filters.deblock(&mut deblocked);
     inspect(Stage::Deblocking, &deblocked);
     let mut planes = filters.cdef(&deblocked);

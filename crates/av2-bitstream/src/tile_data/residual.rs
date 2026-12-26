@@ -175,8 +175,8 @@ impl TileParser<'_> {
                 if steps.parse {
                     for plane in 1..=2 {
                         self.saved.planes[plane - 1] = self.chroma_coeffs(b, plane, at, size)?;
-                        self.store_tx_info(plane, at, size, false);
                     }
+                    self.store_tx_info(1, at, size, false);
                 }
                 if steps.reconstruct {
                     for plane in 1..=2 {
@@ -189,7 +189,9 @@ impl TileParser<'_> {
                 for &at in &positions {
                     if steps.parse {
                         self.saved.planes[plane - 1] = self.chroma_coeffs(b, plane, at, size)?;
-                        self.store_tx_info(plane, at, size, false);
+                        if plane == 1 {
+                            self.store_tx_info(1, at, size, false);
+                        }
                     }
                     if steps.reconstruct {
                         self.push_chroma(b, index, plane, at, base, size);
@@ -288,6 +290,6 @@ impl TileParser<'_> {
     fn store_tx_info(&mut self, plane: usize, (r, c): (usize, usize), size: TxSize, skip: bool) {
         let (ss_x, ss_y) = self.subsampling(plane);
         let info = TxInfo::new(size, (r << ss_y, c << ss_x), skip);
-        self.out.tx_map[plane].fill((r, c), (size.dims().1 / 4, size.dims().0 / 4), info);
+        self.out.tx_areas[plane].push([c as u32 | (r as u32) << 16, info.0]);
     }
 }

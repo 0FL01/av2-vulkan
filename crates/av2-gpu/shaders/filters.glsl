@@ -40,10 +40,17 @@ layout(std430, binding = 0) readonly buffer Frame {
     int gdf;              // index of the quantizer range, or -1
     int gdfReference;     // index of the distance to the references, 0 for intra frames
     int gdfPixScale;
+    // For units.comp and rasterize.comp.
+    int transformLists[2];  // the following are positions in lists[]
+    int blockList;
+    int partList;
+    int hasParts;           // allow_df_sub_pu
+    int acrossTiles;
+    int tipPart;            // zero, or the size of the parts of a frame that is all TIP
     Plane planes[3];
 };
-// One word for each 4x4 unit of each plane.
-layout(std430, binding = 1) readonly buffer Units { uint units[]; };
+// One word for each 4x4 unit of luma and of chroma, see units.comp.
+layout(std430, binding = 1) buffer Units { uint units[]; };
 layout(std430, binding = 2) buffer SamplesA { uint a[]; };
 layout(std430, binding = 3) buffer SamplesB { uint b[]; };
 layout(std430, binding = 4) buffer SamplesC { uint c[]; };

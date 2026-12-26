@@ -23,7 +23,7 @@ fn compare(
     let mut wrong = Vec::new();
     for (stage, expected) in &stages {
         let mut planes = input.to_vec();
-        pass.run(coded, sub_pus, &mut planes, *stage).unwrap();
+        pass.run(coded, &mut planes, *stage).unwrap();
         wrong.extend(differences(&planes, expected).iter().map(|d| format!("{stage:?} {d}")));
     }
     wrong

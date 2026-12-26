@@ -26,6 +26,10 @@ impl SubPu {
         Self(w.ilog2() | h.ilog2() << 3 | position | 1 << 31)
     }
 
+    pub fn bits(self) -> u32 {
+        self.0
+    }
+
     pub fn is_none(self) -> bool {
         self.0 == 0
     }

@@ -1,0 +1,64 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Makes the words of units[] from raw[]: finds the edges for the deblocking filter, AV2
+// specification sections 7.17.2 to 7.17.4, and those of the TIP process, section 7.16.
+#include "units.glsl"
+
+const uint POSITION = 0xffff00u;
+
+// filt_max_size(): the part of a block limits the size of the transform. All are log2.
+uint limitSize(uint tx, uint part, bool txEdge, bool partEdge) {
+    if (tx < part || !partEdge) return tx;
+    return !txEdge && (tx == 3u || (tx == 4u && part == 4u)) ? tx - 1u : part;
+}
+
+// The bits for the edge between two units, for the left edge: whether there is one, log2 of
+// the size minus 2, whether it is weak. `shift` selects the width or the height.
+uvec3 edge(uvec4 q, uvec4 p, int shift) {
+    bool txEdge = ((q.x ^ p.x) & POSITION) != 0u;
+    bool partEdge = hasParts != 0 && ((q.z ^ p.z) & POSITION) != 0u;
+    bool blockEdge = ((q.y ^ p.y) & BLOCK_POSITION) != 0u;
+    uint txQ = q.x >> shift & 7u, partQ = q.z >> shift & 7u;
+    bool isPart = partEdge && txQ >= partQ && !blockEdge;
+    if (!(txEdge && (blockEdge || (q.y & BLOCK_SKIP) == 0u)) && !isPart) return uvec3(0);
+    uint size = min(limitSize(txQ, partQ, txEdge, partEdge),
+                    limitSize(p.x >> shift & 7u, p.z >> shift & 7u, txEdge, partEdge));
+    return uvec3(1u, size - 2u, uint(!txEdge));
+}
+
+void main() {
+    Plane plane = planes[planeIndex];
+    ivec2 unit = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(unit * 4, ivec2(plane.width, plane.height)))) return;
+    int at = plane.unitOffset + unit.y * plane.unitStride + unit.x;
+    ivec2 luma = unit << ivec2(plane.ssX, plane.ssY);
+    ivec4 tile = bounds(cellAt(luma.x * 4, luma.y * 4) + CELL_TILE);
+    bvec2 tileEdge = equal(luma * 4, tile.xz);
+    // Whether the left and the top edge can be filtered.
+    bvec2 filtered = notEqual(unit, ivec2(0));
+    if (acrossTiles == 0) filtered = bvec2(filtered.x && !tileEdge.x, filtered.y && !tileEdge.y);
+    uint word = tileEdge.x ? TILE_EDGE : 0u;
+
+    if (tipPart != 0) {
+        // The whole frame is made of parts of this size, in 4x4 luma units.
+        if (filtered.x && luma.x % tipPart == 0) word |= LEFT_EDGE;
+        if (filtered.y && luma.y % tipPart == 0) word |= TOP_EDGE;
+        int size = findMSB(tipPart);
+        units[at] = word | uint(size - plane.ssX) << 3 | uint(size - plane.ssY) << 6;
+        return;
+    }
+    uvec4 q = raw[at];
+    word |= q.y & ~(BLOCK_POSITION | BLOCK_SKIP | BLOCK_INACTIVE);
+    if ((q.x >> 24) != 0u) word |= SKIP;
+    if ((q.y & BLOCK_INACTIVE) == 0u) {
+        if (filtered.x) {
+            uvec3 left = edge(q, raw[at - 1], 0);
+            word |= left.x * LEFT_EDGE | left.y << 3 | left.z * LEFT_WEAK;
+        }
+        if (filtered.y) {
+            uvec3 top = edge(q, raw[at - plane.unitStride], 3);
+            word |= top.x * TOP_EDGE | top.y << 6 | top.z * TOP_WEAK;
+        }
+    }
+    units[at] = word;
+}

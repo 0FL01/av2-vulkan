@@ -352,11 +352,10 @@ pub struct CoefRange {
     pub len: u16,
 }
 
-/// Transform block that covers a 4x4 unit, for the deblocking filter.
-/// Packed into one word, because every unit of a frame has one.
+/// Transform block for the deblocking filter. Packed into one word, because there are many.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(transparent)]
-pub struct TxInfo(u32);
+pub struct TxInfo(pub(crate) u32);
 
 impl TxInfo {
     /// `at` is TxRowBase and TxColBase, in luma 4x4 units.
@@ -503,6 +502,7 @@ impl FramePool {
 pub(crate) struct ListEnds {
     blocks: usize,
     tx_blocks: usize,
+    tx_areas: [usize; 2],
     coefs: usize,
     color_maps: usize,
 }
@@ -536,8 +536,10 @@ pub struct ParsedFrame {
     pub color_maps: Vec<u8>,
     /// Index in `blocks` for each 4x4 luma unit: the luma block, the chroma block.
     pub block_map: [Grid<u32>; 2],
-    /// For each plane and 4x4 unit of that plane.
-    pub tx_map: [Grid<TxInfo>; 3],
+    /// The transform blocks of luma, and those of each chroma plane, also without residual.
+    /// Each is made of the column and, from bit 16, the row in 4x4 units of the plane, and the
+    /// bits of a [`TxInfo`].
+    pub tx_areas: [Vec<[u32; 2]>; 2],
     /// Per 64x64 block; -1 if CDEF is off.
     pub cdef_idx: Grid<i8>,
     /// ccso_blk for each plane.
@@ -555,6 +557,18 @@ impl ParsedFrame {
     /// The stored rows of the coefficients of a transform block.
     pub fn coefs_in(&self, range: CoefRange) -> &[i32] {
         &self.coefs[range.start as usize..][..range.len.into()]
+    }
+
+    /// The transform block of each 4x4 unit of a plane, which has `size` (rows, columns).
+    pub fn tx_map(&self, plane: usize, size: (usize, usize)) -> Grid<TxInfo> {
+        let mut map = Grid::new(size.0, size.1, TxInfo::default());
+        for &[at, info] in &self.tx_areas[plane.min(1)] {
+            let info = TxInfo(info);
+            let (w, h) = info.log2_dims();
+            let at = ((at >> 16) as usize, at as usize & 0xffff);
+            map.fill(at, (1 << h >> 2, 1 << w >> 2), info);
+        }
+        map
     }
 
     /// SegmentIds
@@ -592,6 +606,9 @@ impl ParsedFrame {
             });
             TxBlock { block: shift(tx.block, from.blocks, base.blocks), coefs, ..*tx }
         }));
+        for (i, areas) in self.tx_areas.iter_mut().enumerate() {
+            areas.extend_from_slice(&other.tx_areas[i][from.tx_areas[i]..to.tx_areas[i]]);
+        }
         self.coefs.extend_from_slice(&other.coefs[from.coefs..to.coefs]);
         self.color_maps.extend_from_slice(&other.color_maps[from.color_maps..to.color_maps]);
 
@@ -612,8 +629,6 @@ impl ParsedFrame {
         };
         for plane in 0..3 {
             let (ss_x, ss_y) = if plane > 0 { ss } else { (0, 0) };
-            let area = [rows.start >> ss_y..rows.end >> ss_y, cols.start >> ss_x..cols.end >> ss_x];
-            self.tx_map[plane].copy(&other.tx_map[plane], area, |info| info);
             let area = units(ccso_unit(h));
             self.ccso_blocks[plane].copy(&other.ccso_blocks[plane], area, |on| on);
             let unit = h.lr[plane].unit_size.max(32) as usize;
@@ -630,6 +645,7 @@ impl ParsedFrame {
         ListEnds {
             blocks: self.blocks.len(),
             tx_blocks: self.tx_blocks.len(),
+            tx_areas: self.tx_areas.each_ref().map(Vec::len),
             coefs: self.coefs.len(),
             color_maps: self.color_maps.len(),
         }
@@ -645,6 +661,7 @@ impl ParsedFrame {
         let (gdf_rows, gdf_cols) = units(gdf_unit(h));
         self.blocks.clear();
         self.tx_blocks.clear();
+        self.tx_areas.iter_mut().for_each(Vec::clear);
         self.coefs.clear();
         self.color_maps.clear();
         // Blocks cover the whole frame, but chroma has none in monochrome frames.
@@ -660,10 +677,6 @@ impl ParsedFrame {
         self.active.reset(cdef_rows, cdef_cols, true);
         for plane in 0..3 {
             let (x, y) = if plane > 0 { (ss_x, ss_y) } else { (0, 0) };
-            self.tx_map[plane].resize(rows >> y, cols >> x);
-            if plane >= planes {
-                self.tx_map[plane].data.fill(TxInfo::default());
-            }
             let unit = h.lr[plane].unit_size.max(32) as usize;
             // Tiles round their number of units on their own, hence the extra unit.
             let count = |size: usize| size / unit + 2;
