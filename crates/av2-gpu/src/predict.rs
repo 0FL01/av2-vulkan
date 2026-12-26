@@ -454,6 +454,8 @@ struct Blocks {
     blocks: Vec<Block>,
     bawps: Vec<Bawp>,
     dependencies: Dependencies,
+    /// The last block of the frame with blend steps
+    last_blended: Option<u32>,
 }
 
 impl Blocks {
@@ -465,8 +467,8 @@ impl Blocks {
             Reads::Plane => self.dependencies.read_around(plane, &site, false),
             Reads::PlaneAndLuma => self.dependencies.read_around(plane, &site, true),
         }
-        // Only the steps of inter blocks write to the same samples.
-        let is_first = !from.is_inter(tx);
+        // Only the steps of the same block write to the same samples.
+        let is_first = self.last_blended != Some(tx.block);
         self.dependencies.add(plane, (site.x, site.y), (site.w, site.h), is_first);
         self.blocks.push(block);
     }
@@ -572,6 +574,7 @@ impl Blocks {
     /// Adds the steps that finish the prediction of an inter block.
     fn push_blend(&mut self, step: &BlendStep, layout: &PlaneLayout) {
         let plane = usize::from(step.plane);
+        self.last_blended = Some(step.block);
         match step.blend {
             Blend::Intra { site, prediction, mode, wedge, size } => {
                 let mut block = Block::new(step.plane, &site, &Step::Intra(prediction), layout);
@@ -821,6 +824,7 @@ impl PredictInput {
             blocks: Vec::with_capacity(parsed.tx_blocks.len()),
             bawps: Vec::new(),
             dependencies: Dependencies::new(pool.take(layouts, ss), !frame.has_motion()),
+            last_blended: None,
         };
         let bands = (0..bands.count()).map(|band| {
             let blends = blends(band);
