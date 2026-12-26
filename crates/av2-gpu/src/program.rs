@@ -1,6 +1,10 @@
 use crate::{context::Commands, Context, Result};
 use ash::vk;
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{Arc, Mutex},
+};
 
 /// Compute shaders that share storage buffers and push constants. Buffer `i` has
 /// binding `i`. All shaders have the entry point `main`.
@@ -42,8 +46,11 @@ pub(crate) struct Pipelines {
     /// By number of bindings and size of the push constants.
     layouts: HashMap<(usize, usize), Layout>,
     /// By layout, shader and specialization constants.
-    pipelines: HashMap<(vk::PipelineLayout, &'static str, Vec<u32>), vk::Pipeline>,
+    pipelines: HashMap<(vk::PipelineLayout, &'static str, Vec<u32>), SharedPipeline>,
 }
+
+/// Locked while a thread compiles it, so that others can compile more in the meantime.
+type SharedPipeline = Arc<Mutex<Option<vk::Pipeline>>>;
 
 impl Pipelines {
     fn layout(&mut self, device: &ash::Device, bindings: usize, push: usize) -> Result<Layout> {
@@ -74,16 +81,91 @@ impl Pipelines {
         Ok(layout)
     }
 
+    /// Destroys everything. Nothing may be in use.
+    pub fn destroy(&mut self, device: &ash::Device) {
+        for (_, pipeline) in self.pipelines.drain() {
+            let pipeline = pipeline.lock().unwrap_or_else(|e| e.into_inner()).take();
+            unsafe { device.destroy_pipeline(pipeline.unwrap_or_default(), None) };
+        }
+        for (_, layout) in self.layouts.drain() {
+            unsafe {
+                device.destroy_pipeline_layout(layout.pipeline, None);
+                device.destroy_descriptor_set_layout(layout.set, None);
+            }
+        }
+    }
+}
+
+impl Program {
+    pub fn new(
+        context: &Arc<Context>,
+        bindings: usize,
+        push_size: usize,
+        shaders: &[(Shader, &[u32])],
+    ) -> Result<Self> {
+        let device = &context.device;
+        let layout = context.pipelines().layout(device, bindings, push_size)?;
+        let sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(bindings as u32)];
+        let info = vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes);
+        let pool = unsafe { device.create_descriptor_pool(&info, None)? };
+        // `program` destroys the pool if a later step fails.
+        let mut program = Self {
+            context: context.clone(),
+            bindings,
+            layout,
+            pool,
+            set: vk::DescriptorSet::null(),
+            pipelines: Vec::new(),
+        };
+        let set_layouts = [layout.set];
+        let info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool)
+            .set_layouts(&set_layouts);
+        program.set = unsafe { device.allocate_descriptor_sets(&info)?[0] };
+        program.add(shaders)?;
+        Ok(program)
+    }
+
+    /// Adds shaders with values for their specialization constants. Returns the index of the
+    /// first one. The first start of a program compiles them, which can take a second for each.
+    pub fn add(&mut self, shaders: &[(Shader, &[u32])]) -> Result<usize> {
+        let first = self.pipelines.len();
+        let program = &*self;
+        let missing = shaders.iter().filter(|shader| !program.is_compiled(shader));
+        let missing: Vec<_> = missing.collect();
+        if missing.len() > 1 {
+            std::thread::scope(|scope| {
+                for &&(shader, constants) in &missing {
+                    // An error shows up again below.
+                    scope.spawn(move || program.pipeline(shader, constants).is_ok());
+                }
+            });
+        }
+        let pipelines = shaders.iter().map(|(shader, c)| program.pipeline(*shader, c));
+        let added: Result<Vec<_>> = pipelines.collect();
+        self.pipelines.extend(added?);
+        Ok(first)
+    }
+
+    fn is_compiled(&self, &(shader, constants): &(Shader, &[u32])) -> bool {
+        let key = (self.layout.pipeline, shader.name, constants.to_vec());
+        let pipelines = self.context.pipelines();
+        // Another thread may be compiling a pipeline that is locked.
+        pipelines
+            .pipelines
+            .get(&key)
+            .is_some_and(|shared| shared.try_lock().map_or(true, |pipeline| pipeline.is_some()))
+    }
+
     /// `constants` are the values of the specialization constants from 0 on.
-    fn pipeline(
-        &mut self,
-        device: &ash::Device,
-        layout: vk::PipelineLayout,
-        shader: Shader,
-        constants: &[u32],
-    ) -> Result<vk::Pipeline> {
+    fn pipeline(&self, shader: Shader, constants: &[u32]) -> Result<vk::Pipeline> {
+        let (device, layout) = (&self.context.device, self.layout.pipeline);
         let key = (layout, shader.name, constants.to_vec());
-        if let Some(&pipeline) = self.pipelines.get(&key) {
+        let shared = self.context.pipelines().pipelines.entry(key).or_default().clone();
+        let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pipeline) = *shared {
             return Ok(pipeline);
         }
         let code = ash::util::read_spv(&mut std::io::Cursor::new(shader.code))
@@ -107,65 +189,8 @@ impl Pipelines {
         let created = unsafe { device.create_compute_pipelines(cache, &info, None) };
         unsafe { device.destroy_shader_module(module, None) };
         let pipeline = created.map_err(|(_, e)| e)?[0];
-        self.pipelines.insert(key, pipeline);
+        *shared = Some(pipeline);
         Ok(pipeline)
-    }
-
-    /// Destroys everything. Nothing may be in use.
-    pub fn destroy(&mut self, device: &ash::Device) {
-        for (_, pipeline) in self.pipelines.drain() {
-            unsafe { device.destroy_pipeline(pipeline, None) };
-        }
-        for (_, layout) in self.layouts.drain() {
-            unsafe {
-                device.destroy_pipeline_layout(layout.pipeline, None);
-                device.destroy_descriptor_set_layout(layout.set, None);
-            }
-        }
-    }
-}
-
-impl Program {
-    pub fn new(
-        context: &Arc<Context>,
-        bindings: usize,
-        push_size: usize,
-        shaders: &[Shader],
-    ) -> Result<Self> {
-        let device = &context.device;
-        let layout = context.pipelines().layout(device, bindings, push_size)?;
-        let sizes = [vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(bindings as u32)];
-        let info = vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes);
-        let pool = unsafe { device.create_descriptor_pool(&info, None)? };
-        // `program` destroys the pool if a later step fails.
-        let mut program = Self {
-            context: context.clone(),
-            bindings,
-            layout,
-            pool,
-            set: vk::DescriptorSet::null(),
-            pipelines: Vec::new(),
-        };
-        let set_layouts = [layout.set];
-        let info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(pool)
-            .set_layouts(&set_layouts);
-        program.set = unsafe { device.allocate_descriptor_sets(&info)?[0] };
-        for &shader in shaders {
-            program.add(shader, &[])?;
-        }
-        Ok(program)
-    }
-
-    /// Adds a shader with values for its specialization constants. Returns its index.
-    pub fn add(&mut self, shader: Shader, constants: &[u32]) -> Result<usize> {
-        let context = &self.context;
-        let mut pipelines = context.pipelines();
-        let layout = self.layout.pipeline;
-        self.pipelines.push(pipelines.pipeline(&context.device, layout, shader, constants)?);
-        Ok(self.pipelines.len() - 1)
     }
 
     /// Selects the buffers of later submissions. No submission may be running.

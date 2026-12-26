@@ -311,14 +311,14 @@ impl InterPass {
         if limits.max_compute_shared_memory_size < SHARED_MEMORY {
             return Err(Error::Limit("maxComputeSharedMemorySize"));
         }
-        let mut program = Program::new(context, 6, PUSH_WORDS * 4, &[])?;
-        for kind in Kind::ALL {
+        let shaders = Kind::ALL.map(|kind| -> (_, &[u32]) {
             match kind {
-                Kind::Other => program.add(shader!("inter"), &[0])?,
-                Kind::Simple => program.add(shader!("inter"), &[1])?,
-                Kind::Refined => program.add(shader!("refine"), &[])?,
-            };
-        }
+                Kind::Other => (shader!("inter"), &[0]),
+                Kind::Simple => (shader!("inter"), &[1]),
+                Kind::Refined => (shader!("refine"), &[]),
+            }
+        });
+        let program = Program::new(context, 6, PUSH_WORDS * 4, &shaders)?;
         Ok(Self {
             context: context.clone(),
             program,

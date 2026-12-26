@@ -66,7 +66,7 @@ impl Downloader {
             Some(slot) => slot,
             None => Slot {
                 submission: Submission::new(context)?,
-                program: Program::new(context, 2, 4, &[shader!("download")])?,
+                program: Program::new(context, 2, 4, &[(shader!("download"), &[])])?,
                 bytes: None,
                 source: None,
             },

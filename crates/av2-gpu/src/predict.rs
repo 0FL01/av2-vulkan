@@ -1019,7 +1019,7 @@ struct PredictBand {
 impl PredictBand {
     fn new(context: &Arc<Context>) -> Result<Self> {
         Ok(Self {
-            program: Program::new(context, 10, PUSH_WORDS * 4, &[shader!("predict")])?,
+            program: Program::new(context, 10, PUSH_WORDS * 4, &[(shader!("predict"), &[])])?,
             blocks: None,
             waits: None,
             progress: None,

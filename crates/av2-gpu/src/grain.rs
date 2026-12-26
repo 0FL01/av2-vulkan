@@ -95,7 +95,7 @@ impl GrainPass {
     /// [`GrainPass::start`] waits.
     pub fn new(context: &Arc<Context>, pictures: usize) -> Result<Self> {
         let slot = |_| {
-            let shaders = [shader!("grain")];
+            let shaders = [(shader!("grain"), &[][..])];
             Ok(Slot {
                 submission: Submission::new(context)?,
                 program: Program::new(context, 3, Plane::WORDS * 4, &shaders)?,

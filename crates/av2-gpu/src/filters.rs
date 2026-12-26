@@ -458,15 +458,12 @@ impl FilterPass {
         {
             return Err(Error::Limit("compute workgroup or storage buffers"));
         }
-        let shaders = [shader!("deblock"), shader!("cdef"), shader!("ccso")];
-        let mut program = Program::new(context, BINDINGS, 8, &shaders)?;
-        for constants in RESTORATION_CONSTANTS {
-            program.add(shader!("restoration"), &constants)?;
-        }
-        for kind in 0..3 {
-            program.add(shader!("rasterize"), &[kind])?;
-        }
-        program.add(shader!("units"), &[])?;
+        let mut shaders: Vec<(_, &[u32])> =
+            vec![(shader!("deblock"), &[]), (shader!("cdef"), &[]), (shader!("ccso"), &[])];
+        shaders.extend(RESTORATION_CONSTANTS.iter().map(|c| (shader!("restoration"), &c[..])));
+        shaders.extend([[0], [1], [2]].iter().map(|kind| (shader!("rasterize"), &kind[..])));
+        shaders.push((shader!("units"), &[]));
+        let program = Program::new(context, BINDINGS, 8, &shaders)?;
         Ok(Self {
             program,
             tables: Buffer::from_slice(context, &table_data())?,

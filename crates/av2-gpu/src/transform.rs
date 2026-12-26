@@ -7,7 +7,7 @@ use ash::vk;
 use av2_bitstream::CoefRange;
 use av2_dsp::transform::{Tx1d, TxKind, TxSize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -266,17 +266,29 @@ impl TransformPass {
         })
     }
 
-    fn add_shader(&mut self, key: Key) -> Result<()> {
-        if !self.shaders.contains_key(&key) {
+    /// Creates the pipelines that do not exist yet.
+    fn add_shaders(&mut self, keys: impl Iterator<Item = Key>) -> Result<()> {
+        let missing: BTreeSet<Key> = keys.filter(|key| !self.shaders.contains_key(key)).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let constants = |key: &Key| {
             let size = TxSize::from_index(key.0).expect("keys come from a TxSize");
             let (log2_w, log2_h) = size.log2_dims();
             let (row_shift, col_shift) = size.shifts();
-            let (lossless, store) = (u32::from(key.1), u32::from(self.store));
-            let constants = [log2_w, log2_h, row_shift, col_shift, lossless, store];
-            let index = self.program.add(shader!("inverse_transform"), &constants)?;
-            self.shaders.insert(key, index);
-        }
+            [log2_w, log2_h, row_shift, col_shift, u32::from(key.1), u32::from(self.store)]
+        };
+        let constants: Vec<_> = missing.iter().map(constants).collect();
+        let shaders: Vec<_> =
+            constants.iter().map(|c| (shader!("inverse_transform"), &c[..])).collect();
+        let first = self.program.add(&shaders)?;
+        self.shaders.extend(missing.into_iter().zip(first..));
         Ok(())
+    }
+
+    /// Creates the pipelines of all blocks that are not lossless.
+    pub(crate) fn add_common_shaders(&mut self) -> Result<()> {
+        self.add_shaders(TxSize::all().map(|size| (size.index(), false)))
     }
 
     /// The times of the last run that succeeded.
@@ -288,9 +300,7 @@ impl TransformPass {
     /// `stored` are the coefficients from the parser, as many as the batch expects.
     pub(crate) fn prepare(&mut self, batch: &TransformBatch, stored: &[i32]) -> Result<()> {
         assert_eq!(stored.len(), batch.stored_coefs);
-        for &key in batch.parts.iter().flat_map(BTreeMap::keys) {
-            self.add_shader(key)?;
-        }
+        self.add_shaders(batch.parts.iter().flat_map(BTreeMap::keys).copied())?;
         let context = &self.context;
         let start = Instant::now();
         let count = batch.parts.iter().flat_map(BTreeMap::values).map(Vec::len).sum();

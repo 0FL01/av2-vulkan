@@ -1,5 +1,8 @@
 use crate::{
+    filters::FilterPass,
     frame::{PreparedFrame, SaveTask, Savers, Slot, Submissions},
+    inter::{InterPass, RefinedMotion},
+    predict::PredictPass,
     trace::Trace,
     transform::TransformPass,
     Context, Error, FrameTimes, GrainPass, Picture, Result,
@@ -12,7 +15,7 @@ use std::{
         mpsc::{channel, sync_channel, Receiver, Sender, SyncSender},
         Arc, Condvar, Mutex, MutexGuard, OnceLock,
     },
-    thread::JoinHandle,
+    thread::{JoinHandle, ScopedJoinHandle},
     time::{Duration, Instant},
 };
 
@@ -292,11 +295,30 @@ pub struct Decoder {
 /// The pictures that a part of the stream decodes, and those that it shows.
 type OutputPart = (Vec<PendingPicture>, Vec<Shown<PendingPicture>>);
 
+/// Creates all pipelines that most streams need, each on its own thread. The context keeps them.
+/// Compiling them one after another takes some seconds, until the driver has stored the results.
+fn compile_shaders(context: &Arc<Context>) -> Result<()> {
+    std::thread::scope(|scope| {
+        let passes = [
+            scope.spawn(|| TransformPass::for_residuals(context)?.add_common_shaders()),
+            scope.spawn(|| InterPass::new(context, RefinedMotion::default()).map(drop)),
+            scope.spawn(|| PredictPass::new(context).map(drop)),
+            scope.spawn(|| FilterPass::new(context).map(drop)),
+            scope.spawn(|| GrainPass::new(context, 1).map(drop)),
+        ];
+        let join = |pass: ScopedJoinHandle<'_, _>| {
+            pass.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        };
+        passes.into_iter().try_for_each(join)
+    })
+}
+
 impl Decoder {
     pub fn new(context: &Arc<Context>) -> Result<Self> {
         // For measurements
         let setting = |name| std::env::var(name).ok().and_then(|value| value.parse().ok());
         let in_flight = setting("AV2_FRAMES").unwrap_or(FRAMES_IN_FLIGHT).max(1);
+        compile_shaders(context)?;
         let slots = (0..in_flight).map(|_| Slot::new(context)).collect::<Result<_>>()?;
         let uploads = (0..FRAMES_WAITING).map(|_| TransformPass::for_residuals(context));
         let uploads = uploads.collect::<Result<_>>()?;
