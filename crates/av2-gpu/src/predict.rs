@@ -295,6 +295,22 @@ impl Writers {
     ) {
         let (units, stride) = (&self.units[plane], self.stride[plane]);
         let end = (x + w).min(stride);
+        if self.ends.is_empty() {
+            // Neighbors mostly have the same writer, so only changes need a search.
+            let mut last = self.earlier;
+            for row in (y..y + h).take_while(|row| row * stride + end <= units.len()) {
+                for &writer in &units[row * stride + x.min(end)..row * stride + end] {
+                    if writer != last && writer > self.earlier {
+                        last = writer;
+                        let writer = writer - self.earlier - 1;
+                        if !list[start..].contains(&writer) {
+                            list.push(writer);
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let mut row = y;
         while row < y + h && row * stride + end <= units.len() {
             // Units of the same block give the same result, so they can be skipped.
