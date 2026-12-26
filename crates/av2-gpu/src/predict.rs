@@ -105,7 +105,9 @@ const CORNER: u32 = 1 << 17;
 const SECOND: u32 = 1 << 18;
 const TRANSPOSE: u32 = 1 << 19;
 const INTERINTRA: u32 = 1 << 20;
-const AWAITED: u32 = 1 << 21;
+
+/// In `Waits`: other runs wait for the block.
+const AWAITED: u32 = 1 << 31;
 
 /// The tables of the shader, in the order of its constants.
 fn table_data() -> Vec<i32> {
@@ -451,7 +453,11 @@ const PUSH_WORDS: usize = 18;
 
 /// The blocks of a frame in the order of decoding.
 struct Blocks {
-    blocks: Vec<Block>,
+    /// The index of each one among those that are uploaded for its band
+    records: Vec<u32>,
+    /// Where the records of the steps in `blends` start
+    first_blend: usize,
+    blends: Vec<Block>,
     bawps: Vec<Bawp>,
     dependencies: Dependencies,
     /// The last block of the frame with blend steps
@@ -460,7 +466,7 @@ struct Blocks {
 
 impl Blocks {
     /// Adds a transform block.
-    fn push_tx(&mut self, from: &Reconstruction, tx: &TxBlock, block: Block, reads: Reads) {
+    fn push_tx(&mut self, from: &Reconstruction, tx: &TxBlock, record: u32, reads: Reads) {
         let (site, plane) = (from.site(tx), usize::from(tx.plane));
         match reads {
             Reads::Nothing => self.dependencies.read_nothing(),
@@ -470,26 +476,29 @@ impl Blocks {
         // Only the steps of the same block write to the same samples.
         let is_first = self.last_blended != Some(tx.block);
         self.dependencies.add(plane, (site.x, site.y), (site.w, site.h), is_first);
-        self.blocks.push(block);
+        self.records.push(record);
     }
 
     /// Takes all blocks out. Later ones do not depend on them.
     fn finish_band(&mut self, can_wait: bool) -> BandInput {
         let levels = self.dependencies.level_sizes();
         let order = self.order(&levels);
-        let (blocks, waits, run_count) = if can_wait {
+        let (waits, run_count) = if can_wait {
             self.runs(&order)
         } else {
-            (order.iter().map(|&i| self.blocks[i as usize]).collect(), Vec::new(), 0)
+            let entries = order.iter().flat_map(|&i| [self.records[i as usize], 0]);
+            ([0].into_iter().chain(entries).collect(), 0)
         };
-        self.blocks.clear();
+        self.records.clear();
         self.dependencies.start_band();
-        BandInput { blocks, waits, run_count, bawps: std::mem::take(&mut self.bawps), levels }
+        let (blends, bawps) = (std::mem::take(&mut self.blends), std::mem::take(&mut self.bawps));
+        BandInput { blends, waits, run_count, bawps, levels }
     }
 
     fn push(&mut self, plane: usize, at: (usize, usize), size: (usize, usize), block: Block) {
         self.dependencies.add(plane, at, size, false);
-        self.blocks.push(block);
+        self.records.push((self.first_blend + self.blends.len()) as u32);
+        self.blends.push(block);
     }
 
     /// The indices of the blocks, sorted by level.
@@ -498,7 +507,7 @@ impl Blocks {
             .iter()
             .scan(0, |sum, size| Some(std::mem::replace(sum, *sum + size)))
             .collect();
-        let mut order = vec![0; self.blocks.len()];
+        let mut order = vec![0; self.records.len()];
         for (i, &level) in self.dependencies.levels.iter().enumerate() {
             let position = &mut next[level as usize];
             order[*position] = i as u32;
@@ -507,15 +516,15 @@ impl Blocks {
         order
     }
 
-    /// Splits the blocks into runs for the shader. Returns the blocks in their order with
-    /// the contents of `Waits`, and the number of runs.
-    fn runs(&self, order: &[u32]) -> (Vec<Block>, Vec<u32>, usize) {
+    /// Splits the blocks into runs for the shader. Returns the contents of `Waits`, and the
+    /// number of runs.
+    fn runs(&self, order: &[u32]) -> (Vec<u32>, usize) {
         let Dependencies { ends, lists, .. } = &self.dependencies;
         let list = |i: usize| {
             let start = if i > 0 { ends[i - 1] } else { 0 };
             &lists[start as usize..ends[i] as usize]
         };
-        let count = self.blocks.len();
+        let count = self.records.len();
         let mut run_of = vec![0u32; count];
         // The last block and the length of each run
         let mut runs: Vec<(u32, u32)> = Vec::with_capacity(count / 2);
@@ -538,7 +547,7 @@ impl Blocks {
             };
         }
 
-        let mut waits = Vec::with_capacity(runs.len() + count + 2 + lists.len());
+        let mut waits = Vec::with_capacity(runs.len() + 2 * count + 3 + lists.len());
         let mut start = 0;
         for &(_, length) in &runs {
             waits.push(start);
@@ -546,7 +555,7 @@ impl Blocks {
         }
         waits.push(start);
         let first_list = waits.len();
-        waits.resize(first_list + count + 1, 0);
+        waits.resize(first_list + 2 * (count + 1), 0);
         let mut next = waits[..runs.len()].to_vec();
         let mut positions = vec![0u32; count];
         let mut sorted = vec![0u32; count];
@@ -556,19 +565,21 @@ impl Blocks {
             sorted[*position as usize] = i;
             *position += 1;
         }
-        let mut blocks: Vec<_> = sorted.iter().map(|&i| self.blocks[i as usize]).collect();
         for (position, &i) in sorted.iter().enumerate() {
-            waits[first_list + position] = waits.len() as u32;
+            let entry = first_list + 2 * position;
+            // The other bits can be there already.
+            waits[entry] |= self.records[i as usize];
+            waits[entry + 1] = waits.len() as u32;
             for &other in list(i as usize) {
                 if run_of[other as usize] != run_of[i as usize] {
                     let other = positions[other as usize];
                     waits.push(other);
-                    blocks[other as usize].info |= AWAITED;
+                    waits[first_list + 2 * other as usize] |= AWAITED;
                 }
             }
         }
-        waits[first_list + count] = waits.len() as u32;
-        (blocks, waits, runs.len())
+        waits[first_list + 2 * count + 1] = waits.len() as u32;
+        (waits, runs.len())
     }
 
     /// Adds the steps that finish the prediction of an inter block.
@@ -653,8 +664,10 @@ struct Piece {
     band: usize,
     /// The position of the first one in [`ParsedFrame::tx_blocks`]
     first: usize,
-    /// `None` if there is nothing to do.
-    blocks: Vec<Option<(Block, Reads)>>,
+    /// What each one reads, or `None` if there is nothing to do.
+    reads: Vec<Option<Reads>>,
+    /// Those with something to do
+    blocks: Vec<Block>,
     transforms: TransformBatch,
     /// Residuals that need no transform. `Block::raw_residual` is a position in it.
     raw: Vec<i32>,
@@ -672,10 +685,12 @@ impl Piece {
     ) -> Self {
         let blocks = Vec::with_capacity(txs.len());
         let transforms = TransformBatch::default();
-        let mut piece = Self { band, first, blocks, transforms, raw: Vec::new() };
+        let reads = Vec::with_capacity(txs.len());
+        let mut piece = Self { band, first, reads, blocks, transforms, raw: Vec::new() };
         for tx in txs {
             let block = piece.block(reconstruction, &layouts[usize::from(tx.plane)], tx);
-            piece.blocks.push(block);
+            piece.reads.push(block.map(|(_, reads)| reads));
+            piece.blocks.extend(block.map(|(block, _)| block));
         }
         piece
     }
@@ -784,8 +799,10 @@ impl PreparedBlocks {
         transforms.reserve(parsed.coefs.len(), pieces.iter().map(|piece| &piece.transforms));
         let mut raw = Vec::with_capacity(pieces.iter().map(|piece| piece.raw.len()).sum());
         for piece in &mut pieces {
-            for (block, _) in piece.blocks.iter_mut().flatten() {
-                block.raw_residual += raw.len() as u32;
+            if !piece.raw.is_empty() {
+                for block in &mut piece.blocks {
+                    block.raw_residual += raw.len() as u32;
+                }
             }
             raw.append(&mut piece.raw);
             transforms.append(piece.band, std::mem::take(&mut piece.transforms));
@@ -796,7 +813,8 @@ impl PreparedBlocks {
 
 /// The input of the shader for a band of a frame.
 struct BandInput {
-    blocks: Vec<Block>,
+    /// These follow the blocks in the pieces of the band.
+    blends: Vec<Block>,
     waits: Vec<u32>,
     /// Zero if blocks cannot wait for each other. Then they are sorted by level.
     run_count: usize,
@@ -807,6 +825,7 @@ struct BandInput {
 
 /// The input of the shader for a frame.
 pub(crate) struct PredictInput {
+    pieces: Vec<Piece>,
     bands: Vec<BandInput>,
     raw: Vec<i32>,
 }
@@ -829,7 +848,9 @@ impl PredictInput {
         let ss = seq.chroma_format.subsampling();
         let reconstruction = Reconstruction::new(seq, header, parsed);
         let mut blocks = Blocks {
-            blocks: Vec::with_capacity(parsed.tx_blocks.len()),
+            records: Vec::with_capacity(parsed.tx_blocks.len()),
+            first_blend: 0,
+            blends: Vec::new(),
             bawps: Vec::new(),
             dependencies: Dependencies::new(pool.take(layouts, ss), !frame.has_motion()),
             last_blended: None,
@@ -837,14 +858,18 @@ impl PredictInput {
         let bands = (0..bands.count()).map(|band| {
             let blends = blends(band);
             let mut blends = blends.iter().peekable();
-            for piece in pieces.iter().filter(|piece| piece.band == band) {
+            let pieces = || pieces.iter().filter(|piece| piece.band == band);
+            blocks.first_blend = pieces().map(|piece| piece.blocks.len()).sum();
+            let mut record = 0;
+            for piece in pieces() {
                 let txs = &parsed.tx_blocks[piece.first..];
-                for (tx, prepared) in txs.iter().zip(&piece.blocks) {
+                for (tx, reads) in txs.iter().zip(&piece.reads) {
                     while let Some(step) = blends.next_if(|step| step.block <= tx.block) {
                         blocks.push_blend(step, &layouts[usize::from(step.plane)]);
                     }
-                    let Some((block, reads)) = prepared else { continue };
-                    blocks.push_tx(&reconstruction, tx, *block, *reads);
+                    let Some(reads) = reads else { continue };
+                    blocks.push_tx(&reconstruction, tx, record, *reads);
+                    record += 1;
                 }
             }
             for step in blends {
@@ -854,7 +879,7 @@ impl PredictInput {
         });
         let bands = bands.collect();
         pool.give_back(blocks.dependencies.writers);
-        Self { bands, raw }
+        Self { pieces, bands, raw }
     }
 }
 
@@ -942,7 +967,7 @@ impl PredictPass {
         shared: SharedBuffers,
     ) -> Result<()> {
         let CodedFrame { sequence: seq, parsed, .. } = frame;
-        let PredictInput { bands, raw } = input;
+        let PredictInput { pieces, bands, raw } = input;
         let ss = seq.chroma_format.subsampling();
         let context = &self.context;
         let upload = MemoryUse::Upload;
@@ -958,16 +983,23 @@ impl PredictPass {
             self.bands.push(PredictBand::new(context)?);
         }
         let [samples, residuals, references] = shared;
-        for (own, input) in self.bands.iter_mut().zip(bands) {
-            let BandInput { blocks, waits, run_count, bawps, levels } = input;
+        for (band, (own, input)) in self.bands.iter_mut().zip(bands).enumerate() {
+            let BandInput { blends, waits, run_count, bawps, levels } = input;
             (own.run_count, own.bawp_count) = (*run_count, bawps.len());
             own.levels.clone_from(levels);
             own.needed = needed_rows(bawps);
-            let progress = blocks.len() + 1;
+            let blocks = pieces.iter().filter(|piece| piece.band == band);
+            let blocks = blocks.map(|piece| &piece.blocks).chain([blends]);
+            let count = blocks.clone().map(Vec::len).sum::<usize>();
+            let progress = count + 1;
             let progress =
                 Buffer::reserve(&mut own.progress, context, progress, MemoryUse::Device)?.raw;
-            let block_buffer = Buffer::reserve(&mut own.blocks, context, blocks.len(), upload)?;
-            block_buffer.write(0, blocks);
+            let block_buffer = Buffer::reserve(&mut own.blocks, context, count, upload)?;
+            let mut at = 0;
+            for blocks in blocks {
+                block_buffer.write(at, blocks);
+                at += blocks.len();
+            }
             let wait_buffer = Buffer::reserve(&mut own.waits, context, waits.len(), upload)?;
             wait_buffer.write(0, waits);
             let bawp_buffer = Buffer::reserve(&mut own.bawps, context, bawps.len(), upload)?;

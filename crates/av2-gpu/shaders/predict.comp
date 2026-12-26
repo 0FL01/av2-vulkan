@@ -64,8 +64,9 @@ layout(std430, binding = 5) readonly buffer Tables { int tables[]; };
 
 layout(std430, binding = 6) readonly buffer Bawps { Bawp bawps[]; };
 layout(std430, binding = 7) readonly buffer References { Reference references[]; };
-// For each run and the end: its first block. Then for each block and the end: where its list
-// of blocks to wait for starts. Then the lists, without the blocks of the same run.
+// For each run and the end: its first block. Then for each block and the end: its index in
+// blocks[], perhaps with AWAITED, and where its list of blocks to wait for starts. Then the
+// lists, without the blocks of the same run.
 layout(std430, binding = 8) readonly buffer Waits { uint waitLists[]; };
 // All zero before the dispatch. The number of runs that were taken, then a flag for
 // each block that is complete.
@@ -99,14 +100,15 @@ const uint CORNER = 1u << 17;    // filter the corner
 const uint SECOND = 1u << 18;    // average with the prediction from the nearest line
 const uint TRANSPOSE = 1u << 19; // DIP
 const uint INTERINTRA = 1u << 20;
-const uint AWAITED = 1u << 21;   // other runs wait for the block
 const uint WEDGE = 1u << 16;     // in Block.map
+const uint AWAITED = 1u << 31;   // in waitLists[]: other runs wait for the block
 
 Block block;
 Plane plane;
 int planeIndex, x0, y0, w, h, log2W, log2H;
 uint kind;
 bool haveAbove, haveLeft;
+bool isAwaited;
 
 bool has(uint flag) { return (block.info & flag) != 0u; }
 
@@ -693,8 +695,8 @@ uvec2 takeRun(uint id) {
 
 // Waits for the blocks of other runs that a block reads.
 void waitForBlocks(uint id, uint index) {
-    uint list = uint(runCount) + 1 + index;
-    uint start = waitLists[list], end = waitLists[list + 1];
+    uint list = uint(runCount) + 2 + 2 * index;
+    uint start = waitLists[list], end = waitLists[list + 2];
     if (start == end) return;
     for (uint i = start + id; i < end; i += 64) {
         uint other = waitLists[i];
@@ -706,7 +708,7 @@ void waitForBlocks(uint id, uint index) {
 }
 
 void completeBlock(uint id, uint index) {
-    if (!has(AWAITED)) {
+    if (!isAwaited) {
         // Only for the rest of the run.
         controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsBuffer,
             gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
@@ -863,7 +865,9 @@ void main() {
     // With only one call of reconstruct(), the code is half as long.
     for (uint index = run.x; index < run.y; index++) {
         // Before waiting, because this takes a while too.
-        block = blocks[index];
+        uint entry = waitLists[uint(runCount) + 1 + 2 * index];
+        isAwaited = (entry & AWAITED) != 0u;
+        block = blocks[entry & ~AWAITED];
         if (canWait) waitForBlocks(id, index);
         reconstruct(id);
         if (canWait) completeBlock(id, index);
