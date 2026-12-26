@@ -256,8 +256,18 @@ impl<'a> MotionDeriver<'a> {
     }
 
     /// Does work ahead that the blocks of a slice probably need, until `stop` returns true.
-    pub fn prepare(&self, slice: usize, mut stop: impl FnMut() -> bool) {
-        for index in self.motion.blocks_in(slice) {
+    /// `part` gives where to start: at the first of so many equal parts of the slice. The
+    /// work ends where the next part starts.
+    pub fn prepare(
+        &self,
+        slice: usize,
+        (part, count): (usize, usize),
+        mut stop: impl FnMut() -> bool,
+    ) {
+        let blocks = || self.motion.blocks_in(slice);
+        let total = blocks().count();
+        let (start, end) = (total * part / count, total * (part + 1) / count);
+        for index in blocks().skip(start).take(end - start) {
             let block = &self.frame.parsed.blocks[index];
             if !block.is_inter || !(0..TIP).contains(&block.inter.ref_frame[0]) {
                 continue;

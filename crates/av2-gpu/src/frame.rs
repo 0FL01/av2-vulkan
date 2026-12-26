@@ -242,12 +242,18 @@ enum TaskKind {
 /// work on the blocks; the others do what comes before and after that for other slices.
 const MOTION_THREADS: usize = 3;
 
+/// The number of threads that compute trajectories ahead of the one that works on the blocks
+/// of a slice. Later frames wait for that one.
+const TRAJECTORY_THREADS: usize = 2;
+
 /// Derives the motion vectors of a frame and plans the inter prediction.
 struct MotionWorker<'d, 'a> {
     frame: &'a Arc<CodedFrame>,
     deriver: &'d MotionDeriver<'a>,
     submissions: Submissions,
     tasks: Sender<InterTask>,
+    /// Receive each slice as soon as its motion field is known.
+    helpers: Vec<Sender<usize>>,
     /// The slices that this thread handles
     slices: Vec<SliceTurn<'d, 'a>>,
 }
@@ -263,15 +269,19 @@ struct SliceTurn<'d, 'a> {
 impl MotionWorker<'_, '_> {
     /// Returns the parts of the times that belong to this.
     fn run(self) -> Result<FrameTimes> {
-        let Self { frame, deriver, submissions, tasks, slices } = self;
+        let Self { frame, deriver, submissions, tasks, helpers, slices } = self;
         let CodedFrame { sequence: seq, header, .. } = &**frame;
         let mut times = FrameTimes::default();
         let mut plan = InterPlan::default();
         for SliceTurn { slice, own, next } in slices {
             let start = Instant::now();
             let mut waited = frame.project_motion(deriver, slice);
+            for helper in &helpers {
+                // Without this help, the trajectories are computed later.
+                let _ = helper.send(slice);
+            }
             let mut blocks = None;
-            deriver.prepare(slice, || {
+            deriver.prepare(slice, (0, helpers.len() + 1), || {
                 blocks = own.try_recv().ok();
                 blocks.is_some()
             });
@@ -723,16 +733,19 @@ impl Slot {
             passes: 0,
             waited: Duration::ZERO,
         };
+        let helpers = if header.inter.is_some() { TRAJECTORY_THREADS } else { 0 };
+        let (helpers, helped): (Vec<_>, Vec<_>) = (0..helpers).map(|_| channel()).unzip();
         let mut workers: Vec<_> = (0..threads)
             .map(|_| MotionWorker {
                 frame: &frame,
                 deriver: &deriver,
                 submissions,
                 tasks: sender.clone(),
+                helpers: helpers.clone(),
                 slices: Vec::new(),
             })
             .collect();
-        drop(sender);
+        drop((sender, helpers));
         let (first, mut own) = channel();
         let _ = first.send(BlockDeriver::new(&deriver));
         for slice in 0..slices {
@@ -749,6 +762,14 @@ impl Slot {
                 Ok::<_, Error>(UploadedPasses { transform, predict, filters })
             })?;
             let submitter = scope.spawn(move || submitter.run(tasks, uploads))?;
+            let deriver = &deriver;
+            for (i, slices) in helped.into_iter().enumerate() {
+                scope.spawn(move || {
+                    for slice in slices {
+                        deriver.prepare(slice, (i + 1, TRAJECTORY_THREADS + 1), || false);
+                    }
+                })?;
+            }
             let first = workers.remove(0);
             let others: Vec<_> = workers
                 .into_iter()
