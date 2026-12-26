@@ -151,7 +151,7 @@ impl PreparedFrame {
 
     /// Uploads the largest part of the input. [`Slot::replace_transform`] takes the pass.
     pub fn upload(&self, transform: &mut TransformPass) -> Result<()> {
-        transform.prepare(&self.transforms)
+        transform.prepare(&self.transforms, &self.frame.parsed.coefs)
     }
 }
 

@@ -343,12 +343,13 @@ pub struct TxBlock {
     pub coefs: [Option<CoefRange>; 2],
 }
 
-/// Coefficients of a transform block in [`ParsedFrame::coefs`]: its first rows. Those
-/// below are zero.
+/// Coefficients of a transform block in [`ParsedFrame::coefs`]: the first columns of its
+/// first rows, row by row. All others are zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoefRange {
     pub start: u32,
-    pub len: u16,
+    pub columns: u8,
+    pub rows: u8,
 }
 
 /// Transform block for the deblocking filter. Packed into one word, because there are many.
@@ -551,9 +552,15 @@ pub struct ParsedFrame {
 }
 
 impl ParsedFrame {
-    /// The stored rows of the coefficients of a transform block.
-    pub fn coefs_in(&self, range: CoefRange) -> &[i32] {
-        &self.coefs[range.start as usize..][..range.len.into()]
+    /// The coefficients of a transform block with the given number of columns and rows.
+    pub fn coefs_in(&self, range: CoefRange, (w, h): (usize, usize)) -> Vec<i32> {
+        let columns = usize::from(range.columns);
+        let stored = self.coefs[range.start as usize..].chunks(columns);
+        let mut coefs = vec![0; w * h];
+        for (row, stored) in coefs.chunks_mut(w).zip(stored).take(range.rows.into()) {
+            row[..columns].copy_from_slice(stored);
+        }
+        coefs
     }
 
     /// The transform block of each 4x4 unit of a plane, which has `size` (rows, columns).

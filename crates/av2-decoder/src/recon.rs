@@ -10,7 +10,7 @@ use av2_dsp::intra::{self, mode, Directional, Prediction, Site};
 use av2_dsp::plane::Plane;
 use av2_dsp::secondary::{self, Secondary};
 use av2_dsp::transform::{self, TxKind};
-use std::{borrow::Cow, sync::Arc};
+use std::sync::Arc;
 
 // Values of PlaneTxType.
 const ADST_ADST: u8 = 3;
@@ -40,12 +40,20 @@ pub enum Step {
 
 /// The residual of a transform block.
 #[derive(Clone, Debug)]
-pub enum Residual<'a> {
-    /// Dequantized coefficients in `TxSize::coded_dims`, for this transform. Rows of zeros at
-    /// the end can be missing.
-    Transform(TxKind, Cow<'a, [i32]>),
+pub enum Residual {
+    /// Dequantized coefficients for this transform.
+    Transform(TxKind, Coefs),
     /// The residual itself, in `TxSize::coded_dims`.
     Lossless(Vec<i32>),
+}
+
+/// Dequantized coefficients of a transform block.
+#[derive(Clone, Debug)]
+pub enum Coefs {
+    /// As the parser stored them
+    Stored(CoefRange),
+    /// The result of other steps, in `TxSize::coded_dims`.
+    New(Vec<i32>),
 }
 
 pub struct Reconstruction<'a> {
@@ -253,23 +261,34 @@ impl<'a> Reconstruction<'a> {
 
     /// The part of reconstruct() before the inverse primary transform. `None` if
     /// the block has no residual.
-    pub fn residual(&self, tx: &TxBlock) -> Option<Residual<'a>> {
+    pub fn residual(&self, tx: &TxBlock) -> Option<Residual> {
         if tx.coefs == [None, None] {
             return None;
         }
         let b = &self.parsed.blocks[tx.block as usize];
         let bit_depth = self.bit_depth();
         let (tw, th) = tx.size.coded_dims();
-        let stored = |range: Option<CoefRange>| range.map(|range| self.parsed.coefs_in(range));
-        let mut coefs = Cow::Borrowed(stored(tx.coefs[0]).unwrap_or_default());
-        if tx.cctx_type != 0 {
-            let [u, v] = tx.coefs.map(stored);
-            let plane = usize::from(tx.plane);
-            coefs = vec![0; tw * th].into();
-            secondary::inverse_cctx(tx.cctx_type, plane, u, v, bit_depth, coefs.to_mut());
-        } else if tx.sec_tx_type != 0 || b.lossless {
-            coefs.to_mut().resize(tw * th, 0);
+        let [first, second] = tx.coefs;
+        let transform = |coefs| {
+            let ddt = self.seq.enable_inter_ddt && b.is_inter && b.inter.intrabc.is_none();
+            let kind = TxKind::from_tx_type(tx.tx_type.into(), tx.size, ddt)
+                .expect("the parser only returns valid transform types");
+            Some(Residual::Transform(kind, coefs))
+        };
+        if let (Some(range), 0, 0, false) = (first, tx.cctx_type, tx.sec_tx_type, b.lossless) {
+            return transform(Coefs::Stored(range));
         }
+        let stored =
+            |range: Option<CoefRange>| range.map(|range| self.parsed.coefs_in(range, (tw, th)));
+        let mut coefs = if tx.cctx_type != 0 {
+            let (u, v) = (stored(first), stored(second));
+            let mut coefs = vec![0; tw * th];
+            let (plane, u, v) = (usize::from(tx.plane), u.as_deref(), v.as_deref());
+            secondary::inverse_cctx(tx.cctx_type, plane, u, v, bit_depth, &mut coefs);
+            coefs
+        } else {
+            stored(first).unwrap_or_else(|| vec![0; tw * th])
+        };
         if tx.sec_tx_type != 0 {
             let delta = [0, 1, -1, 0][usize::from(b.mrl_index)];
             let mode = mode::angle(b.y_mode, b.angle_delta_y).map_or(b.y_mode, |angle| {
@@ -281,13 +300,10 @@ impl<'a> Reconstruction<'a> {
             } else {
                 Secondary { kind: tx.sec_tx_type, set: tx.stx_set, adst, mode }
             };
-            secondary::inverse(tx.size, &secondary, bit_depth, coefs.to_mut());
+            secondary::inverse(tx.size, &secondary, bit_depth, &mut coefs);
         }
         if !b.lossless {
-            let ddt = self.seq.enable_inter_ddt && b.is_inter && b.inter.intrabc.is_none();
-            let kind = TxKind::from_tx_type(tx.tx_type.into(), tx.size, ddt)
-                .expect("the parser only returns valid transform types");
-            return Some(Residual::Transform(kind, coefs));
+            return transform(Coefs::New(coefs));
         }
         let mut residual = if tx.tx_type == IDTX {
             transform::lossless_identity(tx.size, &coefs)
@@ -307,9 +323,10 @@ impl<'a> Reconstruction<'a> {
         let residual = match self.residual(tx) {
             None => return,
             Some(Residual::Transform(kind, coefs)) => {
-                let (tw, th) = tx.size.coded_dims();
-                let mut coefs = coefs.into_owned();
-                coefs.resize(tw * th, 0);
+                let coefs = match coefs {
+                    Coefs::Stored(range) => self.parsed.coefs_in(range, tx.size.coded_dims()),
+                    Coefs::New(coefs) => coefs,
+                };
                 transform::inverse_2d(tx.size, kind, bit_depth, &coefs)
             }
             Some(Residual::Lossless(residual)) => residual,

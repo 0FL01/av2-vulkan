@@ -12,7 +12,7 @@ use av2_bitstream::*;
 use av2_decoder::{
     copy::BlockCopy,
     plan::{Blend, BlendStep},
-    recon::{Reconstruction, Residual, Step},
+    recon::{Coefs, Reconstruction, Residual, Step},
 };
 use av2_dsp::{
     cfl::{self, Alpha},
@@ -707,7 +707,15 @@ impl Piece {
             Some(Residual::Transform(kind, coefs)) => {
                 block.info |= RESIDUAL;
                 let start = layout.offset + site.y * layout.stride + site.x;
-                self.transforms.push_at(start, layout.stride, tx.size, kind, &coefs);
+                let transforms = &mut self.transforms;
+                match coefs {
+                    Coefs::Stored(range) => {
+                        transforms.push_stored(start, layout.stride, tx.size, kind, range);
+                    }
+                    Coefs::New(coefs) => {
+                        transforms.push_at(start, layout.stride, tx.size, kind, &coefs);
+                    }
+                }
             }
             Some(Residual::Lossless(residual)) => {
                 block.info |= RAW_RESIDUAL;
@@ -773,7 +781,7 @@ impl PreparedBlocks {
             pieces
         });
         let mut transforms = TransformBatch::with_parts(bands.count());
-        transforms.reserve(pieces.iter().map(|piece| &piece.transforms));
+        transforms.reserve(parsed.coefs.len(), pieces.iter().map(|piece| &piece.transforms));
         let mut raw = Vec::with_capacity(pieces.iter().map(|piece| piece.raw.len()).sum());
         for piece in &mut pieces {
             for (block, _) in piece.blocks.iter_mut().flatten() {

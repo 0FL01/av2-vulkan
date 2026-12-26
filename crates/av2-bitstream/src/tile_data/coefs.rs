@@ -245,9 +245,7 @@ impl TileParser<'_> {
         let start = self.out.coefs.len();
         let quant = self.dequantizer(b, plane, size, tx_type, use_tcq);
 
-        // Large blocks rarely have coefficients in the lower rows, so only the others are
-        // stored.
-        let (cul_level, dc_category) = if use_fsc {
+        let ((cul_level, dc_category), (columns, rows)) = if use_fsc {
             self.out.coefs.resize(start + tw * th, 0);
             let bob = scan.len() - eob;
             let result = self.fsc_coefs(size_ctx.min(2), scan, bob, tw, start)?;
@@ -256,7 +254,7 @@ impl TileParser<'_> {
                     *value = quant.apply(pos, value.unsigned_abs(), *value < 0);
                 }
             }
-            result
+            (result, (tw, th))
         } else {
             let count = |values: &[u8], n| values.iter().filter(|&&v| v == n).count();
             let edges = [&self.above[plane].dc[above], &self.left[plane].dc[left]];
@@ -276,9 +274,9 @@ impl TileParser<'_> {
         self.above[plane].dc[above_all].fill(dc_category);
         self.left[plane].level[left_all.clone()].fill(cul_level);
         self.left[plane].dc[left_all].fill(dc_category);
-        let len = self.out.coefs.len() - start;
-        self.level.clear(tw, len / tw);
-        residual.coefs = Some(CoefRange { start: to_index(start)?, len: len as u16 });
+        self.level.clear(columns, rows);
+        let (columns, rows) = (columns as u8, rows as u8);
+        residual.coefs = Some(CoefRange { start: to_index(start)?, columns, rows });
         Ok(residual)
     }
 
@@ -549,8 +547,8 @@ impl TileParser<'_> {
         Ok((cul_level as u8, dc_category))
     }
 
-    /// The part of coeffs() without useFsc. Returns culLevel and dcCategory.
-    fn regular_coefs(&mut self, block: &Regular, scan: &[u16]) -> Result<(u8, u8)> {
+    /// The part of coeffs() without useFsc.
+    fn regular_coefs(&mut self, block: &Regular, scan: &[u16]) -> Result<RegularResult> {
         // Separate code for the most common kinds of blocks saves many branches.
         match (block.plane, block.class) {
             (0, TxClass::TwoD) => self.coefs_of_kind::<true, true>(block, scan),
@@ -564,14 +562,15 @@ impl TileParser<'_> {
         &mut self,
         block: &Regular,
         scan: &[u16],
-    ) -> Result<(u8, u8)> {
+    ) -> Result<RegularResult> {
         let &Regular { plane, class, size_ctx, dc_sign_ctx, use_tcq, hiding, tw, area, .. } = block;
         let plane = if LUMA { 0 } else { plane.max(1) };
         let class = if TWO_D { TxClass::TwoD } else { class };
         let (sym, cdf, level) = (&mut self.sym, &mut self.coef_cdf, &mut self.level);
         let found = &mut *self.found;
         let mut count = 0;
-        let mut last = 0;
+        // Most blocks only have coefficients in the first rows and columns.
+        let (mut rows, mut columns) = (0, 0);
         let w_log2 = tw.ilog2();
         let split = |pos: u16| (usize::from(pos >> w_log2), usize::from(pos) & (tw - 1));
         let two_d = class == TxClass::TwoD;
@@ -673,13 +672,13 @@ impl TileParser<'_> {
             if value != 0 || c == 0 && hidden && parity > 0 {
                 found[count] = Found { pos, value, low, q0 };
                 count += 1;
-                last = last.max(pos);
+                (rows, columns) = (rows.max(row + 1), columns.max(col + 1));
             }
         }
 
         // Signs and the rest of large coefficients
         let start = self.out.coefs.len();
-        self.out.coefs.resize(start + ((usize::from(last) >> w_log2) + 1) * tw, 0);
+        self.out.coefs.resize(start + rows * columns, 0);
         let quants = &mut self.out.coefs[start..];
         let mut average = 0;
         let mut cul_level = 0;
@@ -728,9 +727,9 @@ impl TileParser<'_> {
             if use_tcq {
                 quant = (quant * 2).saturating_sub(u32::from(q0));
             }
-            quants[usize::from(pos)] = block.quant.apply(usize::from(pos), quant, sign);
+            quants[row * columns + col] = block.quant.apply(usize::from(pos), quant, sign);
         }
-        Ok((cul_level as u8, dc_category))
+        Ok(((cul_level as u8, dc_category), (columns, rows)))
     }
 
     /// The parameters of the dequantization process, section 7.14.4.
@@ -803,6 +802,9 @@ pub(super) struct Found {
 
 /// Memory for the coefficients of the largest block.
 pub(super) type FoundList = [Found; 32 * 32];
+
+/// culLevel and dcCategory, then the number of columns and rows that are stored.
+type RegularResult = ((u8, u8), (usize, usize));
 
 /// Properties of a block for [`TileParser::regular_coefs`].
 struct Regular {

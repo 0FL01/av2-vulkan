@@ -4,6 +4,7 @@ use crate::{
     Buffer, Context, Error, MemoryUse, Result,
 };
 use ash::vk;
+use av2_bitstream::CoefRange;
 use av2_dsp::transform::{Tx1d, TxKind, TxSize};
 use std::{
     collections::BTreeMap,
@@ -27,6 +28,38 @@ struct Block {
     nonzero: u32,
 }
 
+impl Block {
+    /// `coefs` is the position of the first of the `nonzero` columns by rows.
+    fn new(
+        (dst, stride): (usize, usize),
+        (size, kind): (TxSize, TxKind),
+        coefs: u32,
+        nonzero: (usize, usize),
+    ) -> (Key, Self) {
+        let (w, h) = size.coded_dims();
+        assert!(nonzero.0 <= w && nonzero.1 <= h);
+        assert!(dst.is_multiple_of(2) && stride.is_multiple_of(2), "samples come in pairs");
+        let (types, lossless) = match kind {
+            TxKind::Lossy { row, col } => {
+                let valid = |t: Tx1d, n| t == Tx1d::Identity || t.kernel(n).is_some();
+                assert!(valid(row, w) && valid(col, h), "no {kind:?} for {size:?}");
+                (row as u32 | (col as u32) << 4, false)
+            }
+            TxKind::Wht => {
+                assert_eq!(size, TxSize::TX_4X4);
+                (0, true)
+            }
+        };
+        let block = Self {
+            coefs,
+            dst: dst as u32,
+            types: types | (stride as u32) << 8,
+            nonzero: nonzero.0 as u32 | (nonzero.1 as u32) << 16,
+        };
+        ((size.index(), lossless), block)
+    }
+}
+
 /// (transform size, lossless): blocks that share a pipeline.
 type Key = (usize, bool);
 
@@ -34,6 +67,11 @@ type Key = (usize, bool);
 pub struct TransformBatch {
     /// Separate for each part that has its own commands
     parts: Vec<BTreeMap<Key, Vec<Block>>>,
+    /// Blocks with coefficients from the parser. [`TransformBatch::append`] moves them to
+    /// `parts`.
+    stored: BTreeMap<Key, Vec<Block>>,
+    /// The number of coefficients from the parser, which come before the others.
+    stored_coefs: usize,
     coefs: Vec<i32>,
     /// One past the largest (x, y) that a block touches.
     extent: (usize, usize),
@@ -49,8 +87,14 @@ impl Default for TransformBatch {
 impl TransformBatch {
     /// A batch for a frame that is split.
     pub(crate) fn with_parts(count: usize) -> Self {
-        let parts = vec![BTreeMap::new(); count];
-        Self { parts, coefs: Vec::new(), extent: (0, 0), stride: 0 }
+        Self {
+            parts: vec![BTreeMap::new(); count],
+            stored: BTreeMap::new(),
+            stored_coefs: 0,
+            coefs: Vec::new(),
+            extent: (0, 0),
+            stride: 0,
+        }
     }
 
     /// `stride` is the distance between rows of the plane, in samples.
@@ -69,8 +113,7 @@ impl TransformBatch {
         self.push_at(y * self.stride + x, self.stride, size, kind, coefs);
     }
 
-    /// Adds a block whose first sample has the index `dst`. `coefs` can leave out rows of
-    /// zeros at the end.
+    /// Adds a block whose first sample has the index `dst`.
     pub(crate) fn push_at(
         &mut self,
         dst: usize,
@@ -80,19 +123,7 @@ impl TransformBatch {
         coefs: &[i32],
     ) {
         let (w, h) = size.coded_dims();
-        assert!(coefs.len() <= w * h && coefs.len().is_multiple_of(w));
-        assert!(dst.is_multiple_of(2) && stride.is_multiple_of(2), "samples come in pairs");
-        let (types, lossless) = match kind {
-            TxKind::Lossy { row, col } => {
-                let valid = |t: Tx1d, n| t == Tx1d::Identity || t.kernel(n).is_some();
-                assert!(valid(row, w) && valid(col, h), "no {kind:?} for {size:?}");
-                (row as u32 | (col as u32) << 4, false)
-            }
-            TxKind::Wht => {
-                assert_eq!(size, TxSize::TX_4X4);
-                (0, true)
-            }
-        };
+        assert_eq!(coefs.len(), w * h);
         // Leave out the high frequencies, which are zero in most blocks.
         let (mut columns, mut rows) = (0, 0);
         for (y, row) in coefs.chunks(w).enumerate() {
@@ -103,33 +134,49 @@ impl TransformBatch {
                 rows = y + 1;
             }
         }
-        let block = Block {
-            coefs: self.coefs.len() as u32,
-            dst: dst as u32,
-            types: types | (stride as u32) << 8,
-            nonzero: columns as u32 | (rows as u32) << 16,
-        };
-        if lossless {
+        if kind == TxKind::Wht {
             (columns, rows) = (w, h);
         }
+        let start = self.coefs.len() as u32;
+        let (key, block) = Block::new((dst, stride), (size, kind), start, (columns, rows));
         for row in coefs.chunks(w).take(rows) {
             self.coefs.extend_from_slice(&row[..columns]);
         }
-        self.parts[0].entry((size.index(), lossless)).or_default().push(block);
+        self.parts[0].entry(key).or_default().push(block);
     }
 
-    /// Makes room for the coefficients of other batches, to avoid copies.
-    pub(crate) fn reserve<'a>(&mut self, others: impl Iterator<Item = &'a Self>) {
+    /// The same for a block whose coefficients are among those given to
+    /// [`TransformPass::prepare`].
+    pub(crate) fn push_stored(
+        &mut self,
+        dst: usize,
+        stride: usize,
+        size: TxSize,
+        kind: TxKind,
+        coefs: CoefRange,
+    ) {
+        let dims = (coefs.columns.into(), coefs.rows.into());
+        let (key, block) = Block::new((dst, stride), (size, kind), coefs.start, dims);
+        self.stored.entry(key).or_default().push(block);
+    }
+
+    /// Makes room for the coefficients of other batches, to avoid copies. `stored` is the
+    /// number of coefficients from the parser.
+    pub(crate) fn reserve<'a>(&mut self, stored: usize, others: impl Iterator<Item = &'a Self>) {
+        self.stored_coefs = stored;
         self.coefs.reserve(others.map(|other| other.coefs.len()).sum());
     }
 
     /// Adds the blocks of another batch for the same plane to a part.
     pub(crate) fn append(&mut self, part: usize, other: Self) {
-        let start = self.coefs.len() as u32;
+        let start = (self.stored_coefs + self.coefs.len()) as u32;
         self.coefs.extend_from_slice(&other.coefs);
         for (key, blocks) in other.parts.into_iter().flatten() {
             let moved = blocks.into_iter().map(|b| Block { coefs: b.coefs + start, ..b });
             self.parts[part].entry(key).or_default().extend(moved);
+        }
+        for (key, blocks) in other.stored {
+            self.parts[part].entry(key).or_default().extend(blocks);
         }
         let (w, h) = other.extent;
         self.extent = (self.extent.0.max(w), self.extent.1.max(h));
@@ -238,7 +285,9 @@ impl TransformPass {
     }
 
     /// Uploads a batch and creates the pipelines it needs. No submission may use the last one.
-    pub(crate) fn prepare(&mut self, batch: &TransformBatch) -> Result<()> {
+    /// `stored` are the coefficients from the parser, as many as the batch expects.
+    pub(crate) fn prepare(&mut self, batch: &TransformBatch, stored: &[i32]) -> Result<()> {
+        assert_eq!(stored.len(), batch.stored_coefs);
         for &key in batch.parts.iter().flat_map(BTreeMap::keys) {
             self.add_shader(key)?;
         }
@@ -246,8 +295,8 @@ impl TransformPass {
         let start = Instant::now();
         let count = batch.parts.iter().flat_map(BTreeMap::values).map(Vec::len).sum();
         let blocks = Buffer::reserve(&mut self.blocks, context, count, MemoryUse::Upload)?;
-        let coefs =
-            Buffer::reserve(&mut self.coefs, context, batch.coefs.len(), MemoryUse::Upload)?;
+        let coef_count = stored.len() + batch.coefs.len();
+        let coefs = Buffer::reserve(&mut self.coefs, context, coef_count, MemoryUse::Upload)?;
         self.times.allocate = start.elapsed();
 
         let start = Instant::now();
@@ -256,7 +305,8 @@ impl TransformPass {
             blocks.write(at, group);
             at += group.len();
         }
-        coefs.write(0, &batch.coefs);
+        coefs.write(0, stored);
+        coefs.write(stored.len(), &batch.coefs);
         self.times.upload = start.elapsed();
         Ok(())
     }
@@ -313,7 +363,7 @@ impl TransformPass {
         let start = Instant::now();
         samples.write(0, plane);
         let uploaded = start.elapsed();
-        self.prepare(batch)?;
+        self.prepare(batch, &[])?;
         self.set_target(target);
         let mut times = self.times;
         times.allocate += allocated;
