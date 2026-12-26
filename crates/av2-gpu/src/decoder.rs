@@ -20,8 +20,9 @@ use std::{
 const FRAMES_IN_FLIGHT: usize = 8;
 /// OBUs that wait for the parser.
 const QUEUE_LENGTH: usize = 4;
-/// Most threads that decode frames. Each needs memory for one.
-const MAX_FRAME_THREADS: usize = 48;
+/// Most threads that decode frames. Each needs memory for one, and more than this only take
+/// room in the caches from each other.
+const MAX_FRAME_THREADS: usize = 32;
 /// More threads, which look for key frames further ahead in the stream. These take much longer
 /// than others, all later frames wait for them, and a thread keeps its frame until the device has it.
 const KEY_FRAME_THREADS: usize = 4;
