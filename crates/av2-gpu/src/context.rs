@@ -271,17 +271,17 @@ impl Context {
         if regions.is_empty() {
             return;
         }
-        barrier(&self.device, commands, ANY_ACCESS, ANY_ACCESS);
+        barrier(&self.device, commands, commands.any_access, commands.any_access);
         unsafe { self.device.cmd_copy_buffer(commands.raw, from, to, &regions) };
-        barrier(&self.device, commands, ANY_ACCESS, ANY_ACCESS);
+        barrier(&self.device, commands, commands.any_access, commands.any_access);
     }
 
     /// Fills a buffer with zeros, after all earlier commands and before all later ones
     /// on the device.
     pub(crate) fn clear_buffer(&self, commands: Commands, buffer: vk::Buffer) {
-        barrier(&self.device, commands, ANY_ACCESS, ANY_ACCESS);
+        barrier(&self.device, commands, commands.any_access, commands.any_access);
         unsafe { self.device.cmd_fill_buffer(commands.raw, buffer, 0, vk::WHOLE_SIZE, 0) };
-        barrier(&self.device, commands, ANY_ACCESS, ANY_ACCESS);
+        barrier(&self.device, commands, commands.any_access, commands.any_access);
     }
 
     /// Records commands, submits them after `after`, and waits until they finish. Returns the
@@ -486,6 +486,8 @@ impl Drop for Context {
 pub(crate) struct Commands {
     pub raw: vk::CommandBuffer,
     queries: vk::QueryPool,
+    /// All that commands on this kind of queue can do with a buffer
+    pub any_access: Access,
 }
 
 /// A queue with the number of its last submission.
@@ -513,6 +515,7 @@ pub(crate) struct Point {
 pub(crate) struct Submission {
     context: Arc<Context>,
     pool: vk::CommandPool,
+    any_access: Access,
     /// `TIMESTAMPS` queries; null if the queue does not support them.
     queries: vk::QueryPool,
     buffers: Vec<vk::CommandBuffer>,
@@ -523,18 +526,24 @@ pub(crate) struct Submission {
 
 impl Submission {
     pub fn new(context: &Arc<Context>) -> Result<Self> {
-        Self::with_family(context, context.families[0], context.timestamp_bits != 0)
+        Self::with_family(context, context.families[0], ANY_ACCESS, context.timestamp_bits != 0)
     }
 
     /// For [`Context::copy_queue`].
     pub fn for_copies(context: &Arc<Context>) -> Result<Self> {
-        Self::with_family(context, context.families[1], false)
+        Self::with_family(context, context.families[1], COPY_ACCESS, false)
     }
 
-    fn with_family(context: &Arc<Context>, family: u32, has_timestamps: bool) -> Result<Self> {
+    fn with_family(
+        context: &Arc<Context>,
+        family: u32,
+        any_access: Access,
+        has_timestamps: bool,
+    ) -> Result<Self> {
         let mut new = Self {
             context: context.clone(),
             pool: vk::CommandPool::null(),
+            any_access,
             queries: vk::QueryPool::null(),
             buffers: Vec::new(),
             used: 0,
@@ -584,7 +593,11 @@ impl Submission {
                 .command_buffer_count(1);
             self.buffers.extend(unsafe { device.allocate_command_buffers(&info)? });
         }
-        let commands = Commands { raw: self.buffers[self.used], queries: self.queries };
+        let commands = Commands {
+            raw: self.buffers[self.used],
+            queries: self.queries,
+            any_access: self.any_access,
+        };
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         unsafe { device.begin_command_buffer(commands.raw, &begin)? };
@@ -592,7 +605,7 @@ impl Submission {
             let count = TIMESTAMPS as u32;
             unsafe { device.cmd_reset_query_pool(commands.raw, self.queries, 0, count) };
         }
-        barrier(device, commands, ANY_ACCESS, ANY_ACCESS);
+        barrier(device, commands, self.any_access, self.any_access);
         record(commands);
         unsafe { device.end_command_buffer(commands.raw)? };
         self.used += 1;
@@ -759,6 +772,13 @@ pub(crate) const ANY_ACCESS: Access = (
         SHADER_ACCESS.1.as_raw()
             | vk::AccessFlags2::TRANSFER_READ.as_raw()
             | vk::AccessFlags2::TRANSFER_WRITE.as_raw(),
+    ),
+);
+/// The part of [`ANY_ACCESS`] that a queue without shaders allows.
+const COPY_ACCESS: Access = (
+    vk::PipelineStageFlags2::ALL_TRANSFER,
+    vk::AccessFlags2::from_raw(
+        vk::AccessFlags2::TRANSFER_READ.as_raw() | vk::AccessFlags2::TRANSFER_WRITE.as_raw(),
     ),
 );
 pub(crate) const HOST_READ: Access = (vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ);

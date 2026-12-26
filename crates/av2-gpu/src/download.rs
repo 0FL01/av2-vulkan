@@ -1,6 +1,6 @@
 //! Copies of decoded pictures in host memory.
 use crate::{
-    context::{barrier, Submission, ANY_ACCESS, HOST_READ},
+    context::{barrier, Commands, Submission, ANY_ACCESS, HOST_READ},
     program::{shader, Program},
     Buffer, Context, MemoryUse, Picture, PlaneLayout, Result,
 };
@@ -117,9 +117,9 @@ impl Downloader {
             source = target;
         }
         if source != bytes {
-            let copy = |commands| {
+            let copy = |commands: Commands| {
                 context.copy_buffer(commands, source, bytes, size as u64);
-                barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
+                barrier(&context.device, commands, commands.any_access, HOST_READ);
             };
             match (&mut slot.copies, context.copy_queue()) {
                 (Some(copies), Some(queue)) => copies.submit(queue, after, copy)?,
