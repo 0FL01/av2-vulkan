@@ -28,14 +28,13 @@ impl TileParser<'_> {
         let is_cfl = b.has_chroma && !b.is_inter && b.uv_mode == mode::UV_CFL;
         // Chroma from luma has to wait for all of the luma.
         let late = is_cfl && (double_w || double_h);
-        let mut order = Vec::new();
-        for start_y in (0..rows).step_by(2) {
-            for start_x in (0..cols).step_by(2) {
-                for y in start_y..(start_y + 2).min(rows) {
-                    order.extend((start_x..(start_x + 2).min(cols)).map(|x| (y, x)));
-                }
-            }
-        }
+        let squares = (0..rows)
+            .step_by(2)
+            .flat_map(|start_y| (0..cols).step_by(2).map(move |start_x| (start_y, start_x)));
+        let order = squares.flat_map(|(start_y, start_x)| {
+            let in_row = move |y| (start_x..(start_x + 2).min(cols)).map(move |x| (y, x));
+            (start_y..(start_y + 2).min(rows)).flat_map(in_row)
+        });
         for (y, x) in order {
             let at_start = (!double_w || x & 1 == 0) && (!double_h || y & 1 == 0);
             let at_end = (!double_w || x & 1 == 1) && (!double_h || y & 1 == 1);
@@ -155,21 +154,17 @@ impl TileParser<'_> {
         let (ss_x, ss_y) = self.ss;
         let base = (self.chroma_row >> ss_y, self.chroma_col >> ss_x);
         let start = (base.0 + ((chunk_y * 16) >> ss_y), base.1 + ((chunk_x * 16) >> ss_x));
-        let mut positions = Vec::new();
         // A late reconstruction covers the single transform of the first chunk.
         let (h, w) = if steps.parse {
             (area.h4() << u32::from(double_h), area.w4() << u32::from(double_w))
         } else {
             (1, 1)
         };
-        for y in (0..h).step_by(step_y) {
-            for x in (0..w).step_by(step_x) {
-                let at = (start.0 + y, start.1 + x);
-                if at.0 < self.mi_rows >> ss_y && at.1 < self.mi_cols >> ss_x {
-                    positions.push(at);
-                }
-            }
-        }
+        let end =
+            ((start.0 + h).min(self.mi_rows >> ss_y), (start.1 + w).min(self.mi_cols >> ss_x));
+        let columns = (start.1..end.1).step_by(step_x);
+        let rows = (start.0..end.0).step_by(step_y);
+        let positions = rows.flat_map(|row| columns.clone().map(move |col| (row, col)));
         if self.is_cctx_allowed(b, plane_size) {
             for at in positions {
                 if steps.parse {
@@ -186,7 +181,7 @@ impl TileParser<'_> {
             }
         } else {
             for plane in 1..=2 {
-                for &at in &positions {
+                for at in positions.clone() {
                     if steps.parse {
                         self.saved.planes[plane - 1] = self.chroma_coeffs(b, plane, at, size)?;
                         if plane == 1 {
@@ -229,7 +224,7 @@ impl TileParser<'_> {
         let [u, v] = self.saved.planes;
         let own = self.saved.planes[plane - 1];
         let cctx_type = self.saved.cctx_type;
-        debug_assert_eq!(index as usize + 1, self.out.blocks.len());
+        debug_assert_eq!(index as usize, self.out.blocks.len());
         let coefs = if cctx_type == 0 { [own.coefs, None] } else { [u.coefs, v.coefs] };
         if b.is_inter && coefs == [None; 2] {
             return self.mark_decoded(plane, (r, c), size);

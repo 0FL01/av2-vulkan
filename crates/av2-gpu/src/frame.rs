@@ -143,7 +143,8 @@ impl PreparedFrame {
         let (blocks, transforms) = PreparedBlocks::new(&frame, &layouts, bands);
         let blends = |band| band_blends(&frame, &motion, bands, band);
         let can_wait = context.runs_all_workgroups;
-        let predict = PredictInput::new(&frame, blocks, bands, blends, &layouts, can_wait);
+        let pool = &context.writers;
+        let predict = PredictInput::new(&frame, blocks, bands, blends, &layouts, can_wait, pool);
         let times = FrameTimes { prepare: start.elapsed(), ..FrameTimes::default() };
         Self { frame, submissions, bands, layouts, transforms, predict, filters, times }
     }

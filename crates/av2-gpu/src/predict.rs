@@ -20,7 +20,7 @@ use av2_dsp::{
     intra::{DirectionalSetup, Prediction, Site, DR_INTERP_FILTER},
     tables::intra::{DIP_WEIGHTS, DR_INTRA_DERIVATIVE},
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Mirrors `Block` in shaders/predict.comp.
 #[repr(C)]
@@ -195,8 +195,8 @@ impl Block {
     }
 }
 
-/// One more than the index of the last block that wrote each 4x4 unit of each plane;
-/// zero for none.
+/// The number of the last block that wrote each 4x4 unit of each plane, counted from one
+/// over all frames that used the memory; zero for none.
 struct Writers {
     units: [Vec<u32>; 3],
     stride: [usize; 3],
@@ -204,8 +204,32 @@ struct Writers {
     /// same samples as others.
     ends: Vec<(u16, u16)>,
     ss: (u32, u32),
-    /// The number of blocks in earlier bands. Those are always complete.
+    /// The number of blocks in earlier frames that used the same memory
+    first: u32,
+    /// The same with those in earlier bands. All of these are complete.
     earlier: u32,
+}
+
+/// Memory for the next frames, because setting it to zero takes time.
+#[derive(Default)]
+pub(crate) struct WriterPool(Mutex<Vec<Writers>>);
+
+impl WriterPool {
+    fn lock(&self) -> MutexGuard<'_, Vec<Writers>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn take(&self, layouts: &[PlaneLayout], ss: (u32, u32)) -> Writers {
+        let used = self.lock().pop();
+        // The numbers of the blocks go on where the last frame ended.
+        used.filter(|writers| writers.fits(layouts) && writers.earlier < u32::MAX / 2)
+            .map(|writers| writers.for_next_frame(ss))
+            .unwrap_or_else(|| Writers::new(layouts, ss))
+    }
+
+    fn give_back(&self, writers: Writers) {
+        self.lock().push(writers);
+    }
 }
 
 /// Finds the blocks that each block reads. Its level is one more than the highest
@@ -229,18 +253,36 @@ impl Writers {
     const PADDING: usize = 32;
 
     fn new(layouts: &[PlaneLayout], ss: (u32, u32)) -> Self {
-        let size = |i: usize| {
-            layouts.get(i).map_or((0, 0), |plane| {
-                (plane.width / 4 + Self::PADDING, plane.height / 4 + Self::PADDING)
-            })
-        };
+        let size = |i| Self::size(layouts, i);
         Self {
             units: std::array::from_fn(|i| vec![0; size(i).0 * size(i).1]),
             stride: std::array::from_fn(|i| size(i).0),
             ends: Vec::new(),
             ss,
+            first: 0,
             earlier: 0,
         }
+    }
+
+    /// The columns and rows of a plane with the padding.
+    fn size(layouts: &[PlaneLayout], plane: usize) -> (usize, usize) {
+        layouts.get(plane).map_or((0, 0), |plane| {
+            (plane.width / 4 + Self::PADDING, plane.height / 4 + Self::PADDING)
+        })
+    }
+
+    /// Whether the memory has the right size for a frame.
+    fn fits(&self, layouts: &[PlaneLayout]) -> bool {
+        (0..3).all(|i| {
+            let (columns, rows) = Self::size(layouts, i);
+            self.stride[i] == columns && self.units[i].len() == columns * rows
+        })
+    }
+
+    /// Forgets all blocks.
+    fn for_next_frame(mut self, ss: (u32, u32)) -> Self {
+        self.ends.clear();
+        Self { ss, first: self.earlier, ..self }
     }
 
     /// Adds the blocks that wrote a rectangle of units to those in `list` from `start` on.
@@ -259,7 +301,7 @@ impl Writers {
             let (mut column, mut next_row) = (x, usize::MAX);
             while column < end {
                 let writer = units[row * stride + column];
-                let block = (writer as usize).wrapping_sub(1);
+                let block = writer.wrapping_sub(self.first + 1) as usize;
                 let (right, below) =
                     self.ends.get(block).map_or((0, 0), |&(x, y)| (x.into(), y.into()));
                 column = right.max(column + 1);
@@ -753,6 +795,7 @@ impl PredictInput {
         blends: impl Fn(usize) -> Vec<BlendStep>,
         layouts: &[PlaneLayout],
         can_wait: bool,
+        pool: &WriterPool,
     ) -> Self {
         let PreparedBlocks { pieces, raw } = prepared;
         let CodedFrame { sequence: seq, header, parsed, .. } = frame;
@@ -761,7 +804,7 @@ impl PredictInput {
         let mut blocks = Blocks {
             blocks: Vec::with_capacity(parsed.tx_blocks.len()),
             bawps: Vec::new(),
-            dependencies: Dependencies::new(Writers::new(layouts, ss), !frame.has_motion()),
+            dependencies: Dependencies::new(pool.take(layouts, ss), !frame.has_motion()),
         };
         let bands = (0..bands.count()).map(|band| {
             let blends = blends(band);
@@ -782,6 +825,7 @@ impl PredictInput {
             blocks.finish_band(can_wait)
         });
         let bands = bands.collect();
+        pool.give_back(blocks.dependencies.writers);
         Self { bands, raw }
     }
 }

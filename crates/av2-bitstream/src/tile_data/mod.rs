@@ -68,11 +68,22 @@ impl DecodedFlags {
     }
 }
 
-/// Luma units that chroma refers to later in the same block.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Scratch {
-    luma_tx: Grid<tx_size::LumaTx>,
-    tx_types: Grid<u8>,
+/// A value for each 4x4 luma unit of a superblock. It takes positions in the frame.
+struct SuperblockGrid<T>([[T; 64]; 64]);
+
+impl<T: Copy> SuperblockGrid<T> {
+    #[inline]
+    fn at(&self, row: usize, col: usize) -> T {
+        self.0[row % 64][col % 64]
+    }
+
+    #[inline]
+    fn fill(&mut self, (row, col): (usize, usize), (h, w): (usize, usize), value: T) {
+        let (row, col) = (row % 64, col % 64);
+        for row in &mut self.0[row..(row + h).min(64)] {
+            row[col..(col + w).min(64)].fill(value);
+        }
+    }
 }
 
 /// What all tiles of a frame have in common.
@@ -138,9 +149,9 @@ struct TileParser<'a> {
     partitions: [[u16; 24]; BlockSize::COUNT],
 
     /// LumaTxSizes, LumaTxMiddle and LumaTxScanOrder.
-    luma_tx: Grid<tx_size::LumaTx>,
+    luma_tx: SuperblockGrid<tx_size::LumaTx>,
     /// TxTypes
-    tx_types: Grid<u8>,
+    tx_types: SuperblockGrid<u8>,
     level: Box<coefs::Levels>,
     found: Box<coefs::FoundList>,
     /// EobU
@@ -166,14 +177,6 @@ pub(crate) fn parse_tile(
     let (padded_rows, padded_cols) = (padded(mi_rows), padded(mi_cols));
     let edge = |n: usize| EdgeContext { level: vec![0; n], dc: vec![0; n] };
     let Cdfs { modes, mvs, coefs } = cx.cdfs.clone();
-    let Scratch { mut luma_tx, mut tx_types } = std::mem::take(&mut out.scratch);
-    if (luma_tx.rows, luma_tx.cols) != (padded_rows, padded_cols) {
-        luma_tx.reset(padded_rows, padded_cols, Default::default());
-        tx_types.reset(padded_rows, padded_cols, 0);
-    }
-    let (start, size) = ((rows.start, cols.start), (padded(rows.len()), padded(cols.len())));
-    luma_tx.fill(start, size, Default::default());
-    tx_types.fill(start, size, 0);
     let mut parser = TileParser {
         cx,
         seq,
@@ -218,8 +221,8 @@ pub(crate) fn parse_tile(
         chroma_size: BlockSize::B4X4,
         sdp: Default::default(),
         partitions: [[0; 24]; BlockSize::COUNT],
-        luma_tx,
-        tx_types,
+        luma_tx: SuperblockGrid([[Default::default(); 64]; 64]),
+        tx_types: SuperblockGrid([[0; 64]; 64]),
         level: Default::default(),
         found: Box::new([Default::default(); 32 * 32]),
         eob_u: 0,
@@ -229,7 +232,6 @@ pub(crate) fn parse_tile(
     if !h.inter.as_ref().is_some_and(|inter| inter.is_copy) {
         parser.sym.finish()?;
     }
-    parser.out.scratch = Scratch { luma_tx: parser.luma_tx, tx_types: parser.tx_types };
     Ok(Cdfs { modes: parser.cdf, mvs: parser.mv_cdf, coefs: parser.coef_cdf })
 }
 

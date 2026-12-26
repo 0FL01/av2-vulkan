@@ -133,8 +133,9 @@ impl TileParser<'_> {
             }
         }
         b.first_tx = to_index(self.out.tx_blocks.len())?;
-        self.out.blocks.push(b.clone());
-        self.residual(&b, index)
+        self.residual(&b, index)?;
+        self.out.blocks.push(b);
+        Ok(())
     }
 
     fn reset_block_context(&mut self, b: &Block) {

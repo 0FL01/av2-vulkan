@@ -1,7 +1,6 @@
 //! Block sizes, prediction modes and the parsed form of a frame.
 use crate::frame::WienerNs;
 use crate::tables::lookup::*;
-use crate::tile_data::Scratch;
 use crate::{FrameHeader, InterHeader, SequenceHeader};
 pub use av2_dsp::intra::mode;
 use av2_dsp::transform::TxSize;
@@ -549,8 +548,6 @@ pub struct ParsedFrame {
     /// Per 64x64 block: false if bru_mode is not BRU_ACTIVE, so that the block is a copy.
     pub active: Grid<bool>,
     pub lr_units: [Grid<LrUnit>; 3],
-    /// Memory for the parser of the tiles.
-    pub(crate) scratch: Scratch,
 }
 
 impl ParsedFrame {

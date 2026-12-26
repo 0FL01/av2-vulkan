@@ -89,6 +89,8 @@ pub struct Context {
     name: String,
     /// Whether a workgroup can wait for others that started earlier.
     pub(crate) runs_all_workgroups: bool,
+    /// Kept between frames
+    pub(crate) writers: crate::predict::WriterPool,
     pub(crate) device: ash::Device,
     queues: Vec<Queue>,
     queue_family: u32,
@@ -168,6 +170,7 @@ impl Context {
             limits: properties.limits,
             name: device_name(&properties),
             runs_all_workgroups: runs_all_workgroups(&properties),
+            writers: Default::default(),
             _entry: entry,
             instance,
             debug: None,
