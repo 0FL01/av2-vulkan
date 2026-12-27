@@ -623,6 +623,22 @@ fn set_sizes(sizes: &mut [BlockSize], start: usize, len: usize, size: BlockSize)
     sizes[start..end].fill(size);
 }
 
+/// The inverse of [`intra_y_mode`] for the encoder: the index whose symbols code `joint`.
+pub fn y_mode_index_of(joint: u8, size: BlockSize, neighbors: [u8; 2]) -> Option<usize> {
+    (0..=60).find(|&index| intra_y_mode(index, size, neighbors).ok() == Some(joint))
+}
+
+/// The index of a chroma mode in the list that read_uv_mode() walks: a directional luma
+/// mode comes first, then DEFAULT_MODE_LIST_UV without it.
+pub fn uv_mode_index_of(uv_mode: u8, y_mode: u8) -> Option<usize> {
+    let directional = mode::is_directional(y_mode);
+    let first = directional.then_some(y_mode);
+    first
+        .into_iter()
+        .chain(DEFAULT_MODE_LIST_UV.into_iter().filter(|&m| Some(m) != first))
+        .position(|m| m == uv_mode)
+}
+
 /// get_intra_y_mode_set(): modes near those of the neighbors come first.
 fn intra_y_mode(index: usize, size: BlockSize, joint: [u8; 2]) -> Result<u8> {
     let Some(mut index) = index.checked_sub(NON_DIRECTIONAL_MODES.into()) else {

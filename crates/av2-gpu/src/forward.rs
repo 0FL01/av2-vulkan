@@ -12,29 +12,19 @@ use std::sync::Arc;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ForwardBlock {
-    /// First sample of the plane in the sample buffer.
-    pub base: u32,
-    /// Block origin, in samples.
-    pub bx: u32,
-    pub by: u32,
-    /// Row distance of the plane, in samples.
-    pub stride: u32,
+    /// First residual of the block in the residual buffer.
+    pub src: u32,
     /// First level of the block in the level buffer.
     pub dst: u32,
-    /// The prediction of every sample of the block.
-    pub pred: i32,
     /// The quantizer.
     pub q: i32,
     /// The dequantization shift.
     pub shift: u32,
     /// The level limit.
     pub cap: i32,
+    /// Unused so far.
     pub flags: u32,
 }
-
-/// Set in [`ForwardBlock::flags`]: average each 2x2 group of samples, for the 32x32
-/// coefficients that a 64x64 transform codes.
-pub const AVERAGE_2X2: u32 = 1;
 
 /// The coded size of one block: 32x32 coefficients.
 pub const CODED: usize = 32 * 32;
@@ -49,7 +39,7 @@ pub struct ForwardPass {
     kernels: Buffer<i32>,
     program: Program,
     // Kept between runs, because allocating is slow.
-    samples: Option<Buffer<u16>>,
+    residuals: Option<Buffer<i32>>,
     blocks: Option<Buffer<ForwardBlock>>,
     /// The shader writes here; the buffer is host-coherent, so the host reads it directly.
     levels: Option<Buffer<i32>>,
@@ -70,40 +60,41 @@ impl ForwardPass {
             kernels: Buffer::from_slice(context, &kernel_table())?,
             program: Program::new(context, 4, 12, &[(shader!("forward_transform"), &[5])])?,
             context: context.clone(),
-            samples: None,
+            residuals: None,
             blocks: None,
             levels: None,
             submission: Submission::new(context)?,
         })
     }
 
-    /// Uploads the samples that later [`ForwardPass::run_blocks`] calls index into with
-    /// the `base` and `stride` of their blocks. Call once per frame.
-    pub fn set_samples(&mut self, samples: &[u16]) -> Result<()> {
-        let context = self.context.clone();
-        let buffer =
-            Buffer::reserve(&mut self.samples, &context, samples.len(), MemoryUse::Upload)?;
-        buffer.write(0, samples);
-        Ok(())
-    }
-
     /// Computes the quantized levels of `blocks` into `levels`, which must have room for
-    /// [`CODED`] values per block. The samples come from the last [`ForwardPass::set_samples`].
-    pub fn run_blocks(&mut self, blocks: &[ForwardBlock], levels: &mut [i32]) -> Result<()> {
+    /// [`CODED`] values per block. `residuals` holds the residual of each block (one
+    /// value per coded position) at the blocks' `src`.
+    pub fn run(
+        &mut self,
+        residuals: &[i32],
+        blocks: &[ForwardBlock],
+        levels: &mut [i32],
+    ) -> Result<()> {
         assert_eq!(levels.len(), blocks.len() * CODED);
         if blocks.is_empty() {
             return Ok(());
         }
         let context = self.context.clone();
-        let Some(sample_buf) = &self.samples else {
-            return Err(Error::Limit("no samples uploaded"));
-        };
+        let residual_buf =
+            Buffer::reserve(&mut self.residuals, &context, residuals.len(), MemoryUse::Upload)?;
+        residual_buf.write(0, residuals);
         let block_buf =
             Buffer::reserve(&mut self.blocks, &context, blocks.len(), MemoryUse::Upload)?;
         block_buf.write(0, blocks);
         let level_buf =
             Buffer::reserve(&mut self.levels, &context, levels.len(), MemoryUse::Upload)?;
-        self.program.set_buffers(&[sample_buf.raw, block_buf.raw, self.kernels.raw, level_buf.raw]);
+        self.program.set_buffers(&[
+            residual_buf.raw,
+            block_buf.raw,
+            self.kernels.raw,
+            level_buf.raw,
+        ]);
 
         let count = blocks.len();
         self.submission.reset()?;
@@ -117,16 +108,5 @@ impl ForwardPass {
         // The buffer is host-coherent and the submission has completed.
         level_buf.read(0, levels)?;
         Ok(())
-    }
-
-    /// [`ForwardPass::set_samples`] and [`ForwardPass::run_blocks`] in one call.
-    pub fn run(
-        &mut self,
-        samples: &[u16],
-        blocks: &[ForwardBlock],
-        levels: &mut [i32],
-    ) -> Result<()> {
-        self.set_samples(samples)?;
-        self.run_blocks(blocks, levels)
     }
 }

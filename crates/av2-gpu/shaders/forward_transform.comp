@@ -3,8 +3,9 @@
 // inverse_transform.comp: residual samples in, quantized levels out.
 //
 // One workgroup per block, 256 invocations; each invocation handles N/256
-// coded positions (4 for a 32x32 block). Samples are packed two per word,
-// the first in the low half. Only core Vulkan 1.3 compute features are used.
+// coded positions (4 for a 32x32 block). The host computes the residuals
+// (prediction included) and packs them as one int per coded position.
+// Only core Vulkan 1.3 compute features are used.
 
 layout(local_size_x = 256) in;
 
@@ -21,22 +22,15 @@ uint kernel_base(uint log2_n) {
 }
 
 struct FwdBlock {
-    uint base;   // first sample of the plane in the sample buffer
-    uint bx;     // block origin, in samples
-    uint by;
-    uint stride; // row distance of the plane, in samples
-    uint dst;    // first level of the block
-    int pred;    // the prediction of every sample of the block
-    int q;       // the quantizer
-    uint shift;  // dequantization shift
-    int cap;     // level limit
-    uint flags;  // AVERAGE_2X2 in the low bit
+    uint src;   // first residual of the block
+    uint dst;   // first level of the block
+    int q;      // the quantizer
+    uint shift; // dequantization shift
+    int cap;    // level limit
+    uint flags; // unused so far
 };
 
-// A 64x64 transform is coded as 32x32, averaging each 2x2 group of samples.
-const uint AVERAGE_2X2 = 1u;
-
-layout(std430, binding = 0) readonly buffer Samples { uint samples[]; };
+layout(std430, binding = 0) readonly buffer Residuals { int residuals[]; };
 layout(std430, binding = 1) readonly buffer Blocks { FwdBlock blocks[]; };
 layout(std430, binding = 2) readonly buffer Kernels { int kernels[]; };
 layout(std430, binding = 3) buffer Levels { int levels[]; };
@@ -54,29 +48,12 @@ int round2(int v, uint shift) {
     return (v + (1 << shift >> 1)) >> shift;
 }
 
-uint read_sample(FwdBlock b, uint x, uint y) {
-    uint at = b.base + y * b.stride + x;
-    return (samples[at >> 1] >> ((at & 1u) * 16u)) & 0xffffu;
-}
-
 void main() {
     FwdBlock b = blocks[gl_WorkGroupID.x + first_block];
     // The residual of each coded position.
     for (uint k = 0; k < ROUNDS; k++) {
         uint pos = gl_LocalInvocationID.x + k * GROUP;
-        uint cx = pos % W;
-        uint cy = pos / W;
-        int r;
-        if ((b.flags & AVERAGE_2X2) != 0u) {
-            int s00 = int(read_sample(b, b.bx + 2u * cx, b.by + 2u * cy)) - b.pred;
-            int s01 = int(read_sample(b, b.bx + 2u * cx + 1u, b.by + 2u * cy)) - b.pred;
-            int s10 = int(read_sample(b, b.bx + 2u * cx, b.by + 2u * cy + 1u)) - b.pred;
-            int s11 = int(read_sample(b, b.bx + 2u * cx + 1u, b.by + 2u * cy + 1u)) - b.pred;
-            r = (s00 + s01 + s10 + s11 + 2) / 4;
-        } else {
-            r = int(read_sample(b, b.bx + cx, b.by + cy)) - b.pred;
-        }
-        tmp[pos] = r;
+        tmp[pos] = residuals[b.src + pos];
     }
     barrier();
     // Row transform: rows[y][x] = round2(sum_j tmp[y][j] * K[x][j]).

@@ -10,6 +10,8 @@ mod partition;
 mod residual;
 mod tx_size;
 
+pub use modes::{uv_mode_index_of, y_mode_index_of};
+
 use crate::block::*;
 use crate::frame::{WienerNs, WIENER_NS_TAPS_K, WIENER_NS_TAPS_MIN};
 use crate::symbol::Symbols;

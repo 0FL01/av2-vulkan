@@ -25,7 +25,7 @@ pub use context::{Buffer, Context, Error, MemoryUse};
 pub use decoder::{Decoder, Waits};
 pub use download::{Downloader, HostPicture, HostPlane};
 pub use filters::{FilterPass, FilterTimes};
-pub use forward::{ForwardBlock, ForwardPass, AVERAGE_2X2, CODED, DCT_SHIFT};
+pub use forward::{ForwardBlock, ForwardPass, CODED, DCT_SHIFT};
 pub use frame::{DecodedFrame, FramePass, FrameTimes, Picture};
 pub use grain::GrainPass;
 pub use transform::{RunTimes, TransformBatch, TransformPass};

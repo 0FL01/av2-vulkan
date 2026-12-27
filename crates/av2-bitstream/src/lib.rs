@@ -41,6 +41,7 @@ pub use sequence::{
 pub use stream::{CodedFrame, Event, FrameIds, FrameTask, StreamParser};
 pub use symbol::Symbols;
 pub use tile::TileInfo;
+pub use tile_data::{uv_mode_index_of, y_mode_index_of};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
