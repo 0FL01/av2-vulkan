@@ -309,6 +309,17 @@ fn sad_search(
     (best.1, best.0)
 }
 
+/// A plane view of a u8 plane.
+fn plane_of(data: &[u8], width: usize, height: usize) -> Plane {
+    let mut plane = Plane::new(width, height);
+    for j in 0..height {
+        for i in 0..width {
+            plane.data[j * plane.stride + i] = u16::from(data[j * width + i]);
+        }
+    }
+    plane
+}
+
 /// The prediction of an inter block: the reference block moved by `mv` (even, in samples),
 /// with the coordinates clamped to the plane.
 fn inter_pred(
@@ -403,7 +414,33 @@ pub fn inter_chooser_me(
         };
         let (mr, mc, sad) = (results[i].0, results[i].1, results[i].2);
         let (_, zero_sad) = sad_search(cur.y, reference.y, width, bx, by, 0);
-        let mv = if sad < zero_sad as i32 { [mr, mc] } else { [0, 0] };
+        let mut mv = if sad < zero_sad as i32 { [mr, mc] } else { [0, 0] };
+        // Half-pel refinement around the integer MV, with the exact subpel prediction.
+        let ref_plane_y = plane_of(reference.y, width, height);
+        let bounds = av2_dsp::inter::Bounds::of(&ref_plane_y);
+        let mut best_err =
+            sse(cur.y, width, bx, by, 64, 64, &inter_pred(reference.y, width, bx, by, 64, 64, mv));
+        for d in [[0, 0], [4, 0], [-4, 0], [0, 4], [0, -4], [4, 4], [4, -4], [-4, 4], [-4, -4]] {
+            let cand = [mv[0] * 8 + d[0], mv[1] * 8 + d[1]]; // in 1/8 luma samples
+            let pos = av2_dsp::inter::Position::new(
+                (bx, by),
+                [cand[0] * 2, cand[1] * 2],
+                [av2_bitstream::UNSCALED; 2],
+            );
+            let pred = av2_dsp::inter::translate(
+                &ref_plane_y,
+                &bounds,
+                &pos,
+                (64, 64),
+                0, // EIGHTTAP
+                av2_dsp::inter::Precision::Single,
+            );
+            let err = sse(cur.y, width, bx, by, 64, 64, &pred);
+            if err < best_err {
+                best_err = err;
+                mv = [cand[0] / 8, cand[1] / 8];
+            }
+        }
         mvs[i] = mv;
         let mvd = [(mv[0] - refmv[0]) * 8, (mv[1] - refmv[1]) * 8]; // in 1/8 sample units
                                                                     // The inter prediction and its error, and the residual coding of it.
