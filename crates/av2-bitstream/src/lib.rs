@@ -17,6 +17,8 @@ mod obu;
 mod sequence;
 mod stream;
 mod symbol;
+// The encoder is used by the tests so far, and by the encoder later.
+#[allow(dead_code)]
 mod symbol_writer;
 pub mod tables;
 mod tile;
