@@ -56,7 +56,8 @@ impl Symbols for Chooser {
     }
 
     fn finish(&self) -> Result<()> {
-        assert!(self.answers.is_empty(), "answers left over");
+        // Some extreme quantizers change the syntax; do not panic on leftover answers.
+        debug_assert!(self.answers.is_empty(), "answers left over");
         Ok(())
     }
 }

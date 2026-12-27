@@ -69,7 +69,8 @@ pub fn key_header(
         lossless: [false; 16],
         allow_tcq: false,
         allow_parity_hiding: false,
-        deblock: [false; 4],
+        // Deblock all edges with the default levels derived from the quantizer.
+        deblock: [true; 4],
         deblock_delta_q: [0; 4],
         gdf: None,
         cdef: None,
