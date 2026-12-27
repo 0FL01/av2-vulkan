@@ -15,6 +15,11 @@ bit-exactness with the AVM v1.0.0 reference decoder on the test streams. See
   is tested against. Binary `av2dec` lives here.
 - `crates/av2-gpu` — Vulkan 1.3 compute device handling and stages. Shaders in
   `crates/av2-gpu/shaders/*.comp` with checked-in compiled `*.spv` next to them.
+- `crates/av2-encoder` — encoder, key frames only so far. The bitstream crate's tile parser
+  runs off encoder-chosen symbols (`encode_tile`, `TileEncoder`, `Symbols`); headers go
+  through `header_writer`. Verify output with both `av2dec` and AVM's `avmdec`
+  (build AVM with `-DENABLE_EXAMPLES=1 -DAVM_TARGET_CPU=generic -DCONFIG_TENSORFLOW_LITE=0
+  -DCONFIG_ML_PART_SPLIT=0 -DCONFIG_DIP_EXT_PRUNING=0`).
 - `tools/` — generators for kernel tables and reference test data (AVM v1.0.0). See
   `tools/README.md` before regenerating anything in `*/tests/data`.
 

@@ -7,6 +7,7 @@
 mod bits;
 mod block;
 mod cdfs;
+mod encode;
 mod film_grain;
 mod frame;
 mod header_writer;
@@ -27,6 +28,7 @@ mod tile_data;
 pub use bits::BitReader;
 pub use block::*;
 pub use cdfs::Cdfs;
+pub use encode::{encode_tile, Encode, TileEncoder};
 pub use film_grain::{ChromaMix, FilmGrain, GrainModel, GrainPoints};
 pub use frame::*;
 pub use header_writer::{write_obu, write_tiles};
@@ -37,6 +39,7 @@ pub use sequence::{
     ChromaFormat, DrlReorder, OpflRefine, SegmentationParams, SequenceHeader, SuperblockSize,
 };
 pub use stream::{CodedFrame, Event, FrameIds, FrameTask, StreamParser};
+pub use symbol::Symbols;
 pub use tile::TileInfo;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

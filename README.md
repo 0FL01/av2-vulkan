@@ -14,7 +14,8 @@ sample work on the GPU. There is no player yet, and speed is still to be worked 
 | Prediction, transforms and in-loop filters on the CPU | done, bit-exact with the reference decoder |
 | Prediction, transforms and in-loop filters on the GPU | done, bit-exact with the CPU decoder |
 | Film grain | bit-exact with AVM, on the CPU and the GPU |
-| Encoder | not started |
+| Encoder | key frames only: `cargo run --release --bin av2enc -- <w> <h> out.obu` writes a
+  flat DC frame as a one-frame stream; decode-checked bit-exact against AVM |
 
 "Bit-exact" means that every sample matches AVM v1.0.0 on the test streams.
 These cover 8 and 10 bit, 4:0:0 to 4:4:4, lossless, screen content, tiles,

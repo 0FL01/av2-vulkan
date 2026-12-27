@@ -229,7 +229,7 @@ impl TileInfo {
     }
 
     /// One tile for the whole frame.
-    pub(crate) fn single(sb: SuperblockSize) -> Self {
+    pub fn single(sb: SuperblockSize) -> Self {
         Self::new(true, vec![0], vec![0], sb.mi_log2())
     }
 

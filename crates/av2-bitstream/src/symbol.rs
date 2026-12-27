@@ -4,7 +4,7 @@ use crate::{Error, Result};
 
 /// Where the symbols of a tile come from, or go to: the parser of the tile data also writes
 /// them, because both need the same contexts.
-pub(crate) trait Symbols {
+pub trait Symbols {
     /// read_symbol(). A CDF for N symbols has `LEN` = N + 1 entries.
     #[cfg_attr(feature = "trace", track_caller)]
     fn symbol<const LEN: usize>(&mut self, cdf: &mut [u16; LEN]) -> usize;
