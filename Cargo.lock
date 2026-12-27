@@ -32,6 +32,14 @@ name = "av2-dsp"
 version = "0.1.0"
 
 [[package]]
+name = "av2-encoder"
+version = "0.1.0"
+dependencies = [
+ "av2-bitstream",
+ "av2-decoder",
+]
+
+[[package]]
 name = "av2-gpu"
 version = "0.1.0"
 dependencies = [
