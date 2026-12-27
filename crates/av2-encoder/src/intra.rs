@@ -265,12 +265,133 @@ pub fn inter_chooser(width: usize, height: usize) -> Chooser {
     let mut out = Chooser { answers: VecDeque::new() };
     for _ in 0..(width / 64) * (height / 64) {
         out.sym(0); // do_split: no
+        out.sym(1); // is_inter
         out.sym(1); // skip
-        out.sym(1); // single_ref: the first (closest) reference
         out.sym(0); // single_mode: NEARMV
         out.sym(0); // drl: none
     }
     out
+}
+
+/// Integer-pel motion estimation on the CPU: the MV in [-R, R]^2 with the smallest SAD
+/// against `ref` for the block at (`bx`, `by`).
+fn sad_search(
+    cur: &[u8],
+    reference: &[u8],
+    width: usize,
+    bx: usize,
+    by: usize,
+    r: i32,
+) -> ([i32; 2], u32) {
+    let mut best = (u32::MAX, [0, 0]);
+    for dr in -r..=r {
+        for dc in -r..=r {
+            let mut sad = 0u32;
+            for j in 0..64 {
+                for i in 0..64 {
+                    let c = i32::from(cur[(by + j as usize) * width + bx + i as usize]);
+                    let rx = bx as i32 + i as i32 + dc;
+                    let ry = by as i32 + j as i32 + dr;
+                    if rx < 0 || ry < 0 || rx >= width as i32 || ry >= width as i32 {
+                        sad += 255 * 255;
+                        continue;
+                    }
+                    let v = i32::from(reference[ry as usize * width + rx as usize]);
+                    sad += (c - v).unsigned_abs();
+                }
+            }
+            if sad < best.0 {
+                best = (sad, [dr, dc]);
+            }
+        }
+    }
+    (best.1, best.0)
+}
+
+/// The chooser of an inter frame with motion estimation: per superblock, partition NONE,
+/// skip, and the best MV found against the previous frame (NEWMV with the coded
+/// difference, or NEARMV when it is zero).
+pub fn inter_chooser_me(
+    width: usize,
+    height: usize,
+    cur_y: &[u8],
+    ref_y: &[u8],
+    me: Option<&mut av2_gpu::MotionPass>,
+) -> std::result::Result<Chooser, Box<dyn std::error::Error>> {
+    let sb_cols = width / 64;
+    let sb_rows = height / 64;
+    let count = sb_cols * sb_rows;
+    // Motion estimation over all superblocks, on the GPU if available.
+    let mut results = vec![(0i32, 0i32, 0i32); count];
+    if let Some(me) = me {
+        // Pack current and reference planes as u16.
+        let mut planes = Vec::with_capacity(width * height * 2);
+        planes.extend(cur_y.iter().map(|&v| u16::from(v)));
+        let ref_base = planes.len() as u32;
+        planes.extend(ref_y.iter().map(|&v| u16::from(v)));
+        let blocks: Vec<av2_gpu::MeBlock> = (0..count)
+            .map(|i| {
+                let (r, c) = (i / sb_cols, i % sb_cols);
+                av2_gpu::MeBlock {
+                    cur_base: 0,
+                    ref_base,
+                    bx: (c * 64) as u32,
+                    by: (r * 64) as u32,
+                    cur_stride: width as u32,
+                    ref_stride: width as u32,
+                    dst: (i * 3) as u32,
+                }
+            })
+            .collect();
+        let mut out = vec![0i32; count * 3];
+        me.run(&planes, &blocks, &mut out)?;
+        for i in 0..count {
+            results[i] = (out[i * 3], out[i * 3 + 1], out[i * 3 + 2]);
+        }
+    } else {
+        for i in 0..count {
+            let (r, c) = (i / sb_cols, i % sb_cols);
+            let (mv, sad) = sad_search(cur_y, ref_y, width, c * 64, r * 64, av2_gpu::RADIUS as i32);
+            results[i] = (mv[0], mv[1], sad as i32);
+        }
+    }
+    // Emit per superblock, tracking the MVs for the reference base of later blocks.
+    let mut out = Chooser { answers: VecDeque::new() };
+    let mut mvs = vec![[0i32; 2]; count];
+    for i in 0..count {
+        let (r, c) = (i / sb_cols, i % sb_cols);
+        // The reference MV base: the motion vector of the block above or left, else zero.
+        let refmv = if r > 0 {
+            mvs[(r - 1) * sb_cols + c]
+        } else if c > 0 {
+            mvs[r * sb_cols + c - 1]
+        } else {
+            [0, 0]
+        };
+        let (mr, mc, sad) = (results[i].0, results[i].1, results[i].2);
+        let (_, zero_sad) = sad_search(cur_y, ref_y, width, c * 64, r * 64, 0);
+        let mv = if sad < zero_sad as i32 { [mr, mc] } else { [0, 0] };
+        mvs[i] = mv;
+        // The coded difference, in 1/8 sample units.
+        let mvd = [(mv[0] - refmv[0]) * 8, (mv[1] - refmv[1]) * 8];
+        out.sym(0); // do_split: no
+        out.sym(1); // is_inter
+        out.sym(1); // skip
+        if mvd == [0, 0] {
+            out.sym(0); // single_mode: NEARMV
+            out.sym(0); // drl: none
+        } else {
+            out.sym(2); // single_mode: NEWMV (NEARMV + 2)
+            out.sym(0); // drl: none
+            for answer in av2_bitstream::mv_answers(mvd, 4) {
+                match answer {
+                    av2_bitstream::MvAnswer::Sym(s) => out.sym(s),
+                    av2_bitstream::MvAnswer::Bit(b) => out.bit(b),
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The planes of one input frame.

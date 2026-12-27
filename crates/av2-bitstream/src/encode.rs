@@ -9,6 +9,94 @@ use crate::tile_data::{parse_tile, TileContext};
 use crate::{Cdfs, FrameHeader, RefSlots, Result, SequenceHeader};
 use std::sync::Arc;
 
+/// One answer of a motion vector: a symbol value or a raw bit, as [`Symbols`] reads them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MvAnswer {
+    Sym(usize),
+    Bit(bool),
+}
+
+/// The answers of read_mv() and the sign bits of read_mvds() for a motion vector
+/// difference `mvd` (in 1/8 sample units) at `precision`, mirroring AVM's av2_encode_mv.
+/// `mvd` must be a multiple of `1 << (6 - precision)` per component.
+pub fn mv_answers(mvd: [i32; 2], precision: u8) -> Vec<MvAnswer> {
+    use MvAnswer::*;
+    let start_lsb = 6 - precision;
+    let sa = (mvd[0].unsigned_abs() >> start_lsb) as usize; // row magnitude
+    let sb = (mvd[1].unsigned_abs() >> start_lsb) as usize; // col magnitude
+    let index = sa + sb;
+    let class = if index < 2 { 0 } else { index.ilog2() as usize };
+    let base = if class == 0 { 0 } else { 1usize << class };
+    let offset = index - base;
+    // num_mv_class = 17 - (6 - precision), split in half; the high set adds (11 + precision) / 2.
+    let num_class = (11 + precision) as usize;
+    let n0 = num_class / 2;
+    let mut out = Vec::new();
+    if class < n0 {
+        out.push(Sym(0));
+        out.push(Sym(class));
+    } else {
+        out.push(Sym(1));
+        out.push(Sym(class - n0));
+    }
+    if class < 2 {
+        out.push(Sym(offset));
+    } else if class == 2 {
+        // Truncated unary, max 3: a symbol for the first bit, literals after.
+        for i in 0..3 {
+            out.push(if i == 0 { Sym(usize::from(offset != i)) } else { Bit(offset != i) });
+            if offset == i {
+                break;
+            }
+        }
+    } else {
+        for i in 0..class {
+            out.push(Sym((offset >> i) & 1));
+        }
+    }
+    if index > 0 {
+        let max_pair = index >> 1;
+        let this_pair = if sb <= max_pair { sb } else { index - sb };
+        if max_pair > 0 {
+            // Truncated quasi-uniform over the pair index, max 2.
+            let max_bits = max_pair.min(2);
+            let coded = this_pair.min(2);
+            for i in 0..max_bits {
+                out.push(Sym(usize::from(coded != i)));
+                if coded == i {
+                    break;
+                }
+            }
+            if max_pair > 2 && this_pair >= 2 {
+                // primitive_quniform(max_pair - 1, this_pair - 2), which is ns(max_pair - 1).
+                let n = (max_pair - 1) as u32;
+                let v = (this_pair - 2) as u32;
+                let w = n.ilog2() + 1;
+                let m = (1 << w) - n;
+                let (lit, extra) =
+                    if v < m { (v, None) } else { (m + ((v - m) >> 1), Some((v - m) & 1)) };
+                for i in (0..w - 1).rev() {
+                    out.push(Bit((lit >> i) & 1 != 0));
+                }
+                if let Some(bit) = extra {
+                    out.push(Bit(bit != 0));
+                }
+            }
+        }
+        if !(this_pair == max_pair && index % 2 == 0) {
+            out.push(Sym(usize::from(sb > max_pair)));
+        }
+    }
+    // The sign bits of read_mvds(), for the non-zero components, row then column.
+    if mvd[0] != 0 {
+        out.push(Bit(mvd[0] < 0));
+    }
+    if mvd[1] != 0 {
+        out.push(Bit(mvd[1] < 0));
+    }
+    out
+}
+
 /// A [`Symbols`] that also produces the bytes it wrote.
 pub trait Encode: Symbols {
     fn into_data(self) -> Vec<u8>;

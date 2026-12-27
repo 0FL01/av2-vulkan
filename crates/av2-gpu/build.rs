@@ -2,9 +2,10 @@
 //! and otherwise uses the SPIR-V that is checked in next to the sources.
 use std::{env, fs, path::Path, process::Command};
 
-const SHADERS: [&str; 13] = [
+const SHADERS: [&str; 14] = [
     "inverse_transform",
     "forward_transform",
+    "me",
     "inter",
     "refine",
     "predict",

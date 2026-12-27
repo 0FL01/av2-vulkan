@@ -43,6 +43,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut stream = Vec::new();
+    let mut prev_y: Option<Vec<u8>> = None;
     let seq = av2_bitstream::SequenceHeader::simple(
         (width as u32, height as u32),
         8,
@@ -81,14 +82,27 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             stream
                 .extend(av2_bitstream::write_obu(av2_bitstream::ObuType::ClosedLoopKey, &payload));
         } else {
+            // Inter frames with motion estimation against the previous frame (on the
+            // GPU with AV2_ENC_GPU=1), or a zero-MV copy when there is no previous frame.
             let header =
                 av2_encoder::inter_header(&seq, width as u32, height as u32, qp, i as i32, 1);
-            let payload = av2_encoder::encode_inter_frame_zero_mv(&seq, &header, width, height)?;
+            let payload = match &prev_y {
+                Some(ref_y) => {
+                    let mut me = if gpu {
+                        av2_gpu::MotionPass::new(context.as_ref().unwrap()).ok()
+                    } else {
+                        None
+                    };
+                    av2_encoder::encode_inter_frame_me(&seq, &header, &frame, ref_y, me.as_mut())?
+                }
+                None => av2_encoder::encode_inter_frame_zero_mv(&seq, &header, width, height)?,
+            };
             stream.extend(av2_bitstream::write_obu(
                 av2_bitstream::ObuType::RegularTileGroup,
                 &payload,
             ));
         }
+        prev_y = Some(y.clone());
     }
     std::fs::File::create(out)?.write_all(&stream)?;
     eprintln!("wrote {count} frames, {} bytes", stream.len());

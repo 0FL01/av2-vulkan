@@ -14,6 +14,7 @@ mod forward;
 mod frame;
 mod grain;
 mod inter;
+mod me;
 mod predict;
 mod program;
 mod team;
@@ -28,6 +29,7 @@ pub use filters::{FilterPass, FilterTimes};
 pub use forward::{coded, dct_shift, ForwardBlock, ForwardPass, LOG2_SIZES};
 pub use frame::{DecodedFrame, FramePass, FrameTimes, Picture};
 pub use grain::GrainPass;
+pub use me::{MeBlock, MotionPass, RADIUS};
 pub use transform::{RunTimes, TransformBatch, TransformPass};
 
 use av2_dsp::plane::Plane;

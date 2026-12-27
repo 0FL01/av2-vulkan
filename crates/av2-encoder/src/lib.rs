@@ -212,6 +212,23 @@ pub fn encode_inter_frame_zero_mv(
     Ok(payload)
 }
 
+/// Like [`encode_inter_frame_zero_mv`], but with motion estimation against `ref_y` (the
+/// previous frame), on the GPU with `me` if given.
+pub fn encode_inter_frame_me(
+    seq: &SequenceHeader,
+    header: &FrameHeader,
+    frame: &intra::Frame,
+    ref_y: &[u8],
+    me: Option<&mut av2_gpu::MotionPass>,
+) -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let chooser = intra::inter_chooser_me(frame.width, frame.height, frame.y, ref_y, me)?;
+    let (tile, _ends) =
+        encode_tile(seq, header, 0, true, TileEncoder::new(!header.disable_cdf_update, chooser))?;
+    let mut payload = header.write_inter_frame(seq)?;
+    write_tiles(header, &mut payload, &[tile]);
+    Ok(payload)
+}
+
 /// Encodes a stream of key frames: a sequence header OBU, then one OBU per frame.
 /// `make_chooser` builds the symbol chooser of each frame, which picks each symbol of
 /// its tile data.

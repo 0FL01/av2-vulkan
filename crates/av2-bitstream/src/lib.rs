@@ -28,7 +28,7 @@ mod tile_data;
 pub use bits::{leb128, BitReader};
 pub use block::*;
 pub use cdfs::Cdfs;
-pub use encode::{encode_tile, Encode, TileEncoder};
+pub use encode::{encode_tile, mv_answers, Encode, MvAnswer, TileEncoder};
 pub use film_grain::{ChromaMix, FilmGrain, GrainModel, GrainPoints};
 pub use frame::*;
 pub use header_writer::{write_obu, write_tiles};
