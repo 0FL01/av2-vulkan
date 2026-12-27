@@ -59,6 +59,13 @@ impl BitWriter {
         }
     }
 
+    /// byte_alignment(): zero bits up to the next byte boundary.
+    pub fn byte_alignment(&mut self) {
+        while self.used != 0 {
+            self.flag(false);
+        }
+    }
+
     /// The data, up to the end of the last byte.
     pub fn into_data(self) -> Vec<u8> {
         self.data
@@ -550,6 +557,8 @@ impl FrameHeader {
             // All tiles are in this group.
             w.flag(false);
         }
+        // The tile group starts on a byte boundary.
+        w.byte_alignment();
         Ok(std::mem::take(w).into_data())
     }
 

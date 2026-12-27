@@ -6,31 +6,31 @@ use crate::{Error, Result};
 /// them, because both need the same contexts.
 pub trait Symbols {
     /// read_symbol(). A CDF for N symbols has `LEN` = N + 1 entries.
-    #[cfg_attr(feature = "trace", track_caller)]
+    #[track_caller]
     fn symbol<const LEN: usize>(&mut self, cdf: &mut [u16; LEN]) -> usize;
 
     /// read_bool()
-    #[cfg_attr(feature = "trace", track_caller)]
+    #[track_caller]
     fn bit(&mut self) -> bool;
 
     /// exit_symbol(): checks that the tile did not end early.
     fn finish(&self) -> Result<()>;
 
     #[inline]
-    #[cfg_attr(feature = "trace", track_caller)]
+    #[track_caller]
     fn flag(&mut self, cdf: &mut [u16; 3]) -> bool {
         self.symbol(cdf) != 0
     }
 
     /// read_literal()
     #[inline]
-    #[cfg_attr(feature = "trace", track_caller)]
+    #[track_caller]
     fn literal(&mut self, bits: u32) -> u32 {
         (0..bits).fold(0, |v, _| v << 1 | u32::from(self.bit()))
     }
 
     /// The NS(n) descriptor.
-    #[cfg_attr(feature = "trace", track_caller)]
+    #[track_caller]
     fn ns(&mut self, n: u32) -> u32 {
         let w = n.ilog2() + 1;
         let m = (1 << w) - n;

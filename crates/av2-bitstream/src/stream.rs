@@ -684,7 +684,10 @@ fn is_regular(t: ObuType) -> bool {
 mod tests {
     use super::*;
     use crate::symbol_writer::{Recorder, Replay};
-    use crate::ObuIter;
+    use crate::{
+        encode_tile, ChromaFormat, FrameType, ObuIter, QuantParams, RefSlots, SequenceHeader,
+        SuperblockSize, Symbols, TileEncoder, TileInfo,
+    };
 
     /// Checks that the encoder makes the same tile data from the same symbols.
     pub fn write_again(cx: &TileContext, i: usize, tile: TileData) {
@@ -723,6 +726,121 @@ mod tests {
     }
 
     static FRAME_HEADERS: AtomicUsize = AtomicUsize::new(0);
+
+    /// A fixed sequence of symbol values, for encoding a tile by hand.
+    struct Fixed(std::collections::VecDeque<usize>);
+    impl Symbols for Fixed {
+        fn symbol<const LEN: usize>(&mut self, _cdf: &mut [u16; LEN]) -> usize {
+            self.0.pop_front().expect("answers left")
+        }
+        fn bit(&mut self) -> bool {
+            self.0.pop_front().expect("answers left") != 0
+        }
+        fn finish(&self) -> Result<()> {
+            assert!(self.0.is_empty(), "answers left over");
+            Ok(())
+        }
+    }
+
+    /// A 64x64 key-frame header with one tile, no filters and no segmentation.
+    fn key_header_64() -> FrameHeader {
+        FrameHeader {
+            frame_type: FrameType::Key,
+            immediate_output: true,
+            implicit_output: false,
+            order_hint: 0,
+            long_term_id_plus_1: 0,
+            refresh_frame_flags: 0xff,
+            width: 64,
+            height: 64,
+            mi_cols: 16,
+            mi_rows: 16,
+            superblock_size: SuperblockSize::Sb64,
+            allow_screen_content_tools: false,
+            intrabc: None,
+            force_integer_mv: false,
+            disable_cdf_update: false,
+            tiles: TileInfo::single(SuperblockSize::Sb64),
+            context_update_tile_id: 0,
+            tile_size_bytes: 4,
+            quant: QuantParams { base_q_idx: 100, dc_delta: [0; 3], ac_delta: [0; 3], max_q: 255 },
+            segmentation: None,
+            segmentation_update_map: false,
+            segmentation_temporal_update: false,
+            qm: None,
+            delta_q_present: false,
+            delta_q_res: 0,
+            coded_lossless: false,
+            lossless: [false; 16],
+            allow_tcq: false,
+            allow_parity_hiding: false,
+            deblock: [false; 4],
+            deblock_delta_q: [0; 4],
+            gdf: None,
+            cdef: None,
+            lr: Default::default(),
+            num_filter_classes: 0,
+            subclass_lookup: None,
+            ccso: [None, None, None],
+            ccso_luma_size_log2: 6,
+            tx_mode_select: false,
+            reduced_tx_set: 0,
+            film_grain: None,
+            inter: None,
+        }
+    }
+
+    #[test]
+    fn encoded_tile_decodes_to_the_same_symbols() {
+        let seq = SequenceHeader::simple((64, 64), 8, ChromaFormat::Yuv420);
+        let header = key_header_64();
+        // partition, modes, txb_skip=0, eob 0, base 0, sign 0, chroma skips
+        let answers: Vec<usize> = vec![0, 0, 0, 0, 0, 0, 0, 0, 1, 1];
+        let (tile, _ends) = encode_tile(
+            &seq,
+            &header,
+            0,
+            true,
+            TileEncoder::new(true, Fixed(answers.clone().into())),
+        )
+        .unwrap();
+        // Decode the tile and record the symbols.
+        let refs: RefSlots = std::array::from_fn(|_| None);
+        let cx = TileContext {
+            seq: std::sync::Arc::new(seq.clone()),
+            header: std::sync::Arc::new(header.clone()),
+            cdfs: header.initial_cdfs(&seq, &refs).unwrap(),
+            previous_segment_ids: header.previous_segment_ids(&refs).unwrap(),
+            ccso_blocks: [None, None, None],
+        };
+        let mut out = FramePool::default().take(&seq, &header);
+        let recorder = Recorder { symbols: SymbolDecoder::new(&tile, true), values: Vec::new() };
+        let (_ends, recorder) = parse_tile(&cx, 0, recorder, true, &mut out).unwrap();
+        assert!(recorder.values[..answers.len()]
+            .iter()
+            .map(|&v| v as usize)
+            .eq(answers.iter().copied()));
+    }
+
+    /// Writes a one-tile stream to target/tile-test.obu, for cross-checking with AVM:
+    /// cargo test -p av2-bitstream --lib write_tile_test -- --ignored
+    #[test]
+    #[ignore]
+    fn write_tile_test() {
+        let seq = SequenceHeader::simple((64, 64), 8, ChromaFormat::Yuv420);
+        let header = key_header_64();
+        // One luma coefficient (eob=1, base value 1, sign 0), chroma skipped.
+        let answers: Vec<usize> = vec![0, 0, 0, 0, 0, 0, 0, 0, 1, 1];
+        let (tile, _ends) =
+            encode_tile(&seq, &header, 0, true, TileEncoder::new(true, Fixed(answers.into())))
+                .unwrap();
+        let mut payload = header.write_key_frame(&seq).unwrap();
+        crate::write_tiles(&header, &mut payload, std::slice::from_ref(&tile));
+        let mut out = crate::write_obu(ObuType::SequenceHeader, &seq.write().unwrap());
+        out.extend(crate::write_obu(ObuType::ClosedLoopKey, &payload));
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tile-test.obu"), &out)
+            .unwrap();
+    }
 
     #[test]
     fn writes_the_tiles_of_the_reference_encoder() {

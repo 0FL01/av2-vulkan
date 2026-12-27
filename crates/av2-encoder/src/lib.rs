@@ -7,6 +7,8 @@
 //! a flat frame of DC predictions without residuals.
 use av2_bitstream::*;
 
+pub mod intra;
+
 /// Chooses the most probable symbol for everything.
 #[derive(Default)]
 pub struct Flat;
@@ -90,10 +92,33 @@ pub fn encode_key_frame_stream<S: Symbols>(
 ) -> Result<Vec<u8>> {
     let seq = SequenceHeader::simple((width, height), 8, ChromaFormat::Yuv420);
     let header = key_header(&seq, width, height, base_q_idx, 0);
+    let frame = encode_frame(&seq, &header, chooser)?;
+    let mut out = write_obu(ObuType::SequenceHeader, &seq.write()?);
+    out.extend(write_obu(ObuType::ClosedLoopKey, &frame));
+    Ok(out)
+}
+
+/// Encodes the frame OBU payload (header + tile group) of one key frame.
+pub fn encode_frame<S: Symbols>(
+    seq: &SequenceHeader,
+    header: &FrameHeader,
+    chooser: S,
+) -> Result<Vec<u8>> {
     let (tile, _ends) =
-        encode_tile(&seq, &header, 0, true, TileEncoder::new(!header.disable_cdf_update, chooser))?;
-    let mut payload = header.write_key_frame(&seq)?;
-    write_tiles(&header, &mut payload, &[tile]);
+        encode_tile(seq, header, 0, true, TileEncoder::new(!header.disable_cdf_update, chooser))?;
+    let mut payload = header.write_key_frame(seq)?;
+    write_tiles(header, &mut payload, &[tile]);
+    Ok(payload)
+}
+
+/// Encodes one key frame of a YUV 4:2:0 frame with residuals: DC prediction, one DCT
+/// per block. `frame` holds the planes: Y `width*height`, then U and V `width*height/4`.
+pub fn encode_intra_frame(frame: intra::Frame, base_q_idx: i32) -> Result<Vec<u8>> {
+    let seq =
+        SequenceHeader::simple((frame.width as u32, frame.height as u32), 8, ChromaFormat::Yuv420);
+    let header = key_header(&seq, frame.width as u32, frame.height as u32, base_q_idx, 0);
+    let chooser = intra::frame_chooser(&frame, &seq, &header);
+    let payload = encode_frame(&seq, &header, chooser)?;
     let mut out = write_obu(ObuType::SequenceHeader, &seq.write()?);
     out.extend(write_obu(ObuType::ClosedLoopKey, &payload));
     Ok(out)

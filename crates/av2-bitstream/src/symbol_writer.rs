@@ -24,7 +24,7 @@ impl SymbolEncoder {
 
     pub fn symbol<const LEN: usize>(&mut self, cdf: &mut [u16; LEN], symbol: usize) {
         let n = LEN - 1;
-        debug_assert!(symbol < n);
+        assert!(symbol < n, "symbol {symbol} out of range for {n} symbols");
         // Where the decoder's range of a symbol starts.
         let start = |symbol: usize| {
             let f = if symbol == n - 1 { 0 } else { 32768 - u32::from(cdf[symbol]) };
@@ -169,6 +169,149 @@ impl<S: Symbols> Symbols for Recorder<S> {
 mod tests {
     use super::*;
     use crate::symbol::SymbolDecoder;
+
+    #[test]
+    fn encoder_handles_trailing_ones() {
+        // 8 zeros then two 1s on LEN=3 cdfs, like the chroma skip flags of a flat tile.
+        let mut encoder = SymbolEncoder::new(true);
+        let mut c = [23062u16, 62, 0];
+        for _ in 0..8 {
+            encoder.symbol(&mut c, 0);
+        }
+        encoder.symbol(&mut c, 1);
+        encoder.symbol(&mut c, 1);
+        let data = encoder.finish();
+        let mut decoder = SymbolDecoder::new(&data, true);
+        let mut d = [23062u16, 62, 0];
+        let mut vals = Vec::new();
+        for _ in 0..8 {
+            vals.push(decoder.symbol(&mut d));
+        }
+        vals.push(decoder.symbol(&mut d));
+        vals.push(decoder.symbol(&mut d));
+        assert_eq!(vals, vec![0, 0, 0, 0, 0, 0, 0, 0, 1, 1], "got {vals:?}");
+        decoder.finish().unwrap();
+    }
+
+    #[test]
+    fn encoder_handles_symbol_7_with_literal() {
+        let mut encoder = SymbolEncoder::new(true);
+        let mut c = [576u16, 1953, 8086, 14995, 20006, 24682, 25870, 62, 0];
+        encoder.symbol(&mut c, 7);
+        encoder.bit(true); // literal(2, 3): bits 1,1
+        encoder.bit(true);
+        let data = encoder.finish();
+        let mut decoder = SymbolDecoder::new(&data, true);
+        let mut d = [576u16, 1953, 8086, 14995, 20006, 24682, 25870, 62, 0];
+        assert_eq!(decoder.symbol(&mut d), 7);
+        assert_eq!(decoder.literal(2), 3);
+        decoder.finish().unwrap();
+    }
+
+    #[test]
+    fn decoder_reads_what_the_encoder_writes_with_exact_cdf_values() {
+        // The first five symbols of a real tile, with their CDFs' first entries as seen live.
+        let mut encoder = SymbolEncoder::new(true);
+        let mut c3a = [20492u16, 16, 0];
+        let mut c5a = [28863u16, 31022, 31724, 93, 0];
+        let mut c9a = [15175u16, 20075, 21728, 24098, 26405, 27655, 28860, 5, 0];
+        let mut c9b = [9363u16, 20957, 22865, 24753, 26411, 27983, 30428, 31, 0];
+        let mut c3b = [23062u16, 62, 0];
+        encoder.symbol(&mut c3a, 0);
+        encoder.symbol(&mut c5a, 0);
+        encoder.symbol(&mut c9a, 0);
+        encoder.symbol(&mut c9b, 0);
+        encoder.symbol(&mut c3b, 0);
+        let mut c9e = [634u16, 1777, 3873, 6293, 12653, 23825, 24712, 57, 0]; // eob_pt_1024-like
+        encoder.symbol(&mut c9e, 2);
+        let data = encoder.finish();
+        let mut decoder = SymbolDecoder::new(&data, true);
+        let mut d3a = [20492u16, 16, 0];
+        let mut d5a = [28863u16, 31022, 31724, 93, 0];
+        let mut d9a = [15175u16, 20075, 21728, 24098, 26405, 27655, 28860, 5, 0];
+        let mut d9b = [9363u16, 20957, 22865, 24753, 26411, 27983, 30428, 31, 0];
+        let mut d3b = [23062u16, 62, 0];
+        let mut d9e = [634u16, 1777, 3873, 6293, 12653, 23825, 24712, 57, 0];
+        assert_eq!(decoder.symbol(&mut d3a), 0, "call 1");
+        assert_eq!(decoder.symbol(&mut d5a), 0, "call 2");
+        assert_eq!(decoder.symbol(&mut d9a), 0, "call 3");
+        assert_eq!(decoder.symbol(&mut d9b), 0, "call 4");
+        assert_eq!(decoder.symbol(&mut d3b), 0, "call 5");
+        assert_eq!(decoder.symbol(&mut d9e), 2, "call 6 (eob)");
+        decoder.finish().unwrap();
+    }
+
+    #[test]
+    fn decoder_reads_what_the_encoder_writes_with_real_cdfs() {
+        use crate::{ChromaFormat, SequenceHeader};
+        let seq = SequenceHeader::simple((64, 64), 8, ChromaFormat::Yuv420);
+        let mut cdfs = crate::Cdfs::new(&seq, 100);
+        let values = [0usize, 0, 0, 0, 0];
+        let mut encoder = SymbolEncoder::new(true);
+        // Mimic the parser's first calls: partition flag, y_mode set/index, uv_mode, txb_skip.
+        encoder.symbol(&mut cdfs.modes.do_split[0][0], 0);
+        encoder.symbol(&mut cdfs.modes.y_mode_set, 0);
+        encoder.symbol(&mut cdfs.modes.y_mode_index[0], 0);
+        encoder.symbol(&mut cdfs.modes.uv_mode_cfl_not_allowed[0], 0);
+        encoder.symbol(&mut cdfs.coefs.txb_skip[0][4][0], 0);
+        let data = encoder.finish();
+        let mut decoder = SymbolDecoder::new(&data, true);
+        let mut cdfs2 = crate::Cdfs::new(&seq, 100);
+        let got = [
+            decoder.symbol(&mut cdfs2.modes.do_split[0][0]),
+            decoder.symbol(&mut cdfs2.modes.y_mode_set),
+            decoder.symbol(&mut cdfs2.modes.y_mode_index[0]),
+            decoder.symbol(&mut cdfs2.modes.uv_mode_cfl_not_allowed[0]),
+            decoder.symbol(&mut cdfs2.coefs.txb_skip[0][4][0]),
+        ];
+        assert_eq!(got, values);
+        decoder.finish().unwrap();
+    }
+
+    #[test]
+    fn decoder_reads_what_the_encoder_writes_realistic_cdfs() {
+        use crate::{ChromaFormat, SequenceHeader};
+        let seq = SequenceHeader::simple((64, 64), 8, ChromaFormat::Yuv420);
+        let mut state = 7u32;
+        let mut random = |n: u32| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 16) % n
+        };
+        let n = 2000;
+        // Mimic a tile: each call uses a different cdf field (rotating), realistic values.
+        let mut encoder = SymbolEncoder::new(true);
+        let mut cdfs = crate::Cdfs::new(&seq, 100);
+        let mut values = Vec::new();
+        for i in 0..n {
+            let (v, max) = match i % 4 {
+                0 => (random(2), 1usize),
+                1 => (random(4), 3),
+                2 => (random(8), 7),
+                _ => (random(2), 1),
+            };
+            let _ = max;
+            values.push(v as usize);
+            match i % 4 {
+                0 => encoder.symbol(&mut cdfs.modes.do_split[0][0], v as usize),
+                1 => encoder.symbol(&mut cdfs.modes.y_mode_set, v as usize),
+                2 => encoder.symbol(&mut cdfs.coefs.eob_pt_1024[0], v as usize),
+                _ => encoder.symbol(&mut cdfs.coefs.txb_skip[0][4][0], v as usize),
+            }
+        }
+        let data = encoder.finish();
+        let mut decoder = SymbolDecoder::new(&data, true);
+        let mut cdfs2 = crate::Cdfs::new(&seq, 100);
+        for (i, &expected) in values.iter().enumerate() {
+            let actual = match i % 4 {
+                0 => decoder.symbol(&mut cdfs2.modes.do_split[0][0]),
+                1 => decoder.symbol(&mut cdfs2.modes.y_mode_set),
+                2 => decoder.symbol(&mut cdfs2.coefs.eob_pt_1024[0]),
+                _ => decoder.symbol(&mut cdfs2.coefs.txb_skip[0][4][0]),
+            };
+            assert_eq!(actual, expected, "call {i}");
+        }
+        decoder.finish().unwrap();
+    }
 
     #[test]
     fn decoder_reads_what_the_encoder_writes() {
