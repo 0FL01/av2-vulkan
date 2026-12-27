@@ -284,6 +284,7 @@ fn sad_search(
     by: usize,
     r: i32,
 ) -> ([i32; 2], u32) {
+    let height = cur.len() / width;
     let mut best = (u32::MAX, [0, 0]);
     // Even MVs only, so that the chroma MV (half of it) stays on integer samples.
     for dr in (-r..=r).step_by(2) {
@@ -294,7 +295,7 @@ fn sad_search(
                     let c = i32::from(cur[(by + j as usize) * width + bx + i as usize]);
                     let rx = bx as i32 + i as i32 + dc;
                     let ry = by as i32 + j as i32 + dr;
-                    if rx < 0 || ry < 0 || rx >= width as i32 || ry >= width as i32 {
+                    if rx < 0 || ry < 0 || rx >= width as i32 || ry >= height as i32 {
                         sad += 255 * 255;
                         continue;
                     }
