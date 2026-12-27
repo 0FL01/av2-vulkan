@@ -258,6 +258,21 @@ fn write_high_range(out: &mut Chooser, high: u32, predicted: u32) {
     }
 }
 
+/// The chooser of an inter frame whose blocks all copy the closest reference with a zero
+/// motion vector: per superblock, partition NONE, skip, select the first (closest)
+/// reference, NEARMV, no DRL.
+pub fn inter_chooser(width: usize, height: usize) -> Chooser {
+    let mut out = Chooser { answers: VecDeque::new() };
+    for _ in 0..(width / 64) * (height / 64) {
+        out.sym(0); // do_split: no
+        out.sym(1); // skip
+        out.sym(1); // single_ref: the first (closest) reference
+        out.sym(0); // single_mode: NEARMV
+        out.sym(0); // drl: none
+    }
+    out
+}
+
 /// The planes of one input frame.
 pub struct Frame<'a> {
     pub y: &'a [u8],
@@ -521,14 +536,17 @@ impl BlockEncoder<'_> {
         let (w, h) = (pos.size.width(), pos.size.height());
         let y_quant = Quant::of(self.header, 0, w, h);
         let tx = tx_size(w, h);
+        // One scratch copy of the plane per leaf; the prediction of each candidate is
+        // written into it in turn.
+        let mut scratch = [self.recon[0].clone(), self.recon[1].clone(), self.recon[2].clone()];
         // Rank the luma modes by the error of the prediction alone, then fully evaluate
         // only the best few.
         let mut ranked: Vec<(i64, YMode)> =
-            Y_MODES.iter().map(|&ym| (self.pred_error(pos, 0, ym), ym)).collect();
+            Y_MODES.iter().map(|&ym| (self.pred_error(pos, 0, &mut scratch[0], ym), ym)).collect();
         ranked.sort_by_key(|&(err, _)| err);
         let mut y: Option<Cand> = None;
         for &(_, ym) in ranked.iter().take(FULL_CANDIDATES) {
-            let cand = self.full_candidate(pos, 0, ym, y_quant, tx)?;
+            let cand = self.full_candidate(pos, 0, ym, y_quant, tx, &mut scratch[0])?;
             if y.as_ref().is_none_or(|b| cand.error < b.error) {
                 y = Some(cand);
             }
@@ -540,8 +558,8 @@ impl BlockEncoder<'_> {
         let mut uv: Option<(u8, Cand, Cand)> = None;
         for &uvmode in &UV_MODES {
             let ym = YMode { mode: uvmode, angle: 0 };
-            let u = self.full_candidate(pos, 1, ym, uv_quant, uv_tx)?;
-            let v = self.full_candidate(pos, 2, ym, uv_quant, uv_tx)?;
+            let u = self.full_candidate(pos, 1, ym, uv_quant, uv_tx, &mut scratch[1])?;
+            let v = self.full_candidate(pos, 2, ym, uv_quant, uv_tx, &mut scratch[2])?;
             let err = u.error + v.error;
             if uv.as_ref().is_none_or(|(_, bu, bv)| err < bu.error + bv.error) {
                 uv = Some((uvmode, u, v));
@@ -678,13 +696,13 @@ impl BlockEncoder<'_> {
     }
 
     /// The squared error of a prediction alone, without the transform: ranks the modes.
-    fn pred_error(&self, pos: Pos, plane: usize, ym: YMode) -> i64 {
+    fn pred_error(&self, pos: Pos, plane: usize, scratch: &mut Plane, ym: YMode) -> i64 {
         let (w, h) = if plane == 0 {
             (pos.size.width(), pos.size.height())
         } else {
             (pos.size.width() / 2, pos.size.height() / 2)
         };
-        let pred = self.predict_block(pos, plane, w, h, ym);
+        let pred = self.predict_block(pos, plane, w, h, ym, scratch);
         let orig = [self.frame.y, self.frame.u, self.frame.v][plane];
         let stride = if plane == 0 { self.frame.width } else { self.frame.width / 2 };
         let (x, y) = sample_origin(pos, plane);
@@ -706,13 +724,14 @@ impl BlockEncoder<'_> {
         ym: YMode,
         quant: Quant,
         tx: TxSize,
+        scratch: &mut Plane,
     ) -> std::result::Result<Cand, Box<dyn std::error::Error>> {
         let (w, h) = if plane == 0 {
             (pos.size.width(), pos.size.height())
         } else {
             (pos.size.width() / 2, pos.size.height() / 2)
         };
-        let pred = self.predict_block(pos, plane, w, h, ym);
+        let pred = self.predict_block(pos, plane, w, h, ym, scratch);
         let residual = self.residual_of(pos, plane, w, h, &pred);
         let levels = self.quantize(&residual, quant, tx);
         let error = self.error(pos, plane, w, h, tx, &pred, &levels);
@@ -720,9 +739,17 @@ impl BlockEncoder<'_> {
     }
 
     /// The prediction of one block for one mode, exactly as the decoder computes it.
-    fn predict_block(&self, pos: Pos, plane: usize, w: usize, h: usize, ym: YMode) -> Vec<i32> {
+    /// The prediction is written into `scratch` (a copy of the plane), then read out.
+    fn predict_block(
+        &self,
+        pos: Pos,
+        plane: usize,
+        w: usize,
+        h: usize,
+        ym: YMode,
+        mut scratch: &mut Plane,
+    ) -> Vec<i32> {
         let (x, y) = sample_origin(pos, plane);
-        let mut scratch = self.recon[plane].clone();
         let smooth = |m: u8| matches!(m, mode::SMOOTH | mode::SMOOTH_V | mode::SMOOTH_H);
         let (smooth_above, smooth_left) = if plane == 0 {
             (

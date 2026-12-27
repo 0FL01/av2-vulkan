@@ -42,7 +42,8 @@ pub fn key_header(
         implicit_output: false,
         order_hint,
         long_term_id_plus_1: 0,
-        refresh_frame_flags: 0xff,
+        // Refresh only slot 0, so that every frame has exactly one reference.
+        refresh_frame_flags: 1,
         width,
         height,
         mi_cols: mi(width),
@@ -51,7 +52,9 @@ pub fn key_header(
         allow_screen_content_tools: false,
         intrabc: None,
         force_integer_mv: false,
-        disable_cdf_update: false,
+        // Keep the tile CDFs at their defaults in every frame, so that no reference
+        // CDFs are needed (also for inter frames).
+        disable_cdf_update: true,
         tiles: TileInfo::single(seq.superblock_size),
         context_update_tile_id: 0,
         tile_size_bytes: 4,
@@ -160,6 +163,55 @@ fn encode_intra_frame_with(
     Ok(out)
 }
 
+/// The frame header of an inter frame whose blocks copy the closest reference with zero
+/// motion vectors. `order_hint` is the frame's, `refresh_frame_flags` the slots it
+/// refreshes.
+pub fn inter_header(
+    seq: &SequenceHeader,
+    width: u32,
+    height: u32,
+    base_q_idx: i32,
+    order_hint: i32,
+    refresh_frame_flags: u32,
+) -> FrameHeader {
+    use av2_bitstream::{FrameType, InterHeader, REFS_PER_FRAME};
+    let mut h = key_header(seq, width, height, base_q_idx, order_hint);
+    h.frame_type = FrameType::Inter;
+    h.refresh_frame_flags = refresh_frame_flags;
+    let mut order_hints = [0; REFS_PER_FRAME];
+    order_hints[0] = 0; // the key frame
+    let mut frame_distance = [0; REFS_PER_FRAME];
+    frame_distance[0] = 1;
+    h.inter = Some(InterHeader {
+        ref_frame_idx: vec![0],
+        order_hints,
+        frame_distance,
+        // No cross-frame CDF init: the tile CDFs come from the defaults.
+        disable_cross_frame_cdf_init: true,
+        primary_ref_frame: None,
+        max_drl_bits: 1,
+        mv_precision: 4,
+        interpolation_filter: 0,
+        ..Default::default()
+    });
+    h
+}
+
+/// Encodes the frame OBU payload (header + tile group) of one zero-MV inter frame.
+pub fn encode_inter_frame_zero_mv(
+    seq: &SequenceHeader,
+    header: &FrameHeader,
+    width: usize,
+    height: usize,
+) -> Result<Vec<u8>> {
+    let chooser = intra::inter_chooser(width, height);
+    let (tile, _ends) =
+        encode_tile(seq, header, 0, true, TileEncoder::new(!header.disable_cdf_update, chooser))?;
+    let mut payload = header.write_inter_frame(seq)?;
+    write_tiles(header, &mut payload, &[tile]);
+    Ok(payload)
+}
+
 /// Encodes a stream of key frames: a sequence header OBU, then one OBU per frame.
 /// `make_chooser` builds the symbol chooser of each frame, which picks each symbol of
 /// its tile data.
@@ -194,6 +246,44 @@ mod tests {
             (0..width * height).map(|i| ((i % width) * 2 + i / width) as u8).collect::<Vec<_>>();
         let c = vec![128u8; width * height / 4];
         (y, c.clone(), c)
+    }
+
+    /// A key frame followed by zero-MV inter frames must decode with the CPU decoder.
+    #[test]
+    fn inter_frames_decode() {
+        use av2_bitstream::ObuIter;
+        let (w, h) = (128, 128);
+        let frames: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = (0..3)
+            .map(|f| {
+                let y = (0..w * h).map(|i| ((i % w) * 2 + i / w + f * 3) as u8).collect::<Vec<_>>();
+                let c = vec![128u8; w * h / 4];
+                (y, c.clone(), c)
+            })
+            .collect();
+        let seq = SequenceHeader::simple((w as u32, h as u32), 8, ChromaFormat::Yuv420);
+        let mut stream = write_obu(ObuType::SequenceHeader, &seq.write().unwrap());
+        for (i, (y, u, v)) in frames.iter().enumerate() {
+            let frame = intra::Frame { y, u, v, width: w, height: h };
+            if i == 0 {
+                let header = key_header(&seq, w as u32, h as u32, 100, 0);
+                let chooser = intra::frame_chooser(&frame, &seq, &header).unwrap();
+                let payload = encode_frame(&seq, &header, chooser).unwrap();
+                stream.extend(write_obu(ObuType::ClosedLoopKey, &payload));
+            } else {
+                let header = inter_header(&seq, w as u32, h as u32, 100, i as i32, 1);
+                let payload = encode_inter_frame_zero_mv(&seq, &header, w, h).unwrap();
+                stream.extend(write_obu(ObuType::RegularTileGroup, &payload));
+            }
+        }
+        let mut decoder = av2_decoder::Decoder::default();
+        let mut count = 0;
+        for obu in ObuIter::new(&stream) {
+            for frame in decoder.decode(&obu.unwrap()).unwrap() {
+                assert_eq!((frame.width, frame.height), (w as u32, h as u32));
+                count += 1;
+            }
+        }
+        assert_eq!(count, 3);
     }
 
     /// The GPU forward transform must produce the same stream as the CPU one.

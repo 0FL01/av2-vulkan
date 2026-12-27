@@ -66,16 +66,29 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             )
         };
         let frame = av2_encoder::intra::Frame { y: &y, u: &u, v: &v, width, height };
-        let header = av2_encoder::key_header(&seq, width as u32, height as u32, qp, i as i32);
-        let payload = match &mut forward {
-            Some(pass) => av2_encoder::encode_frame_on_gpu(&seq, &header, &frame, pass)?,
-            None => av2_encoder::encode_frame(
-                &seq,
-                &header,
-                av2_encoder::intra::frame_chooser(&frame, &seq, &header)?,
-            )?,
-        };
-        stream.extend(av2_bitstream::write_obu(av2_bitstream::ObuType::ClosedLoopKey, &payload));
+        if i == 0 {
+            // The first frame is a key frame; the rest are inter frames that copy the
+            // closest reference with zero motion vectors.
+            let header = av2_encoder::key_header(&seq, width as u32, height as u32, qp, 0);
+            let payload = match &mut forward {
+                Some(pass) => av2_encoder::encode_frame_on_gpu(&seq, &header, &frame, pass)?,
+                None => av2_encoder::encode_frame(
+                    &seq,
+                    &header,
+                    av2_encoder::intra::frame_chooser(&frame, &seq, &header)?,
+                )?,
+            };
+            stream
+                .extend(av2_bitstream::write_obu(av2_bitstream::ObuType::ClosedLoopKey, &payload));
+        } else {
+            let header =
+                av2_encoder::inter_header(&seq, width as u32, height as u32, qp, i as i32, 1);
+            let payload = av2_encoder::encode_inter_frame_zero_mv(&seq, &header, width, height)?;
+            stream.extend(av2_bitstream::write_obu(
+                av2_bitstream::ObuType::RegularTileGroup,
+                &payload,
+            ));
+        }
     }
     std::fs::File::create(out)?.write_all(&stream)?;
     eprintln!("wrote {count} frames, {} bytes", stream.len());

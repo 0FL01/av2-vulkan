@@ -562,6 +562,97 @@ impl FrameHeader {
         Ok(std::mem::take(w).into_data())
     }
 
+    /// The start of a tile group OBU of an inter frame, up to the first tile. Fails for
+    /// syntax that the encoder does not use.
+    pub fn write_inter_frame(&self, seq: &SequenceHeader) -> Result<Vec<u8>> {
+        let w = &mut BitWriter::default();
+        let mono = seq.chroma_format == ChromaFormat::Monochrome;
+        let single = seq.single_picture_header;
+        require(self.frame_type == FrameType::Inter, "frame type")?;
+        require(self.inter.is_some(), "inter header")?;
+        // first_tile_group_in_frame, no multi-frame header.
+        w.flag(true);
+        w.uvlc(0);
+        w.uvlc(seq.seq_header_id);
+        if !single {
+            w.flag(true); // frame_type: Inter
+            w.flag(self.immediate_output);
+        }
+        let size = (seq.max_frame_width, seq.max_frame_height);
+        let has_size = (self.width, self.height) != size;
+        w.flag(has_size); // size_override
+        w.f(seq.order_hint_bits, self.order_hint as u32);
+        if has_size {
+            w.f(seq.frame_width_bits, self.width - 1);
+            w.f(seq.frame_height_bits, self.height - 1);
+        }
+        // choose_primary_ref_frame: not signalled; disable cross-frame cdf init, so the
+        // tile CDFs come from the defaults and no reference is needed.
+        w.flag(false);
+        w.flag(true);
+        // refresh_frame_flags (no short refresh flags in this sequence).
+        w.f(u32::from(seq.num_ref_frames), self.refresh_frame_flags);
+        // The rest of the inter header is derived or disabled in this sequence: no
+        // explicit ref map, no size override, no BRU, no ref frame MVs, no OPFL.
+        // screen_content_params(): no screen content tools; intrabc_params(): off.
+        w.flag(false);
+        // No force_integer_mv: mv_precision flags, then the interpolation filter.
+        w.flag(false);
+        w.flag(false);
+        w.flag(false);
+        w.f(2, 0); // EIGHTTAP
+        w.flag(self.disable_cdf_update);
+
+        require(seq.tile_info.is_none(), "tiles of the sequence")?;
+        self.tiles.write(
+            w,
+            (self.width, self.height),
+            seq.superblock_size,
+            self.superblock_size,
+            (seq.tier, seq.level_idx),
+        )?;
+        let has_many_tiles = self.tiles.count() > 1;
+        if has_many_tiles {
+            if !seq.enable_avg_cdf || !seq.avg_cdf_type {
+                w.f(self.tiles.rows_log2 + self.tiles.cols_log2, self.context_update_tile_id);
+            }
+            w.f(2, self.tile_size_bytes - 1);
+        }
+
+        self.write_quant(w, seq)?;
+        require(self.segmentation.is_none(), "segmentation")?;
+        w.flag(false);
+        require(self.qm.is_none(), "quantizer matrices")?;
+        w.flag(false);
+        if self.quant.base_q_idx > 0 {
+            w.flag(self.delta_q_present);
+        }
+        if self.delta_q_present {
+            w.f(2, self.delta_q_res);
+        }
+        if !self.coded_lossless {
+            if seq.choose_tcq_per_frame {
+                w.flag(self.allow_tcq);
+            }
+            if seq.enable_parity_hiding && !self.allow_tcq {
+                w.flag(self.allow_parity_hiding);
+            }
+            self.write_filters(w, seq, mono)?;
+            w.flag(self.tx_mode_select);
+        }
+        // frame_reference_mode() and skip_mode_params().
+        w.flag(false);
+        w.flag(false);
+        w.f(2, self.reduced_tx_set.into());
+        require(!seq.film_grain_params_present, "film grain")?;
+        if has_many_tiles {
+            w.flag(false);
+        }
+        // The tile group starts on a byte boundary.
+        w.byte_alignment();
+        Ok(std::mem::take(w).into_data())
+    }
+
     /// quantization_params()
     fn write_quant(&self, w: &mut BitWriter, seq: &SequenceHeader) -> Result<()> {
         let quant = &self.quant;
