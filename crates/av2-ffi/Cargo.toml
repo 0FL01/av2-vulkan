@@ -1,0 +1,24 @@
+[package]
+name = "av2-ffi"
+description = "C API for the av2-vulkan decoder, modeled on the dav1d API"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+# av2.dll / libav2.so / libav2.a, plus an rlib for Rust users and tests.
+name = "av2"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["gpu"]
+gpu = ["dep:av2-gpu"]
+
+[dependencies]
+av2-bitstream = { path = "../av2-bitstream" }
+av2-decoder = { path = "../av2-decoder" }
+av2-gpu = { path = "../av2-gpu", optional = true }
+
+[lints]
+workspace = true

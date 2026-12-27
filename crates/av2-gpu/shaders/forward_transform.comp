@@ -14,7 +14,7 @@ layout(constant_id = 0) const uint LOG2_N = 5;
 const uint W = 1u << LOG2_N;   // coded width and height (square blocks)
 const uint N = W * W;
 const uint GROUP = 256;
-const uint ROUNDS = N / GROUP; // coded positions per invocation
+const uint ROUNDS = N > GROUP ? N / GROUP : 1u; // coded positions per invocation
 
 // Kernels are stored by size (4, 8, 16, 32), then by type; the DCT is first.
 uint kernel_base(uint log2_n) {
@@ -53,13 +53,14 @@ void main() {
     // The residual of each coded position.
     for (uint k = 0; k < ROUNDS; k++) {
         uint pos = gl_LocalInvocationID.x + k * GROUP;
-        tmp[pos] = residuals[b.src + pos];
+        if (pos < N) tmp[pos] = residuals[b.src + pos];
     }
     barrier();
     // Row transform: rows[y][x] = round2(sum_j tmp[y][j] * K[x][j]).
     uint kb = kernel_base(LOG2_N);
     for (uint k = 0; k < ROUNDS; k++) {
         uint pos = gl_LocalInvocationID.x + k * GROUP;
+        if (pos >= N) continue;
         uint cx = pos % W;
         uint cy = pos / W;
         int sum = 0;
@@ -72,6 +73,7 @@ void main() {
     // Column transform, then quantization: level = round(coef * 2^shift / q).
     for (uint k = 0; k < ROUNDS; k++) {
         uint pos = gl_LocalInvocationID.x + k * GROUP;
+        if (pos >= N) continue;
         uint cx = pos % W;
         uint cy = pos / W;
         int sum = 0;

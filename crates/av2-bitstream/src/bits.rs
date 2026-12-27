@@ -118,7 +118,7 @@ impl<'a> BitReader<'a> {
 }
 
 /// leb128(): returns the value and the number of bytes used.
-pub(crate) fn leb128(data: &[u8]) -> Result<(u32, usize)> {
+pub fn leb128(data: &[u8]) -> Result<(u32, usize)> {
     let mut value = 0u64;
     for i in 0..8 {
         let byte = *data.get(i).ok_or(Error::UnexpectedEnd)?;

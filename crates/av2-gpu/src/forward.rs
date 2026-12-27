@@ -22,22 +22,35 @@ pub struct ForwardBlock {
     pub shift: u32,
     /// The level limit.
     pub cap: i32,
-    /// Unused so far.
-    pub flags: u32,
+    /// log2 of the coded width and height of the block (3, 4 or 5).
+    pub log2_n: u32,
 }
 
-/// The coded size of one block: 32x32 coefficients.
-pub const CODED: usize = 32 * 32;
+/// The coded sizes a block can have, with their pipeline index in [`ForwardPass`].
+pub const LOG2_SIZES: [u32; 3] = [3, 4, 5];
 
-/// The shift of the forward DCT passes for a 32x32 transform: the row and column shifts
-/// of `TxSize::TX_32X32` (6 and 13), minus 11 (see the encoder's forward_dct).
-pub const DCT_SHIFT: u32 = 6 + 13 - 11;
+/// The number of coded coefficients of a block with the given log2 size.
+pub fn coded(log2_n: u32) -> usize {
+    1 << (2 * log2_n)
+}
+
+/// The shift of the forward DCT passes for a transform with these log2 dimensions:
+/// its row and column shifts, minus 11 (see the encoder's forward_dct).
+pub fn dct_shift(log2_n: u32) -> u32 {
+    let size = av2_dsp::transform::TxSize::all()
+        .find(|s| s.log2_dims() == (log2_n, log2_n))
+        .expect("a square size");
+    let (row, col) = size.shifts();
+    row + col - 11
+}
 
 /// The forward transform and quantization pass of the encoder.
 pub struct ForwardPass {
     context: Arc<Context>,
     kernels: Buffer<i32>,
     program: Program,
+    /// Pipeline index per coded log2 size (LOG2_SIZES).
+    shaders: [usize; 3],
     // Kept between runs, because allocating is slow.
     residuals: Option<Buffer<i32>>,
     blocks: Option<Buffer<ForwardBlock>>,
@@ -52,13 +65,19 @@ impl ForwardPass {
         let limits = &context.limits;
         if limits.max_compute_work_group_invocations < 256
             || limits.max_compute_work_group_size[0] < 256
-            || limits.max_compute_shared_memory_size < 2 * CODED as u32 * 4
+            || limits.max_compute_shared_memory_size < 2 * (32 * 32) * 4
         {
             return Err(Error::Limit("compute workgroup"));
         }
+        let constants: Vec<[u32; 1]> = LOG2_SIZES.iter().map(|&log2_n| [log2_n]).collect();
+        let shader_list: Vec<_> =
+            constants.iter().map(|c| (shader!("forward_transform"), &c[..])).collect();
+        // Program::new compiles and adds them in order.
+        let program = Program::new(context, 4, 12, &shader_list)?;
         Ok(Self {
             kernels: Buffer::from_slice(context, &kernel_table())?,
-            program: Program::new(context, 4, 12, &[(shader!("forward_transform"), &[5])])?,
+            shaders: [0, 1, 2],
+            program,
             context: context.clone(),
             residuals: None,
             blocks: None,
@@ -68,15 +87,16 @@ impl ForwardPass {
     }
 
     /// Computes the quantized levels of `blocks` into `levels`, which must have room for
-    /// [`CODED`] values per block. `residuals` holds the residual of each block (one
-    /// value per coded position) at the blocks' `src`.
+    /// [`coded`] values per block at each block's `log2_n`. `residuals` holds the residual
+    /// of each block (one value per coded position) at the blocks' `src`.
     pub fn run(
         &mut self,
         residuals: &[i32],
         blocks: &[ForwardBlock],
         levels: &mut [i32],
     ) -> Result<()> {
-        assert_eq!(levels.len(), blocks.len() * CODED);
+        let expected: usize = blocks.iter().map(|b| coded(b.log2_n)).sum();
+        assert_eq!(levels.len(), expected);
         if blocks.is_empty() {
             return Ok(());
         }
@@ -96,12 +116,26 @@ impl ForwardPass {
             level_buf.raw,
         ]);
 
-        let count = blocks.len();
         self.submission.reset()?;
         self.submission.submit(0, [], |commands: Commands| {
-            self.program.bind(commands, 0);
-            self.program.push(commands, 0, &[0, count as i32, DCT_SHIFT as i32]);
-            self.program.dispatch(commands, (count, 1));
+            // One dispatch per coded size, which selects the pipeline.
+            let mut start = 0;
+            while start < blocks.len() {
+                let log2_n = blocks[start].log2_n;
+                let mut count = 1;
+                while start + count < blocks.len() && blocks[start + count].log2_n == log2_n {
+                    count += 1;
+                }
+                let shader = self.shaders[(log2_n - LOG2_SIZES[0]) as usize];
+                self.program.bind(commands, shader);
+                self.program.push(
+                    commands,
+                    0,
+                    &[start as i32, count as i32, dct_shift(log2_n) as i32],
+                );
+                self.program.dispatch(commands, (count, 1));
+                start += count;
+            }
             barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
         })?;
         self.submission.wait()?;

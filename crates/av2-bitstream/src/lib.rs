@@ -25,7 +25,7 @@ pub mod tables;
 mod tile;
 mod tile_data;
 
-pub use bits::BitReader;
+pub use bits::{leb128, BitReader};
 pub use block::*;
 pub use cdfs::Cdfs;
 pub use encode::{encode_tile, Encode, TileEncoder};

@@ -120,6 +120,13 @@ unsafe extern "system" fn on_message(
 
 impl Context {
     pub fn new() -> Result<Arc<Self>> {
+        let filter = std::env::var("AV2_GPU").ok();
+        Self::with_device_filter(filter)
+    }
+
+    /// Like [`Context::new`], but the device name filter is passed instead of read
+    /// from `AV2_GPU`. `None` accepts every device.
+    pub fn with_device_filter(filter: Option<String>) -> Result<Arc<Self>> {
         let entry = unsafe { ash::Entry::load() }.map_err(Error::Loader)?;
         let validation = std::env::var_os("AV2_VALIDATION").is_some_and(|v| v != "0");
         let app = vk::ApplicationInfo::default()
@@ -134,7 +141,7 @@ impl Context {
         let instance = unsafe { entry.create_instance(&info, None)? };
 
         let validation_errors = Box::new(AtomicU32::new(0));
-        let (physical, family) = match select_device(&instance) {
+        let (physical, family) = match select_device(&instance, filter.as_deref()) {
             Ok(found) => found,
             Err(e) => {
                 unsafe { instance.destroy_instance(None) };
@@ -695,10 +702,13 @@ fn runs_all_workgroups(properties: &vk::PhysicalDeviceProperties) -> bool {
     }
 }
 
-/// Prefers discrete over integrated over other devices. `AV2_GPU` restricts the
-/// choice to devices whose name contains its value.
-fn select_device(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32)> {
-    let wanted = std::env::var("AV2_GPU").unwrap_or_default().to_lowercase();
+/// Prefers discrete over integrated over other devices. `filter` restricts the
+/// choice to devices whose name contains its value; `None` accepts every device.
+fn select_device(
+    instance: &ash::Instance,
+    filter: Option<&str>,
+) -> Result<(vk::PhysicalDevice, u32)> {
+    let wanted = filter.unwrap_or_default().to_lowercase();
     let mut too_old = None;
     let mut best: Option<(u32, vk::PhysicalDevice, u32)> = None;
     for physical in unsafe { instance.enumerate_physical_devices()? } {

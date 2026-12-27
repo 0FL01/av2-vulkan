@@ -2,7 +2,7 @@
 //! mirrors the encoder's CPU path. Needs a Vulkan device; a software driver such as
 //! lavapipe is enough.
 use av2_dsp::{testing::Rng, transform::Tx1d};
-use av2_gpu::{Context, ForwardBlock, ForwardPass, CODED, DCT_SHIFT};
+use av2_gpu::{coded, dct_shift, Context, ForwardBlock, ForwardPass};
 
 /// round2() of the specification.
 fn round2(v: i64, shift: u32) -> i32 {
@@ -22,16 +22,18 @@ fn forward_1d(x: &[i32], kernel: &[i8], shift: u32) -> Vec<i32> {
 
 /// The levels the encoder's CPU path computes for one block of residuals.
 fn reference_levels(residuals: &[i32], b: &ForwardBlock, out: &mut [i32]) {
-    let kernel = Tx1d::Dct.kernel(32).unwrap();
+    let n = 1usize << b.log2_n;
+    let kernel = Tx1d::Dct.kernel(n).unwrap();
+    let shift = dct_shift(b.log2_n);
     // Row pass, then column pass, like forward_dct() of the encoder.
     let rows: Vec<Vec<i32>> =
-        residuals.chunks(32).map(|row| forward_1d(row, kernel, DCT_SHIFT)).collect();
-    for x in 0..32 {
+        residuals.chunks(n).map(|row| forward_1d(row, kernel, shift)).collect();
+    for x in 0..n {
         let column: Vec<i32> = rows.iter().map(|row| row[x]).collect();
-        let column = forward_1d(&column, kernel, DCT_SHIFT);
+        let column = forward_1d(&column, kernel, shift);
         for (y, &c) in column.iter().enumerate() {
             let level = ((i64::from(c) << b.shift) + i64::from(b.q) / 2) / i64::from(b.q);
-            out[y * 32 + x] = level.clamp(-i64::from(b.cap), i64::from(b.cap)) as i32;
+            out[y * n + x] = level.clamp(-i64::from(b.cap), i64::from(b.cap)) as i32;
         }
     }
 }
@@ -42,32 +44,35 @@ fn gpu_matches_scalar_model() {
     let mut pass = ForwardPass::new(&context).unwrap();
 
     let mut rng = Rng(11);
-    // Several blocks of residuals with various quantizers and caps.
-    let count = 10;
-    let residuals: Vec<i32> =
-        (0..count * CODED).map(|_| (rng.next_u32() % 511) as i32 - 255).collect();
+    // Blocks of residuals at every coded size, with various quantizers and caps.
+    let mut residuals = Vec::new();
     let mut blocks = Vec::new();
     let mut expected = Vec::new();
-    for i in 0..count {
+    let mut i = 0;
+    for &log2_n in &[5u32, 4, 3, 5, 4] {
+        let n = coded(log2_n);
+        let src = residuals.len();
+        residuals.extend((0..n).map(|_| (rng.next_u32() % 511) as i32 - 255));
         let b = ForwardBlock {
-            src: (i * CODED) as u32,
-            dst: (i * CODED) as u32,
+            src: src as u32,
+            dst: expected.len() as u32,
             q: 40 + 37 * i as i32,
             shift: if i % 2 == 0 { 5 } else { 4 },
             cap: 1000 + 500 * i as i32,
-            flags: 0,
+            log2_n,
         };
-        let mut levels = vec![0; CODED];
-        reference_levels(&residuals[i * CODED..(i + 1) * CODED], &b, &mut levels);
+        let mut levels = vec![0; n];
+        reference_levels(&residuals[src..src + n], &b, &mut levels);
         expected.extend_from_slice(&levels);
         blocks.push(b);
+        i += 1;
     }
 
-    let mut actual = vec![0i32; count * CODED];
+    let mut actual = vec![0i32; expected.len()];
     pass.run(&residuals, &blocks, &mut actual).unwrap();
     for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
-        assert_eq!(a, e, "level {i} of block {}", i / CODED);
+        assert_eq!(a, e, "level {i}");
     }
-    println!("{count} blocks match on {}", context.device_name());
+    println!("{} blocks match on {}", blocks.len(), context.device_name());
     assert_eq!(context.validation_errors(), 0);
 }
