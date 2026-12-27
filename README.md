@@ -5,7 +5,8 @@ It targets the [AV2 v1.0.0 specification](https://av2.aomedia.org/). The decoder
 comes first. The encoder will reuse its reconstruction stages.
 
 **Status: early work. It decodes key frames and inter frames, on the CPU or with all
-sample work on the GPU. There is no player yet, and speed is still to be worked on.**
+sample work on the GPU. There is a C library, a demo player (`av2play`) and a VLC module
+patch; speed is still to be worked on.**
 
 | Part | State |
 | --- | --- |
@@ -29,6 +30,10 @@ scaled references, and all prediction tools for inter blocks.
 - `crates/av2-decoder`: the CPU decoder, which is the model for the GPU decoder.
   It is written for clarity, not speed.
 - `crates/av2-gpu`: Vulkan device handling and compute stages.
+- `crates/av2-ffi`: C API for the decoder (dav1d-style), as `av2.dll` / `libav2.so` /
+  `libav2.a`; header in `crates/av2-ffi/include/av2.h`.
+- `crates/av2-player`: `av2play`, a minimal windowed player (winit + Vulkan swapchain).
+- `contrib/vlc-av2`: a VLC codec module patch, modeled on VLC's dav1d module.
 - `docs/architecture.md`: what runs where, and why.
 - `tools`: generators for tables and reference test data.
 
@@ -59,6 +64,94 @@ To time the decoding of a stream, encode a large clip and run the benchmark:
     cargo run --release -p av2-decoder --example test_clip -- 3840 2160 10 clip.y4m 4
     avmenc --obu --cpu-used=9 --end-usage=q --qp=120 clip.y4m -o clip.obu
     cargo run --release -p av2-gpu --example bench_decode -- clip.obu
+
+## Library API and player
+
+- `cargo build --release -p av2-ffi` builds a C library with a dav1d-style API
+  (`crates/av2-ffi/include/av2.h`): `av2_decoder_open`, `av2_send_data`,
+  `av2_get_picture`, `av2_picture_unref`, `av2_decoder_close`. Set
+  `Av2Settings.use_gpu` to decode with Vulkan compute or on the CPU.
+- `cargo run --release -p av2-player -- clip.obu` plays a stream in a window
+  (`--fps N`, `--cpu` to decode on the CPU).
+- `contrib/vlc-av2/` has a VLC codec module (`av2.c`) and a README with the steps
+  to build VLC with AV2 playback through the library.
+
+## Performance
+
+Decode speed, pictures per second with the output left on the GPU, median of 3
+interleaved runs against dav2d 293407c (CPU, auto threads) on the same machine —
+AMD Ryzen 5 5600X + Radeon RX 7900 XT, Windows, Vulkan 1.4.367 (shared PC at
+~80-90% background load). Every frame is bit-exact with AVM v1.0.0.
+
+| Clip | av2-vulkan (GPU) | dav2d (CPU) | ratio |
+| --- | --- | --- | --- |
+| 1080p synthetic, 1000 frames | 681 | 329 | 2.1x |
+| 720p synthetic, 1000 frames | 1075 | 666 | 1.6x |
+| 4K synthetic 2160p, 240 frames | 112 | 77 | 1.5x |
+| 1080p film, 612 frames | 436 | 291 | 1.5x |
+| 4K film, 216 frames | 162 | 106 | 1.5x |
+
+Reproduce with `cargo run --release -p av2-gpu --example bench_decode -- clip.obu`
+(see "Build and test" above for making clips).
+
+## FAQ
+
+**How much of the AV2 v1.0.0 standard is implemented?**
+
+The decoder handles everything the test streams exercise, and every output is
+bit-exact with AVM v1.0.0 (hashes in `crates/av2-decoder/tests/data/reference.txt`):
+
+- Formats: 8 and 10 bit; monochrome, 4:2:0, 4:2:2 and 4:4:4; any `profile_idc`.
+- Frames and OBUs: closed- and open-loop key frames, intra-only, inter, switch,
+  bridge, TIP and RAS frames, show-existing-frame, multi-frame headers,
+  film-grain OBUs, tiles (tile rows, weighted tile corners).
+- Coding tools: segmentation, delta-q, lossless, TCQ, deblocking, CDEF, CCSO,
+  loop restoration (Wiener, per-channel Wiener, non-separable Wiener, switchable),
+  film grain, palette, intra block copy, frame resizing and scaled references,
+  64/128/256 superblocks, global and warped motion (local warp, warp deltas),
+  optical-flow refined motion vectors, reference-frame motion vectors, and all
+  compound prediction modes.
+- All of the above reconstructs on the CPU or entirely on the GPU, bit-exact
+  between the two.
+
+Not yet:
+
+- 12-bit streams (rejected with a clear error).
+- User-defined quantizer matrices (rejected; `avmenc` cannot produce them, so
+  no test covers them).
+- The MSDO OBU type.
+- The encoder: key frames only.
+- Speed: still being optimized, with dav2d as the mark to beat.
+
+**How is correctness verified?**
+
+In three levels, all exact: `av2-dsp` against AVM golden hashes, `av2-decoder`
+against AVM output hashes (`tests/data/reference.txt`), and `av2-gpu` against the
+CPU decoder stage by stage. `cargo test --workspace` runs all of them (the GPU
+tests need a Vulkan 1.3 device; lavapipe is enough for correctness).
+
+**What do I need to run it?**
+
+Rust for the CPU decoder. For the GPU path, any Vulkan 1.3 device; `AV2_GPU=<text>`
+picks the device whose name contains `<text>`.
+
+**How does it compare to dav2d?**
+
+dav2d decodes on the CPU (AVX2/NEON SIMD). There is no AV2 hardware decoder and no
+AV2 profile in Vulkan Video, so compute shaders are the only GPU path today; this
+project moves all sample work — inverse transforms, prediction, in-loop filters,
+film grain — into Vulkan compute. Time a stream with
+`cargo run --release -p av2-gpu --example bench_decode -- clip.obu` and compare
+with dav2d on the same machine.
+
+**How can I test it and report a divergence?**
+
+Encode a clip with AVM's `avmenc --obu`, decode it with
+`cargo run --release --bin av2dec -- clip.obu out.yuv`, and compare the output
+with `avmdec --rawvideo`. If they differ, the recipe in `tools/README.md` finds
+the first divergence (per-stage plane dumps plus a symbol trace). Please file an
+issue with the stream and the two hashes. There are no official AV2 conformance
+streams yet; the synthetic test streams live in `crates/av2-decoder/tests/data`.
 
 ## License
 

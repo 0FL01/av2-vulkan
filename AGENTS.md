@@ -24,6 +24,18 @@ bit-exactness with the AVM v1.0.0 reference decoder on the test streams. See
   Verify output with both `av2dec` and AVM's `avmdec`
   (build AVM with `-DENABLE_EXAMPLES=1 -DAVM_TARGET_CPU=generic -DCONFIG_TENSORFLOW_LITE=0
   -DCONFIG_ML_PART_SPLIT=0 -DCONFIG_DIP_EXT_PRUNING=0`).
+- `crates/av2-ffi` — C API for the decoder (dav1d-style: `av2_decoder_open` /
+  `av2_send_data` / `av2_get_picture` / `av2_picture_unref`), built as cdylib+staticlib
+  (`lib name = "av2"`); header in `include/av2.h`. CPU or GPU backend via `Av2Settings`.
+  Tests feed all reference streams through the C API in odd-sized chunks and check the
+  AVM hashes. Not thread-safe; pictures borrow decoder memory until unref'd.
+- `crates/av2-player` — `av2play`, a minimal windowed player: decodes an `.obu` stream
+  (GPU by default, `--cpu` otherwise) and presents it with its own Vulkan swapchain
+  (`src/present.rs`); the YUV→RGB shader is in `shaders/yuv.frag`. Own build.rs compiles
+  `shaders/*.vert|frag` (add new shaders to its `SHADERS` list).
+- `contrib/vlc-av2/` — a VLC codec module (`av2.c`, modeled on VLC's dav1d.c) plus a
+  README with the meson/fourcc steps to build VLC with AV2 playback. Not yet compiled
+  against a VLC tree.
 - `tools/` — generators for kernel tables and reference test data (AVM v1.0.0). See
   `tools/README.md` before regenerating anything in `*/tests/data`.
 
