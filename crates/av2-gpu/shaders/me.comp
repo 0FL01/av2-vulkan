@@ -10,7 +10,9 @@ layout(constant_id = 0) const uint R = 16;      // search radius in samples
 layout(constant_id = 1) const uint BS = 64;    // block size in samples
 
 const uint GROUP = 256;
-const uint CANDS = (2 * R + 1) * (2 * R + 1); // candidate motion vectors
+// Even MVs only, so that the chroma MV (half of it) stays on integer samples.
+const uint STEPS = R + 1;                       // MV components in [-R, R] step 2
+const uint CANDS = STEPS * STEPS;
 
 struct MeBlock {
     uint cur_base;   // first sample of the current plane
@@ -49,8 +51,8 @@ void main() {
     int bmv = 0;
     for (uint k = 0; k < count; k++) {
         uint cand = first + k;
-        int dr = int(cand / (2 * R + 1)) - int(R);
-        int dc = int(cand % (2 * R + 1)) - int(R);
+        int dr = 2 * int(cand / STEPS) - int(R);
+        int dc = 2 * int(cand % STEPS) - int(R);
         // SAD of the current block against the reference moved by (dr, dc).
         uint sad = 0;
         for (uint j = 0; j < BS; j++) {

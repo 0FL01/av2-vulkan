@@ -43,7 +43,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut stream = Vec::new();
-    let mut prev_y: Option<Vec<u8>> = None;
+    let mut prev: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
     let seq = av2_bitstream::SequenceHeader::simple(
         (width as u32, height as u32),
         8,
@@ -86,14 +86,22 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             // GPU with AV2_ENC_GPU=1), or a zero-MV copy when there is no previous frame.
             let header =
                 av2_encoder::inter_header(&seq, width as u32, height as u32, qp, i as i32, 1);
-            let payload = match &prev_y {
-                Some(ref_y) => {
+            let payload = match &prev {
+                Some((py, pu, pv)) => {
+                    let ref_frame =
+                        av2_encoder::intra::Frame { y: py, u: pu, v: pv, width, height };
                     let mut me = if gpu {
                         av2_gpu::MotionPass::new(context.as_ref().unwrap()).ok()
                     } else {
                         None
                     };
-                    av2_encoder::encode_inter_frame_me(&seq, &header, &frame, ref_y, me.as_mut())?
+                    av2_encoder::encode_inter_frame_me(
+                        &seq,
+                        &header,
+                        &frame,
+                        &ref_frame,
+                        me.as_mut(),
+                    )?
                 }
                 None => av2_encoder::encode_inter_frame_zero_mv(&seq, &header, width, height)?,
             };
@@ -102,7 +110,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 &payload,
             ));
         }
-        prev_y = Some(y.clone());
+        prev = Some((y.clone(), u.clone(), v.clone()));
     }
     std::fs::File::create(out)?.write_all(&stream)?;
     eprintln!("wrote {count} frames, {} bytes", stream.len());

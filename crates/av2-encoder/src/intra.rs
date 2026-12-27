@@ -284,8 +284,9 @@ fn sad_search(
     r: i32,
 ) -> ([i32; 2], u32) {
     let mut best = (u32::MAX, [0, 0]);
-    for dr in -r..=r {
-        for dc in -r..=r {
+    // Even MVs only, so that the chroma MV (half of it) stays on integer samples.
+    for dr in (-r..=r).step_by(2) {
+        for dc in (-r..=r).step_by(2) {
             let mut sad = 0u32;
             for j in 0..64 {
                 for i in 0..64 {
@@ -308,14 +309,39 @@ fn sad_search(
     (best.1, best.0)
 }
 
-/// The chooser of an inter frame with motion estimation: per superblock, partition NONE,
-/// skip, and the best MV found against the previous frame (NEWMV with the coded
-/// difference, or NEARMV when it is zero).
+/// The prediction of an inter block: the reference block moved by `mv` (even, in samples),
+/// with the coordinates clamped to the plane.
+fn inter_pred(
+    ref_plane: &[u8],
+    stride: usize,
+    bx: usize,
+    by: usize,
+    w: usize,
+    h: usize,
+    mv: [i32; 2],
+) -> Vec<i32> {
+    let mut pred = vec![0i32; w * h];
+    for j in 0..h {
+        for i in 0..w {
+            let rx = (bx as i32 + i as i32 + mv[1]).clamp(0, stride as i32 - 1) as usize;
+            let ry = (by as i32 + j as i32 + mv[0]).clamp(0, (ref_plane.len() / stride) as i32 - 1)
+                as usize;
+            pred[j * w + i] = i32::from(ref_plane[ry * stride + rx]);
+        }
+    }
+    pred
+}
+
+/// The chooser of an inter frame with motion estimation: per superblock, partition
+/// NONE, the best MV against the previous frame (NEWMV with the coded difference, or
+/// NEARMV when it is zero), and either skip or coded residuals, whichever reconstructs
+/// better.
 pub fn inter_chooser_me(
     width: usize,
     height: usize,
-    cur_y: &[u8],
-    ref_y: &[u8],
+    cur: &Frame,
+    reference: &Frame,
+    header: &FrameHeader,
     me: Option<&mut av2_gpu::MotionPass>,
 ) -> std::result::Result<Chooser, Box<dyn std::error::Error>> {
     let sb_cols = width / 64;
@@ -324,11 +350,10 @@ pub fn inter_chooser_me(
     // Motion estimation over all superblocks, on the GPU if available.
     let mut results = vec![(0i32, 0i32, 0i32); count];
     if let Some(me) = me {
-        // Pack current and reference planes as u16.
         let mut planes = Vec::with_capacity(width * height * 2);
-        planes.extend(cur_y.iter().map(|&v| u16::from(v)));
+        planes.extend(cur.y.iter().map(|&v| u16::from(v)));
         let ref_base = planes.len() as u32;
-        planes.extend(ref_y.iter().map(|&v| u16::from(v)));
+        planes.extend(reference.y.iter().map(|&v| u16::from(v)));
         let blocks: Vec<av2_gpu::MeBlock> = (0..count)
             .map(|i| {
                 let (r, c) = (i / sb_cols, i % sb_cols);
@@ -351,15 +376,23 @@ pub fn inter_chooser_me(
     } else {
         for i in 0..count {
             let (r, c) = (i / sb_cols, i % sb_cols);
-            let (mv, sad) = sad_search(cur_y, ref_y, width, c * 64, r * 64, av2_gpu::RADIUS as i32);
+            let (mv, sad) =
+                sad_search(cur.y, reference.y, width, c * 64, r * 64, av2_gpu::RADIUS as i32);
             results[i] = (mv[0], mv[1], sad as i32);
         }
     }
+    let bit_depth = 8;
+    let y_quant = Quant::of(header, 0, 64, 64);
+    let uv_quant = Quant::of(header, 1, 32, 32);
+    let y_tx = tx_size(64, 64);
+    let uv_tx = tx_size(32, 32);
     // Emit per superblock, tracking the MVs for the reference base of later blocks.
     let mut out = Chooser { answers: VecDeque::new() };
     let mut mvs = vec![[0i32; 2]; count];
     for i in 0..count {
         let (r, c) = (i / sb_cols, i % sb_cols);
+        let bx = c * 64;
+        let by = r * 64;
         // The reference MV base: the motion vector of the block above or left, else zero.
         let refmv = if r > 0 {
             mvs[(r - 1) * sb_cols + c]
@@ -369,14 +402,32 @@ pub fn inter_chooser_me(
             [0, 0]
         };
         let (mr, mc, sad) = (results[i].0, results[i].1, results[i].2);
-        let (_, zero_sad) = sad_search(cur_y, ref_y, width, c * 64, r * 64, 0);
+        let (_, zero_sad) = sad_search(cur.y, reference.y, width, bx, by, 0);
         let mv = if sad < zero_sad as i32 { [mr, mc] } else { [0, 0] };
         mvs[i] = mv;
-        // The coded difference, in 1/8 sample units.
-        let mvd = [(mv[0] - refmv[0]) * 8, (mv[1] - refmv[1]) * 8];
+        let mvd = [(mv[0] - refmv[0]) * 8, (mv[1] - refmv[1]) * 8]; // in 1/8 sample units
+                                                                    // The inter prediction and its error, and the residual coding of it.
+        let pred_y = inter_pred(reference.y, width, bx, by, 64, 64, mv);
+        let pred_u =
+            inter_pred(reference.u, width / 2, bx / 2, by / 2, 32, 32, [mv[0] / 2, mv[1] / 2]);
+        let pred_v =
+            inter_pred(reference.v, width / 2, bx / 2, by / 2, 32, 32, [mv[0] / 2, mv[1] / 2]);
+        let skip_err = sse(cur.y, width, bx, by, 64, 64, &pred_y)
+            + sse(cur.u, width / 2, bx / 2, by / 2, 32, 32, &pred_u)
+            + sse(cur.v, width / 2, bx / 2, by / 2, 32, 32, &pred_v);
+        let ry = residual_of_block(cur.y, width, bx, by, 64, 64, &pred_y);
+        let ru = residual_of_block(cur.u, width / 2, bx / 2, by / 2, 32, 32, &pred_u);
+        let rv = residual_of_block(cur.v, width / 2, bx / 2, by / 2, 32, 32, &pred_v);
+        let ly = quantize_levels(&ry, y_quant, y_tx);
+        let lu = quantize_levels(&ru, uv_quant, uv_tx);
+        let lv = quantize_levels(&rv, uv_quant, uv_tx);
+        let res_err = recon_error(cur.y, width, bx, by, 64, 64, y_tx, &pred_y, &ly, header, 0)
+            + recon_error(cur.u, width / 2, bx / 2, by / 2, 32, 32, uv_tx, &pred_u, &lu, header, 1)
+            + recon_error(cur.v, width / 2, bx / 2, by / 2, 32, 32, uv_tx, &pred_v, &lv, header, 2);
+        let skip = res_err >= skip_err;
         out.sym(0); // do_split: no
         out.sym(1); // is_inter
-        out.sym(1); // skip
+        out.sym(usize::from(skip)); // skip
         if mvd == [0, 0] {
             out.sym(0); // single_mode: NEARMV
             out.sym(0); // drl: none
@@ -390,8 +441,101 @@ pub fn inter_chooser_me(
                 }
             }
         }
+        if !skip {
+            tx_answers(&mut out, 0, y_tx, &ly, bit_depth);
+            tx_answers(&mut out, 1, uv_tx, &lu, bit_depth);
+            tx_answers(&mut out, 2, uv_tx, &lv, bit_depth);
+        }
     }
     Ok(out)
+}
+
+/// The squared error of a prediction against the original block.
+fn sse(orig: &[u8], stride: usize, bx: usize, by: usize, w: usize, h: usize, pred: &[i32]) -> i64 {
+    let mut err = 0i64;
+    for j in 0..h {
+        for i in 0..w {
+            let d = i64::from(pred[j * w + i]) - i64::from(orig[(by + j) * stride + bx + i]);
+            err += d * d;
+        }
+    }
+    err
+}
+
+/// The residual of a block in coded order, 2x2-averaged for 64x64 blocks.
+fn residual_of_block(
+    orig: &[u8],
+    stride: usize,
+    bx: usize,
+    by: usize,
+    w: usize,
+    h: usize,
+    pred: &[i32],
+) -> Vec<i32> {
+    let sample = |x: usize, y: usize| i32::from(orig[y * stride + x]);
+    if (w, h) == (64, 64) {
+        let mut residual = vec![0i32; 32 * 32];
+        for j in 0..32 {
+            for i in 0..32 {
+                let r = |dx: usize, dy: usize| {
+                    sample(bx + 2 * i + dx, by + 2 * j + dy) - pred[(2 * j + dy) * w + 2 * i + dx]
+                };
+                residual[j * 32 + i] = (r(0, 0) + r(1, 0) + r(0, 1) + r(1, 1) + 2) / 4;
+            }
+        }
+        residual
+    } else {
+        (0..h * w).map(|k| sample(bx + k % w, by + k / w) - pred[k]).collect()
+    }
+}
+
+/// The quantized levels of a residual: forward DCT, then quantization.
+fn quantize_levels(residual: &[i32], quant: Quant, tx: TxSize) -> Vec<i32> {
+    let (cw, ch) = tx.coded_dims();
+    let coefs = forward_dct(cw, ch, residual);
+    let Quant { shift, q, cap } = quant;
+    coefs
+        .iter()
+        .map(|&c| {
+            (((i64::from(c) << shift) + i64::from(q) / 2) / i64::from(q))
+                .clamp(-i64::from(cap), i64::from(cap)) as i32
+        })
+        .collect()
+}
+
+/// The squared error of the reconstruction (prediction plus dequantized residual).
+fn recon_error(
+    orig: &[u8],
+    stride: usize,
+    bx: usize,
+    by: usize,
+    w: usize,
+    h: usize,
+    tx: TxSize,
+    pred: &[i32],
+    levels: &[i32],
+    header: &FrameHeader,
+    plane: usize,
+) -> i64 {
+    let dequant = dequantize(header, plane, w, h, levels);
+    let mut scratch = Plane::new(w, h);
+    for j in 0..h {
+        for i in 0..w {
+            scratch.data[j * scratch.stride + i] = pred[j * w + i].clamp(0, 255) as u16;
+        }
+    }
+    let kind = TxKind::Lossy { row: Tx1d::Dct, col: Tx1d::Dct };
+    let pstride = scratch.stride;
+    inverse_add(tx, kind, 8, &dequant, scratch.block_mut(0, 0), pstride);
+    sse(
+        orig,
+        stride,
+        bx,
+        by,
+        w,
+        h,
+        &(0..h * w).map(|k| scratch.at(k % w, k / w)).collect::<Vec<_>>(),
+    )
 }
 
 /// The planes of one input frame.
