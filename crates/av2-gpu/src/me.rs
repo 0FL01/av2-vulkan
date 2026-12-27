@@ -23,9 +23,6 @@ pub struct MeBlock {
     pub dst: u32,
 }
 
-/// The result of one block: MV in samples (row, col) and the SAD.
-pub type MeResult = (i32, i32, i32);
-
 /// The motion estimation pass.
 pub struct MotionPass {
     context: Arc<Context>,
