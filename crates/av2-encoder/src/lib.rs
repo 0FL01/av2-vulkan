@@ -26,13 +26,19 @@ impl Symbols for Flat {
 }
 
 /// The frame header of a key frame with one tile, no filters and no segmentation.
-pub fn key_header(seq: &SequenceHeader, width: u32, height: u32, base_q_idx: i32) -> FrameHeader {
+pub fn key_header(
+    seq: &SequenceHeader,
+    width: u32,
+    height: u32,
+    base_q_idx: i32,
+    order_hint: i32,
+) -> FrameHeader {
     let mi = |v: u32| 2 * ((v + 7) >> 3);
     FrameHeader {
         frame_type: FrameType::Key,
         immediate_output: true,
         implicit_output: false,
-        order_hint: 0,
+        order_hint,
         long_term_id_plus_1: 0,
         refresh_frame_flags: 0xff,
         width,
@@ -83,12 +89,37 @@ pub fn encode_key_frame_stream<S: Symbols>(
     chooser: S,
 ) -> Result<Vec<u8>> {
     let seq = SequenceHeader::simple((width, height), 8, ChromaFormat::Yuv420);
-    let header = key_header(&seq, width, height, base_q_idx);
+    let header = key_header(&seq, width, height, base_q_idx, 0);
     let (tile, _ends) =
         encode_tile(&seq, &header, 0, true, TileEncoder::new(!header.disable_cdf_update, chooser))?;
     let mut payload = header.write_key_frame(&seq)?;
     write_tiles(&header, &mut payload, &[tile]);
     let mut out = write_obu(ObuType::SequenceHeader, &seq.write()?);
     out.extend(write_obu(ObuType::ClosedLoopKey, &payload));
+    Ok(out)
+}
+
+/// Encodes a stream of key frames: a sequence header OBU, then one OBU per frame.
+/// `make_chooser` builds the symbol chooser of each frame, which picks each symbol of
+/// its tile data.
+pub fn encode_stream<S: Symbols>(
+    seq: &SequenceHeader,
+    headers: &[FrameHeader],
+    mut make_chooser: impl FnMut(usize) -> S,
+) -> Result<Vec<u8>> {
+    let mut out = write_obu(ObuType::SequenceHeader, &seq.write()?);
+    for (i, header) in headers.iter().enumerate() {
+        let chooser = make_chooser(i);
+        let (tile, _ends) = encode_tile(
+            seq,
+            header,
+            0,
+            true,
+            TileEncoder::new(!header.disable_cdf_update, chooser),
+        )?;
+        let mut payload = header.write_key_frame(seq)?;
+        write_tiles(header, &mut payload, &[tile]);
+        out.extend(write_obu(ObuType::ClosedLoopKey, &payload));
+    }
     Ok(out)
 }
