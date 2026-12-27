@@ -461,7 +461,10 @@ pub fn inter_chooser_me(
         let res_err = recon_error(cur.y, width, bx, by, 64, 64, y_tx, &pred_y, &ly, header, 0)
             + recon_error(cur.u, width / 2, bx / 2, by / 2, 32, 32, uv_tx, &pred_u, &lu, header, 1)
             + recon_error(cur.v, width / 2, bx / 2, by / 2, 32, 32, uv_tx, &pred_v, &lv, header, 2);
-        let skip = res_err >= skip_err;
+        // Skip unless the residuals improve the error by more than their rough bit cost.
+        let nonzero = ly.iter().chain(&lu).chain(&lv).filter(|&&l| l != 0).count() as i64;
+        let rate_cost = nonzero * 16384 * i64::from(header.quant.base_q_idx.max(1)) / 100;
+        let skip = res_err + rate_cost >= skip_err;
         out.sym(0); // do_split: no
         out.sym(1); // is_inter
         out.sym(usize::from(skip)); // skip
