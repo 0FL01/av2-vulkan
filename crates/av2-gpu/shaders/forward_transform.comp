@@ -1,0 +1,108 @@
+#version 450
+// Forward transform and quantization of the encoder, the counterpart of
+// inverse_transform.comp: residual samples in, quantized levels out.
+//
+// One workgroup per block, 256 invocations; each invocation handles N/256
+// coded positions (4 for a 32x32 block). Samples are packed two per word,
+// the first in the low half. Only core Vulkan 1.3 compute features are used.
+
+layout(local_size_x = 256) in;
+
+layout(constant_id = 0) const uint LOG2_N = 5;
+
+const uint W = 1u << LOG2_N;   // coded width and height (square blocks)
+const uint N = W * W;
+const uint GROUP = 256;
+const uint ROUNDS = N / GROUP; // coded positions per invocation
+
+// Kernels are stored by size (4, 8, 16, 32), then by type; the DCT is first.
+uint kernel_base(uint log2_n) {
+    return log2_n == 2 ? 0u : log2_n == 3 ? 64u : log2_n == 4 ? 320u : 1344u;
+}
+
+struct FwdBlock {
+    uint base;   // first sample of the plane in the sample buffer
+    uint bx;     // block origin, in samples
+    uint by;
+    uint stride; // row distance of the plane, in samples
+    uint dst;    // first level of the block
+    int pred;    // the prediction of every sample of the block
+    int q;       // the quantizer
+    uint shift;  // dequantization shift
+    int cap;     // level limit
+    uint flags;  // AVERAGE_2X2 in the low bit
+};
+
+// A 64x64 transform is coded as 32x32, averaging each 2x2 group of samples.
+const uint AVERAGE_2X2 = 1u;
+
+layout(std430, binding = 0) readonly buffer Samples { uint samples[]; };
+layout(std430, binding = 1) readonly buffer Blocks { FwdBlock blocks[]; };
+layout(std430, binding = 2) readonly buffer Kernels { int kernels[]; };
+layout(std430, binding = 3) buffer Levels { int levels[]; };
+
+layout(push_constant) uniform Push {
+    uint first_block;
+    uint block_count;
+    uint dct_shift;
+};
+
+shared int tmp[N];
+shared int rows[N];
+
+int round2(int v, uint shift) {
+    return (v + (1 << shift >> 1)) >> shift;
+}
+
+uint read_sample(FwdBlock b, uint x, uint y) {
+    uint at = b.base + y * b.stride + x;
+    return (samples[at >> 1] >> ((at & 1u) * 16u)) & 0xffffu;
+}
+
+void main() {
+    FwdBlock b = blocks[gl_WorkGroupID.x + first_block];
+    // The residual of each coded position.
+    for (uint k = 0; k < ROUNDS; k++) {
+        uint pos = gl_LocalInvocationID.x + k * GROUP;
+        uint cx = pos % W;
+        uint cy = pos / W;
+        int r;
+        if ((b.flags & AVERAGE_2X2) != 0u) {
+            int s00 = int(read_sample(b, b.bx + 2u * cx, b.by + 2u * cy)) - b.pred;
+            int s01 = int(read_sample(b, b.bx + 2u * cx + 1u, b.by + 2u * cy)) - b.pred;
+            int s10 = int(read_sample(b, b.bx + 2u * cx, b.by + 2u * cy + 1u)) - b.pred;
+            int s11 = int(read_sample(b, b.bx + 2u * cx + 1u, b.by + 2u * cy + 1u)) - b.pred;
+            r = (s00 + s01 + s10 + s11 + 2) / 4;
+        } else {
+            r = int(read_sample(b, b.bx + cx, b.by + cy)) - b.pred;
+        }
+        tmp[pos] = r;
+    }
+    barrier();
+    // Row transform: rows[y][x] = round2(sum_j tmp[y][j] * K[x][j]).
+    uint kb = kernel_base(LOG2_N);
+    for (uint k = 0; k < ROUNDS; k++) {
+        uint pos = gl_LocalInvocationID.x + k * GROUP;
+        uint cx = pos % W;
+        uint cy = pos / W;
+        int sum = 0;
+        for (uint j = 0; j < W; j++) {
+            sum += tmp[cy * W + j] * kernels[kb + cx * W + j];
+        }
+        rows[pos] = round2(sum, dct_shift);
+    }
+    barrier();
+    // Column transform, then quantization: level = round(coef * 2^shift / q).
+    for (uint k = 0; k < ROUNDS; k++) {
+        uint pos = gl_LocalInvocationID.x + k * GROUP;
+        uint cx = pos % W;
+        uint cy = pos / W;
+        int sum = 0;
+        for (uint i = 0; i < W; i++) {
+            sum += rows[i * W + cx] * kernels[kb + cy * W + i];
+        }
+        int coef = round2(sum, dct_shift);
+        int level = ((coef << b.shift) + b.q / 2) / b.q;
+        levels[b.dst + pos] = clamp(level, -b.cap, b.cap);
+    }
+}

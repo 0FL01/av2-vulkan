@@ -111,14 +111,50 @@ pub fn encode_frame<S: Symbols>(
     Ok(payload)
 }
 
+/// Like [`encode_frame`], but builds the chooser of an intra frame on the GPU with
+/// `forward` (see [`intra::frame_chooser_with`]).
+pub fn encode_frame_on_gpu(
+    seq: &SequenceHeader,
+    header: &FrameHeader,
+    frame: &intra::Frame,
+    forward: &mut av2_gpu::ForwardPass,
+) -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let chooser = intra::frame_chooser_with(frame, seq, header, Some(forward))?;
+    Ok(encode_frame(seq, header, chooser)?)
+}
+
 /// Encodes one key frame of a YUV 4:2:0 frame with residuals: DC prediction, one DCT
 /// per block. `frame` holds the planes: Y `width*height`, then U and V `width*height/4`.
-pub fn encode_intra_frame(frame: intra::Frame, base_q_idx: i32) -> Result<Vec<u8>> {
+/// The forward transform and quantization run on the CPU.
+pub fn encode_intra_frame(
+    frame: intra::Frame,
+    base_q_idx: i32,
+) -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
+    encode_intra_frame_with(frame, base_q_idx, None)
+}
+
+/// Like [`encode_intra_frame`], but computes the forward transform and quantization of
+/// each superblock on the GPU with `forward`.
+pub fn encode_intra_frame_on_gpu(
+    frame: intra::Frame,
+    base_q_idx: i32,
+    forward: &mut av2_gpu::ForwardPass,
+) -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
+    encode_intra_frame_with(frame, base_q_idx, Some(forward))
+}
+
+fn encode_intra_frame_with(
+    frame: intra::Frame,
+    base_q_idx: i32,
+    forward: Option<&mut av2_gpu::ForwardPass>,
+) -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
     let seq =
         SequenceHeader::simple((frame.width as u32, frame.height as u32), 8, ChromaFormat::Yuv420);
     let header = key_header(&seq, frame.width as u32, frame.height as u32, base_q_idx, 0);
-    let chooser = intra::frame_chooser(&frame, &seq, &header);
-    let payload = encode_frame(&seq, &header, chooser)?;
+    let payload = match forward {
+        Some(forward) => encode_frame_on_gpu(&seq, &header, &frame, forward)?,
+        None => encode_frame(&seq, &header, intra::frame_chooser(&frame, &seq, &header)?)?,
+    };
     let mut out = write_obu(ObuType::SequenceHeader, &seq.write()?);
     out.extend(write_obu(ObuType::ClosedLoopKey, &payload));
     Ok(out)
@@ -147,4 +183,33 @@ pub fn encode_stream<S: Symbols>(
         out.extend(write_obu(ObuType::ClosedLoopKey, &payload));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gradient(width: usize, height: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let y =
+            (0..width * height).map(|i| ((i % width) * 2 + i / width) as u8).collect::<Vec<_>>();
+        let c = vec![128u8; width * height / 4];
+        (y, c.clone(), c)
+    }
+
+    /// The GPU forward transform must produce the same stream as the CPU one.
+    /// Skipped when there is no Vulkan device.
+    #[test]
+    fn gpu_forward_matches_cpu() {
+        let Ok(context) = av2_gpu::Context::new() else { return };
+        for (width, height, qp) in [(64, 64, 100), (128, 128, 60), (128, 64, 160)] {
+            let (y, u, v) = gradient(width, height);
+            let frame = intra::Frame { y: &y, u: &u, v: &v, width, height };
+            let cpu = encode_intra_frame(frame, qp).unwrap();
+            let frame = intra::Frame { y: &y, u: &u, v: &v, width, height };
+            let mut pass = av2_gpu::ForwardPass::new(&context).unwrap();
+            let gpu = encode_intra_frame_on_gpu(frame, qp, &mut pass).unwrap();
+            assert_eq!(cpu, gpu, "{width}x{height} qp {qp}");
+        }
+        assert_eq!(context.validation_errors(), 0);
+    }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "av2-gpu"
-description = "Vulkan compute reconstruction for AV2"
+description = "Vulkan compute for AV2: reconstruction and the forward transform"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true

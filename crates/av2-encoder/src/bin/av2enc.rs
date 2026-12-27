@@ -1,7 +1,8 @@
 //! Writes a stream of key frames from a raw YUV 4:2:0 file:
 //! `av2enc <input.yuv|-> <width> <height> <out.obu> [frames] [qp]`.
 //! With `-` a flat gray input is synthesized. Each frame is intra-coded with DC
-//! prediction and quantized DCT residuals.
+//! prediction and quantized DCT residuals. With `AV2_ENC_GPU=1` the forward
+//! transform and quantization run on the Vulkan device.
 use std::io::Write;
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -32,6 +33,15 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         frames.min(raw.len() / frame_bytes)
     };
 
+    // With AV2_ENC_GPU set (to anything but 0), the forward transform and quantization
+    // of each superblock run on the Vulkan device.
+    let gpu = std::env::var_os("AV2_ENC_GPU").is_some_and(|v| v != "0");
+    let context = if gpu { Some(av2_gpu::Context::new()?) } else { None };
+    let mut forward = context.as_ref().map(av2_gpu::ForwardPass::new).transpose()?;
+    if let Some(context) = &context {
+        eprintln!("forward transform on {}", context.device_name());
+    }
+
     let mut stream = Vec::new();
     let seq = av2_bitstream::SequenceHeader::simple(
         (width as u32, height as u32),
@@ -57,8 +67,14 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         };
         let frame = av2_encoder::intra::Frame { y: &y, u: &u, v: &v, width, height };
         let header = av2_encoder::key_header(&seq, width as u32, height as u32, qp, i as i32);
-        let chooser = av2_encoder::intra::frame_chooser(&frame, &seq, &header);
-        let payload = av2_encoder::encode_frame(&seq, &header, chooser)?;
+        let payload = match &mut forward {
+            Some(pass) => av2_encoder::encode_frame_on_gpu(&seq, &header, &frame, pass)?,
+            None => av2_encoder::encode_frame(
+                &seq,
+                &header,
+                av2_encoder::intra::frame_chooser(&frame, &seq, &header)?,
+            )?,
+        };
         stream.extend(av2_bitstream::write_obu(av2_bitstream::ObuType::ClosedLoopKey, &payload));
     }
     std::fs::File::create(out)?.write_all(&stream)?;

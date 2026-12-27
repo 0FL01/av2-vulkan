@@ -196,7 +196,7 @@ impl TransformBatch {
 /// All kernels in the order that kernel_offset() in the shader expects: by size,
 /// then DCT, ADST, FDST, DDTX. There is no DDTX of size 4 (its slot is zero) and
 /// size 32 has only the DCT.
-fn kernel_table() -> Vec<i32> {
+pub(crate) fn kernel_table() -> Vec<i32> {
     let mut table = Vec::new();
     for size in [4, 8, 16, 32] {
         for kind in [Tx1d::Dct, Tx1d::Adst, Tx1d::Fdst, Tx1d::Ddtx] {

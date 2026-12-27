@@ -1,4 +1,5 @@
-//! Vulkan compute reconstruction for AV2.
+//! Vulkan compute for AV2: reconstruction when decoding, the forward transform
+//! and quantization when encoding.
 //!
 //! Portable by design: requires Vulkan 1.3 and a compute queue, and nothing
 //! vendor specific. The device is chosen by type, or by name with `AV2_GPU`.
@@ -9,6 +10,7 @@ mod context;
 mod decoder;
 mod download;
 mod filters;
+mod forward;
 mod frame;
 mod grain;
 mod inter;
@@ -23,6 +25,7 @@ pub use context::{Buffer, Context, Error, MemoryUse};
 pub use decoder::{Decoder, Waits};
 pub use download::{Downloader, HostPicture, HostPlane};
 pub use filters::{FilterPass, FilterTimes};
+pub use forward::{ForwardBlock, ForwardPass, AVERAGE_2X2, CODED, DCT_SHIFT};
 pub use frame::{DecodedFrame, FramePass, FrameTimes, Picture};
 pub use grain::GrainPass;
 pub use transform::{RunTimes, TransformBatch, TransformPass};

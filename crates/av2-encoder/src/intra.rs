@@ -296,18 +296,52 @@ pub struct Frame<'a> {
     pub height: usize,
 }
 
-/// Builds the chooser for one key frame of `frame`.
-pub fn frame_chooser(frame: &Frame, seq: &SequenceHeader, header: &FrameHeader) -> Chooser {
+/// Builds the chooser for one key frame of `frame`, on the CPU.
+pub fn frame_chooser(
+    frame: &Frame,
+    seq: &SequenceHeader,
+    header: &FrameHeader,
+) -> std::result::Result<Chooser, Box<dyn std::error::Error>> {
+    frame_chooser_with(frame, seq, header, None)
+}
+
+/// Like [`frame_chooser`], but computes the forward transform and quantization of each
+/// superblock on the GPU with `forward`.
+pub fn frame_chooser_with(
+    frame: &Frame,
+    seq: &SequenceHeader,
+    header: &FrameHeader,
+    forward: Option<&mut av2_gpu::ForwardPass>,
+) -> std::result::Result<Chooser, Box<dyn std::error::Error>> {
     assert_eq!(header.superblock_size, av2_bitstream::SuperblockSize::Sb64);
     let (w, h) = (frame.width, frame.height);
     assert!(w % 64 == 0 && h % 64 == 0, "frame size must be a multiple of 64");
     let mut out = Chooser { answers: VecDeque::new() };
+    // The planes as u16 samples, Y then U then V, rows tightly packed.
+    let mut packed = Vec::with_capacity(w * h * 3 / 2);
+    let mut base = [0u32; 3];
+    let mut strides = [0u32; 3];
+    for (plane, data) in [frame.y, frame.u, frame.v].into_iter().enumerate() {
+        base[plane] = packed.len() as u32;
+        strides[plane] = (if plane == 0 { w } else { w / 2 }) as u32;
+        packed.extend(data.iter().map(|&v| u16::from(v)));
+    }
     let mut encoder = BlockEncoder {
         frame,
         seq,
         header,
         recon: [Plane::new(w, h), Plane::new(w / 2, h / 2), Plane::new(w / 2, h / 2)],
+        forward,
+        packed,
+        base,
+        strides,
+        gpu_blocks: Vec::new(),
+        pending: Vec::new(),
     };
+    // Upload the input planes once; the blocks of each superblock then run in one dispatch.
+    if let Some(forward) = &mut encoder.forward {
+        forward.set_samples(&encoder.packed)?;
+    }
     let mi_rows = h / 4;
     let mi_cols = w / 4;
     for row in (0..mi_rows).step_by(16) {
@@ -317,40 +351,40 @@ pub fn frame_chooser(frame: &Frame, seq: &SequenceHeader, header: &FrameHeader) 
             out.sym(0);
             out.sym(0);
             out.sym(0);
+            // The blocks of one superblock are independent, so they are prepared together
+            // and, on the GPU, transformed in one dispatch.
+            encoder.gpu_blocks.clear();
+            encoder.pending.clear();
             // Luma 64x64 block.
-            encoder.encode_block(
-                &mut out,
-                Block {
-                    plane: 0,
-                    x: col * 4,
-                    y: row * 4,
-                    w: 64,
-                    h: 64,
-                    have_above: row > 0,
-                    have_left: col > 0,
-                },
-            );
+            encoder.begin_block(Block {
+                plane: 0,
+                x: col * 4,
+                y: row * 4,
+                w: 64,
+                h: 64,
+                have_above: row > 0,
+                have_left: col > 0,
+            })?;
             // Chroma 32x32 blocks, U then V.
             for plane in 1..=2 {
-                encoder.encode_block(
-                    &mut out,
-                    Block {
-                        plane,
-                        x: col * 2,
-                        y: row * 2,
-                        w: 32,
-                        h: 32,
-                        have_above: row > 0,
-                        have_left: col > 0,
-                    },
-                );
+                encoder.begin_block(Block {
+                    plane,
+                    x: col * 2,
+                    y: row * 2,
+                    w: 32,
+                    h: 32,
+                    have_above: row > 0,
+                    have_left: col > 0,
+                })?;
             }
+            encoder.finish_superblock(&mut out)?;
         }
     }
-    out
+    Ok(out)
 }
 
 /// One block to encode.
+#[derive(Clone, Copy)]
 struct Block {
     plane: usize,
     x: usize,
@@ -361,26 +395,111 @@ struct Block {
     have_left: bool,
 }
 
+/// How the decoder dequantizes: level = round(F * 2^shift / q), capped at `cap`.
+#[derive(Clone, Copy)]
+struct Quant {
+    shift: u32,
+    q: i32,
+    cap: i32,
+}
+
+/// A block whose prediction is computed and whose levels are (being) computed.
+struct Pending {
+    block: Block,
+    size: TxSize,
+    pred: i32,
+    levels: Vec<i32>,
+}
+
 /// Encodes the blocks of one frame, keeping the reconstruction the decoder will produce.
 struct BlockEncoder<'a> {
     frame: &'a Frame<'a>,
     seq: &'a SequenceHeader,
     header: &'a FrameHeader,
     recon: [Plane; 3],
+    /// The GPU forward transform pass, if the levels are computed on the GPU.
+    forward: Option<&'a mut av2_gpu::ForwardPass>,
+    /// The packed input planes, uploaded to the GPU once per frame.
+    packed: Vec<u16>,
+    /// First sample and row distance of each plane in `packed`.
+    base: [u32; 3],
+    strides: [u32; 3],
+    /// The blocks of the current superblock for the GPU pass.
+    gpu_blocks: Vec<av2_gpu::ForwardBlock>,
+    /// The blocks of the current superblock, in order.
+    pending: Vec<Pending>,
 }
 
 impl BlockEncoder<'_> {
-    /// Encodes one block: predicts, transforms, quantizes, appends the answers, and
-    /// reconstructs the block in `recon` as the decoder will.
-    fn encode_block(&mut self, out: &mut Chooser, b: Block) {
+    /// Predicts one block and either queues it for the GPU pass or computes its levels
+    /// on the CPU.
+    fn begin_block(&mut self, b: Block) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let Block { plane, x, y, w, h, have_above, have_left } = b;
-        let frame = self.frame;
-        let seq = self.seq;
         let header = self.header;
-        let recon = &mut self.recon;
+        let pred = dc_predict(&self.recon[plane], x, y, w, h, have_above, have_left);
+        let size = TxSize::all().find(|s| s.dims() == (w, h)).expect("tx size");
+        // The decoder dequantizes with magnitude = (level * q + 4) >> shift, so
+        // level = round(F * 2^shift / q).
+        let shift = 3 + u32::from(w * h > 256) + u32::from(w * h > 1024);
+        let q = header.quant.quantizer(header.qindex(0, None), header.quant.dc_delta[plane]);
+        // Cap the level at what the decoder's magnitude clip (2^(7+bit_depth)) can use,
+        // and at MAX_CODED_LEVEL so the high-range Golomb stays short (see write_high_range).
+        let cap = (((2048i64) << shift) / i64::from(q)).clamp(1, i64::from(MAX_CODED_LEVEL)) as i32;
+        let quant = Quant { shift, q, cap };
+        if self.forward.is_some() {
+            let dst = self.pending.len() * av2_gpu::CODED;
+            self.gpu_blocks.push(av2_gpu::ForwardBlock {
+                base: self.base[plane],
+                bx: x as u32,
+                by: y as u32,
+                stride: self.strides[plane],
+                dst: dst as u32,
+                pred,
+                q,
+                shift,
+                cap,
+                // A 64x64 transform codes 32x32 coefficients, one per 2x2 group of samples.
+                flags: u32::from(w == 64) * av2_gpu::AVERAGE_2X2,
+            });
+            self.pending.push(Pending { block: b, size, pred, levels: vec![0; av2_gpu::CODED] });
+        } else {
+            let levels = self.cpu_levels(&b, pred, quant);
+            self.pending.push(Pending { block: b, size, pred, levels });
+        }
+        Ok(())
+    }
+
+    /// Runs the GPU pass for the current superblock, then appends the answers of its
+    /// blocks and reconstructs them in `recon` as the decoder will.
+    fn finish_superblock(
+        &mut self,
+        out: &mut Chooser,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        if let Some(forward) = &mut self.forward {
+            let count = self.gpu_blocks.len() * av2_gpu::CODED;
+            let mut all = vec![0i32; count];
+            forward.run_blocks(&self.gpu_blocks, &mut all)?;
+            for (i, p) in self.pending.iter_mut().enumerate() {
+                p.levels.copy_from_slice(&all[i * av2_gpu::CODED..(i + 1) * av2_gpu::CODED]);
+            }
+        }
+        let bit_depth = if self.seq.bit_depth == 8 { 8 } else { 10 };
+        let pending = std::mem::take(&mut self.pending);
+        for p in &pending {
+            tx_answers(out, p.block.plane, p.size, &p.levels, bit_depth);
+        }
+        for p in pending {
+            self.reconstruct(&p);
+        }
+        Ok(())
+    }
+
+    /// The levels of one block on the CPU: residual, forward DCT, quantization.
+    fn cpu_levels(&self, b: &Block, pred: i32, quant: Quant) -> Vec<i32> {
+        let Block { plane, x, y, w, h, .. } = *b;
+        let frame = self.frame;
         let orig = [frame.y, frame.u, frame.v][plane];
         let stride = if plane == 0 { frame.width } else { frame.width / 2 };
-        let pred = dc_predict(&recon[plane], x, y, w, h, have_above, have_left);
         let mut residual = vec![0i32; w * h];
         for j in 0..h {
             for i in 0..w {
@@ -406,23 +525,23 @@ impl BlockEncoder<'_> {
         } else {
             forward_dct(w, h, &residual)
         };
-        // The decoder dequantizes with magnitude = (level * q + 4) >> shift, so
-        // level = round(F * 2^shift / q).
-        let shift = 3 + u32::from(w * h > 256) + u32::from(w * h > 1024);
-        let q_deq = header.quant.quantizer(header.qindex(0, None), header.quant.dc_delta[plane]);
-        // Cap the level at what the decoder's magnitude clip (2^(7+bit_depth)) can use,
-        // and at MAX_CODED_LEVEL so the high-range Golomb stays short (see write_high_range).
-        let cap = (((2048i64) << shift) / i64::from(q_deq)).clamp(1, i64::from(MAX_CODED_LEVEL));
-        let mut levels = vec![0i32; cw * ch];
-        for (i, &c) in coefs.iter().enumerate() {
-            levels[i] = (((i64::from(c) << shift) + i64::from(q_deq) / 2) / i64::from(q_deq))
-                .clamp(-cap, cap) as i32;
-        }
-        let _ = (q_deq, shift);
-        let bit_depth = if seq.bit_depth == 8 { 8 } else { 10 };
-        tx_answers(out, plane, size, &levels, bit_depth);
-        // Reconstruct as the decoder does.
-        let dequant: Vec<i32> = levels
+        let Quant { shift, q, cap } = quant;
+        coefs
+            .iter()
+            .map(|&c| {
+                (((i64::from(c) << shift) + i64::from(q) / 2) / i64::from(q))
+                    .clamp(-i64::from(cap), i64::from(cap)) as i32
+            })
+            .collect()
+    }
+
+    /// Reconstructs one block in `recon` as the decoder will.
+    fn reconstruct(&mut self, p: &Pending) {
+        let Block { plane, x, y, w, h, .. } = p.block;
+        let header = self.header;
+        let recon = &mut self.recon;
+        let dequant: Vec<i32> = p
+            .levels
             .iter()
             .enumerate()
             .map(|(pos, &l)| {
@@ -451,12 +570,12 @@ impl BlockEncoder<'_> {
             for j in 0..h {
                 for i in 0..w {
                     let at = (y + j) * plane_recon.stride + x + i;
-                    plane_recon.data[at] = pred.clamp(0, 255) as u16;
+                    plane_recon.data[at] = p.pred.clamp(0, 255) as u16;
                 }
             }
         }
         let stride = recon[plane].stride;
-        inverse_add(size, kind, 8, &dequant, recon[plane].block_mut(x, y), stride);
+        inverse_add(p.size, kind, 8, &dequant, recon[plane].block_mut(x, y), stride);
     }
 }
 
