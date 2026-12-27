@@ -2,6 +2,47 @@
 use crate::tables::lookup::{PARA_ADJUSTMENT_LIST, PROB_INC};
 use crate::{Error, Result};
 
+/// Where the symbols of a tile come from, or go to: the parser of the tile data also writes
+/// them, because both need the same contexts.
+pub(crate) trait Symbols {
+    /// read_symbol(). A CDF for N symbols has `LEN` = N + 1 entries.
+    #[cfg_attr(feature = "trace", track_caller)]
+    fn symbol<const LEN: usize>(&mut self, cdf: &mut [u16; LEN]) -> usize;
+
+    /// read_bool()
+    #[cfg_attr(feature = "trace", track_caller)]
+    fn bit(&mut self) -> bool;
+
+    /// exit_symbol(): checks that the tile did not end early.
+    fn finish(&self) -> Result<()>;
+
+    #[inline]
+    #[cfg_attr(feature = "trace", track_caller)]
+    fn flag(&mut self, cdf: &mut [u16; 3]) -> bool {
+        self.symbol(cdf) != 0
+    }
+
+    /// read_literal()
+    #[inline]
+    #[cfg_attr(feature = "trace", track_caller)]
+    fn literal(&mut self, bits: u32) -> u32 {
+        (0..bits).fold(0, |v, _| v << 1 | u32::from(self.bit()))
+    }
+
+    /// The NS(n) descriptor.
+    #[cfg_attr(feature = "trace", track_caller)]
+    fn ns(&mut self, n: u32) -> u32 {
+        let w = n.ilog2() + 1;
+        let m = (1 << w) - n;
+        let v = self.literal(w - 1);
+        if v < m {
+            v
+        } else {
+            (v << 1) - m + self.literal(1)
+        }
+    }
+}
+
 /// Arithmetic decoder for one tile.
 ///
 /// `window` holds SymbolValue in its top 16 bits, followed by `count` bits that
@@ -51,40 +92,6 @@ impl<'a> SymbolDecoder<'a> {
         if self.count < 0 {
             self.refill();
         }
-    }
-
-    /// read_symbol(). A CDF for N symbols has `LEN` = N + 1 entries.
-    #[inline]
-    #[cfg_attr(feature = "trace", track_caller)]
-    pub fn symbol<const LEN: usize>(&mut self, cdf: &mut [u16; LEN]) -> usize {
-        if LEN >= 5 {
-            let symbol = self.symbol_in_lanes(cdf);
-            #[cfg(feature = "trace")]
-            println!("S{} {symbol} {}", LEN - 1, std::panic::Location::caller());
-            return symbol;
-        }
-        let n = LEN - 1;
-        let increments = &PROB_INC[n - 2];
-        let value = (self.window >> 48) as u32;
-        let mut symbol = 0;
-        let mut previous = self.range;
-        let current = loop {
-            let f = if symbol == n - 1 { 0 } else { 32768 - u32::from(cdf[symbol]) };
-            let p = ((f >> 7) << 4) + u32::from(increments[symbol]);
-            let current = (((self.range >> 8) * p) >> 7) << 3;
-            if value >= current {
-                break current;
-            }
-            previous = current;
-            symbol += 1;
-        };
-        self.narrow(previous, current);
-        if self.update_cdfs {
-            adapt(cdf, symbol);
-        }
-        #[cfg(feature = "trace")]
-        println!("S{n} {symbol} {}", std::panic::Location::caller());
-        symbol
     }
 
     /// Limits the range to that of a symbol, from `current` to `previous`.
@@ -145,17 +152,45 @@ impl<'a> SymbolDecoder<'a> {
         self.narrow(previous, start[symbol].into());
         symbol
     }
+}
 
+impl Symbols for SymbolDecoder<'_> {
     #[inline]
     #[cfg_attr(feature = "trace", track_caller)]
-    pub fn flag(&mut self, cdf: &mut [u16; 3]) -> bool {
-        self.symbol(cdf) != 0
+    fn symbol<const LEN: usize>(&mut self, cdf: &mut [u16; LEN]) -> usize {
+        if LEN >= 5 {
+            let symbol = self.symbol_in_lanes(cdf);
+            #[cfg(feature = "trace")]
+            println!("S{} {symbol} {}", LEN - 1, std::panic::Location::caller());
+            return symbol;
+        }
+        let n = LEN - 1;
+        let increments = &PROB_INC[n - 2];
+        let value = (self.window >> 48) as u32;
+        let mut symbol = 0;
+        let mut previous = self.range;
+        let current = loop {
+            let f = if symbol == n - 1 { 0 } else { 32768 - u32::from(cdf[symbol]) };
+            let p = ((f >> 7) << 4) + u32::from(increments[symbol]);
+            let current = (((self.range >> 8) * p) >> 7) << 3;
+            if value >= current {
+                break current;
+            }
+            previous = current;
+            symbol += 1;
+        };
+        self.narrow(previous, current);
+        if self.update_cdfs {
+            adapt(cdf, symbol);
+        }
+        #[cfg(feature = "trace")]
+        println!("S{n} {symbol} {}", std::panic::Location::caller());
+        symbol
     }
 
-    /// read_bool()
     #[inline]
     #[cfg_attr(feature = "trace", track_caller)]
-    pub fn bit(&mut self) -> bool {
+    fn bit(&mut self) -> bool {
         let half = u64::from(self.range >> 1) << 48;
         let bit = self.window < half;
         if !bit {
@@ -167,27 +202,7 @@ impl<'a> SymbolDecoder<'a> {
         bit
     }
 
-    /// read_literal()
-    #[cfg_attr(feature = "trace", track_caller)]
-    pub fn literal(&mut self, bits: u32) -> u32 {
-        (0..bits).fold(0, |v, _| v << 1 | u32::from(self.bit()))
-    }
-
-    /// The NS(n) descriptor.
-    #[cfg_attr(feature = "trace", track_caller)]
-    pub fn ns(&mut self, n: u32) -> u32 {
-        let w = n.ilog2() + 1;
-        let m = (1 << w) - n;
-        let v = self.literal(w - 1);
-        if v < m {
-            v
-        } else {
-            (v << 1) - m + self.literal(1)
-        }
-    }
-
-    /// exit_symbol(): checks that the tile did not end early.
-    pub fn finish(&self) -> Result<()> {
+    fn finish(&self) -> Result<()> {
         let used = self.loaded as i64 * 8 - i64::from(self.count);
         if used > self.data.len() as i64 * 8 + 14 {
             return Err(Error::UnexpectedEnd);
@@ -196,7 +211,7 @@ impl<'a> SymbolDecoder<'a> {
     }
 }
 
-fn adapt<const LEN: usize>(cdf: &mut [u16; LEN], symbol: usize) {
+pub(crate) fn adapt<const LEN: usize>(cdf: &mut [u16; LEN], symbol: usize) {
     let n = LEN - 1;
     let uses = cdf[n];
     let interval = usize::from(uses > 15) + usize::from(uses > 31);

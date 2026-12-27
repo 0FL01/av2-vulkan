@@ -24,7 +24,7 @@ pub(super) fn find_tx_size(w: usize, h: usize) -> Option<TxSize> {
     TxSize::all().find(|s| s.dims() == (w, h))
 }
 
-impl TileParser<'_> {
+impl<S: Symbols> TileParser<'_, S> {
     /// read_block_tx_size()
     pub(super) fn read_block_tx_size(&mut self, b: &Block) {
         let (r, c, size) = (usize::from(b.mi_row), usize::from(b.mi_col), b.size);

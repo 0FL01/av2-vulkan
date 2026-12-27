@@ -17,7 +17,7 @@ struct Steps {
     reconstruct: bool,
 }
 
-impl TileParser<'_> {
+impl<S: Symbols> TileParser<'_, S> {
     pub(super) fn residual(&mut self, b: &Block, index: u32) -> Result<()> {
         let chunks = |samples: usize| (samples >> 6).max(1);
         let (cols, rows) = (chunks(b.size.width()), chunks(b.size.height()));

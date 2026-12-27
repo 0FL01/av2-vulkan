@@ -54,7 +54,7 @@ struct Neighbors {
     dip: usize,
 }
 
-impl TileParser<'_> {
+impl<S: Symbols> TileParser<'_, S> {
     pub(super) fn decode_block(
         &mut self,
         r: usize,

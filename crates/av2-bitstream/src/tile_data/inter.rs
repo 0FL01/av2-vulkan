@@ -59,7 +59,7 @@ fn has_newmv_for_list(mode: u8, list: usize) -> bool {
         || if list == 0 { matches!(mode, NEW_NEARMV | JOINT_NEWMV) } else { mode == NEAR_NEWMV }
 }
 
-impl TileParser<'_> {
+impl<S: Symbols> TileParser<'_, S> {
     fn inter_header(&self) -> Result<&'_ InterHeader> {
         self.h.inter.as_ref().ok_or(Error::Invalid("inter block in an intra frame"))
     }
@@ -929,7 +929,7 @@ fn comp_mode_context(header: &InterHeader, near: &[Near]) -> usize {
     }
 }
 
-impl TileParser<'_> {
+impl<S: Symbols> TileParser<'_, S> {
     pub(super) fn is_inter_frame(&self) -> bool {
         !self.h.frame_type.is_intra()
     }

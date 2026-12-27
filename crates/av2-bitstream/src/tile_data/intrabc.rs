@@ -5,7 +5,7 @@ use super::inter::{NearBlocks, MV_PRECISION_ONE_PEL, MV_PRECISION_QUARTER_PEL};
 use super::*;
 use crate::inter_header::interp_filter;
 
-impl TileParser<'_> {
+impl<S: Symbols> TileParser<'_, S> {
     /// use_intrabc
     pub(super) fn read_use_intrabc(&mut self, b: &mut Block, near: &NearBlocks) {
         let small = b.size.width() <= 64 && b.size.height() <= 64;

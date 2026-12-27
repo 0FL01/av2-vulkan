@@ -12,9 +12,9 @@ mod tx_size;
 
 use crate::block::*;
 use crate::frame::{WienerNs, WIENER_NS_TAPS_K, WIENER_NS_TAPS_MIN};
-use crate::symbol::SymbolDecoder;
+use crate::symbol::Symbols;
 use crate::tables::cdf::{CoefCdfs, ModeCdfs, MvCdfs};
-use crate::{Cdfs, ChromaFormat, Error, FrameHeader, Result, SequenceHeader, TileData};
+use crate::{Cdfs, ChromaFormat, Error, FrameHeader, Result, SequenceHeader};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -98,12 +98,12 @@ pub(crate) struct TileContext {
     pub ccso_blocks: [Option<Arc<[Grid<bool>; 3]>>; 3],
 }
 
-struct TileParser<'a> {
+struct TileParser<'a, S> {
     cx: &'a TileContext,
     seq: &'a SequenceHeader,
     h: &'a FrameHeader,
     out: &'a mut ParsedFrame,
-    sym: SymbolDecoder<'a>,
+    sym: S,
     cdf: Box<ModeCdfs>,
     mv_cdf: Box<[MvCdfs; 2]>,
     coef_cdf: Box<CoefCdfs>,
@@ -160,14 +160,15 @@ struct TileParser<'a> {
     saved: residual::ChromaResidual,
 }
 
-/// Parses one tile into `out`. `tile` counts in raster order. Returns the CDFs
-/// at the end of the tile.
-pub(crate) fn parse_tile(
+/// Parses one tile into `out`. `tile` counts in raster order. `active` is that of
+/// [`TileData`](crate::TileData). Returns the CDFs at the end of the tile.
+pub(crate) fn parse_tile<S: Symbols>(
     cx: &TileContext,
     tile: usize,
-    coded: TileData,
+    symbols: S,
+    active: bool,
     out: &mut ParsedFrame,
-) -> Result<Cdfs> {
+) -> Result<(Cdfs, S)> {
     let (seq, h) = (&*cx.seq, &*cx.header);
     let [rows, cols] = h.tiles.bounds(tile, h.mi_rows, h.mi_cols);
     let (mi_rows, mi_cols) = (h.mi_rows as usize, h.mi_cols as usize);
@@ -182,7 +183,7 @@ pub(crate) fn parse_tile(
         seq,
         h,
         out,
-        sym: SymbolDecoder::new(coded.data, !h.disable_cdf_update),
+        sym: symbols,
         cdf: modes,
         mv_cdf: mvs,
         coef_cdf: coefs,
@@ -212,7 +213,7 @@ pub(crate) fn parse_tile(
         }),
         current_q_index: h.quant.base_q_idx,
         read_deltas: false,
-        active: coded.active,
+        active,
         superblock_active: true,
         tree: Tree::Shared,
         intra_region: false,
@@ -232,10 +233,11 @@ pub(crate) fn parse_tile(
     if !h.inter.as_ref().is_some_and(|inter| inter.is_copy) {
         parser.sym.finish()?;
     }
-    Ok(Cdfs { modes: parser.cdf, mvs: parser.mv_cdf, coefs: parser.coef_cdf })
+    let cdfs = Cdfs { modes: parser.cdf, mvs: parser.mv_cdf, coefs: parser.coef_cdf };
+    Ok((cdfs, parser.sym))
 }
 
-impl TileParser<'_> {
+impl<S: Symbols> TileParser<'_, S> {
     fn decode_tile(&mut self) -> Result<()> {
         for row in (self.row_start..self.row_end).step_by(self.sb4) {
             for edge in &mut self.left {

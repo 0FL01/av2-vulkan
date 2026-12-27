@@ -12,6 +12,7 @@ use crate::inter_header::{
 };
 use crate::multi_frame::MultiFrameHeaders;
 use crate::sequence::ceil_log2;
+use crate::symbol::SymbolDecoder;
 use crate::tile_data::{parse_tile, TileContext};
 use crate::{
     BitReader, Cdfs, Error, FilmGrain, FrameHeader, FrameType, MotionDeriver, Obu, ObuType,
@@ -408,6 +409,8 @@ impl StreamParser {
         let seq = self.sequence()?;
         let header = self.current.as_ref().map(|c| c.task.header.clone());
         let group = TileGroup::parse(obu, &self.context(&seq, obu), header.as_deref())?;
+        #[cfg(test)]
+        tests::write_header_again(obu, &seq, &group);
         if let Some(header) = group.header {
             self.add_frame(obu, &seq, header);
         }
@@ -590,6 +593,14 @@ impl StreamParser {
     }
 }
 
+/// Parses one tile. Returns the CDFs at its end.
+fn read_tile(cx: &TileContext, i: usize, tile: TileData, out: &mut ParsedFrame) -> Result<Cdfs> {
+    #[cfg(test)]
+    tests::write_again(cx, i, tile);
+    let symbols = SymbolDecoder::new(tile.data, !cx.header.disable_cdf_update);
+    Ok(parse_tile(cx, i, symbols, tile.active, out)?.0)
+}
+
 /// Parses the tiles of a frame. Returns the CDFs at the end of each tile.
 fn parse_tiles(cx: &TileContext, frame: &mut CodedFrame, tiles: &[TileData]) -> Result<Vec<Cdfs>> {
     /// Each thread needs memory for a whole frame.
@@ -614,7 +625,7 @@ fn parse_tiles(cx: &TileContext, frame: &mut CodedFrame, tiles: &[TileData]) -> 
         || tiles.iter().map(|tile| tile.data.len()).sum::<usize>() < MIN_BYTES
     {
         let tiles = tiles.iter().enumerate();
-        return tiles.map(|(i, &tile)| parse_tile(cx, i, tile, &mut frame.parsed)).collect();
+        return tiles.map(|(i, &tile)| read_tile(cx, i, tile, &mut frame.parsed)).collect();
     }
 
     let (seq, h) = (&*frame.sequence, &*frame.header);
@@ -628,7 +639,7 @@ fn parse_tiles(cx: &TileContext, frame: &mut CodedFrame, tiles: &[TileData]) -> 
             let i = next.fetch_add(1, Ordering::Relaxed);
             let Some(&tile) = tiles.get(i) else { return Ok((parsed, found)) };
             let start = parsed.list_ends();
-            let cdfs = parse_tile(cx, i, tile, &mut parsed)?;
+            let cdfs = read_tile(cx, i, tile, &mut parsed)?;
             found.push((i, start..parsed.list_ends(), cdfs));
         }
     };
@@ -667,4 +678,79 @@ fn is_regular(t: ObuType) -> bool {
         t,
         OpenLoopKey | RegularTileGroup | RegularTip | RegularSef | Switch | RasFrame | BridgeFrame
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::symbol_writer::{Recorder, Replay};
+    use crate::ObuIter;
+
+    /// Checks that the encoder makes the same tile data from the same symbols.
+    pub fn write_again(cx: &TileContext, i: usize, tile: TileData) {
+        if cx.header.inter.as_ref().is_some_and(|inter| inter.is_copy) {
+            return; // without any data
+        }
+        let update_cdfs = !cx.header.disable_cdf_update;
+        let mut out = FramePool::default().take(&cx.seq, &cx.header);
+        let symbols = SymbolDecoder::new(tile.data, update_cdfs);
+        let recorder = Recorder { symbols, values: Vec::new() };
+        let (ends, recorder) = parse_tile(cx, i, recorder, tile.active, &mut out).unwrap();
+        let replay = Replay::new(&recorder.values, update_cdfs);
+        let mut out = FramePool::default().take(&cx.seq, &cx.header);
+        let (new_ends, replay) = parse_tile(cx, i, replay, tile.active, &mut out).unwrap();
+        assert!(ends == new_ends);
+        assert!(tile.data == replay.into_data(), "tile data differs");
+    }
+
+    /// Checks that the encoder makes the same frame header, if it uses only the syntax that the
+    /// encoder knows.
+    pub fn write_header_again(obu: &Obu, seq: &SequenceHeader, group: &TileGroup) {
+        let Some(header) = &group.header else { return };
+        let is_key = obu.header.obu_type == ObuType::ClosedLoopKey;
+        if !is_key || group.tiles.len() < header.tiles.count() {
+            return;
+        }
+        match header.write_key_frame(seq) {
+            Ok(mut written) => {
+                let tiles: Vec<_> = group.tiles.iter().map(|tile| tile.data.to_vec()).collect();
+                crate::write_tiles(header, &mut written, &tiles);
+                assert!(written == obu.payload, "frame header differs");
+                FRAME_HEADERS.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => println!("{e}"),
+        }
+    }
+
+    static FRAME_HEADERS: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn writes_the_tiles_of_the_reference_encoder() {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../av2-decoder/tests/data");
+        let files = [data.to_string(), format!("{data}/inter")]
+            .into_iter()
+            .flat_map(|directory| std::fs::read_dir(directory).unwrap())
+            .map(|file| file.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "obu"));
+        let (mut count, mut headers) = (0, 0);
+        for path in files {
+            let stream = std::fs::read(path).unwrap();
+            let mut parser = StreamParser::default();
+            for obu in ObuIter::new(&stream) {
+                let obu = obu.unwrap();
+                let written = match obu.header.obu_type {
+                    ObuType::SequenceHeader => SequenceHeader::parse(&obu).unwrap().write(),
+                    _ => Err(Error::Unsupported("other OBU")),
+                };
+                parser.parse(&obu).unwrap();
+                if let Ok(written) = written {
+                    assert_eq!(written, obu.payload);
+                    headers += 1;
+                }
+            }
+            count += 1;
+        }
+        println!("{headers} sequence headers, {FRAME_HEADERS:?} frame headers");
+        assert!(count > 20 && headers > 20);
+    }
 }

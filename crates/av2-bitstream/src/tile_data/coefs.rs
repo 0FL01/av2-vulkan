@@ -133,7 +133,7 @@ fn tx_set(size: TxSize, is_inter: bool, reduced: u8) -> usize {
 }
 
 /// Reads the Golomb coded part of a coefficient, read_quant() without the base.
-fn read_high_range(sym: &mut SymbolDecoder, predicted: u32) -> Result<u32> {
+fn read_high_range<S: Symbols>(sym: &mut S, predicted: u32) -> Result<u32> {
     let m = predicted.max(1).ilog2().clamp(1, 6);
     let max = (m + 4).min(6);
     let mut q = 0;
@@ -155,7 +155,7 @@ fn read_high_range(sym: &mut SymbolDecoder, predicted: u32) -> Result<u32> {
     Ok((q << m) + (1 << length) - (1 << k) + sym.literal(length))
 }
 
-impl TileParser<'_> {
+impl<S: Symbols> TileParser<'_, S> {
     /// coeffs() for the transform block at (`y4`, `x4`), in units of the plane.
     pub(super) fn coeffs(
         &mut self,
@@ -285,7 +285,7 @@ impl TileParser<'_> {
         let (w, h) = size.coded_dims();
         let (sym, cdf) = (&mut self.sym, &mut self.coef_cdf);
         // The last symbol of the large sizes covers several classes.
-        let extended = |sym: &mut SymbolDecoder, symbol: usize, bits: u32| {
+        let extended = |sym: &mut S, symbol: usize, bits: u32| {
             if symbol == 7 {
                 8 + sym.literal(bits) as usize
             } else {

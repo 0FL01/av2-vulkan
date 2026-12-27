@@ -57,7 +57,7 @@ const PARTITION_SIZE_ADJUST_RECT_TYPE: [u8; B::COUNT] = [
     0, 0, 0, 0, 1, 2, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 13, 14, 13, 14, 0, 0, 0, 0,
 ];
 
-impl TileParser<'_> {
+impl<S: Symbols> TileParser<'_, S> {
     /// PlaneStart of the current tree, which also selects its contexts.
     pub(super) fn tree_index(&self) -> usize {
         usize::from(self.tree == Tree::Chroma)

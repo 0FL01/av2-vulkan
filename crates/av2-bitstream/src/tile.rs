@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use crate::header_writer::BitWriter;
 use crate::{BitReader, Error, Result, SuperblockSize};
 
 const MAX_TILE_COLS: u32 = 64;
@@ -56,6 +57,59 @@ fn uniform_starts(tile_log2: u32, mis: u32, shift: u32) -> Vec<u32> {
     starts
 }
 
+/// What the syntax of tile_params() allows for a frame.
+struct Limits {
+    /// Rows and columns of 4x4 units, and of superblocks
+    mis: (u32, u32),
+    sbs: (u32, u32),
+    max_width: u32,
+    /// Smallest and largest number of columns
+    cols_log2: (u32, u32),
+    max_rows_log2: u32,
+    min_tiles_log2: u32,
+}
+
+impl Limits {
+    fn new(
+        (width, height): (u32, u32),
+        sb: SuperblockSize,
+        (tier, level): (bool, u8),
+    ) -> Result<Self> {
+        let mi_cols = 2 * ((width + 7) >> 3);
+        let mi_rows = 2 * ((height + 7) >> 3);
+        let sb_shift = sb.mi_log2();
+        let round = (1 << sb_shift) - 1;
+        let sb_cols = (mi_cols + round) >> sb_shift;
+        let sb_rows = (mi_rows + round) >> sb_shift;
+        let (max_width, max_area) = if level != 31 {
+            let (w, a) = level_scaling(tier, level)?;
+            (
+                (w * MAX_TILE_WIDTH) >> (sb_shift + 4),
+                (a * MAX_TILE_AREA) >> (2 * (sb_shift + 2) + 2),
+            )
+        } else {
+            (sb_cols, sb_cols * sb_rows)
+        };
+        let min_cols_log2 = tile_log2(max_width, sb_cols);
+        let max_cols_log2 = tile_log2(1, sb_cols.min(MAX_TILE_COLS));
+        let max_rows_log2 = tile_log2(1, sb_rows.min(MAX_TILE_ROWS));
+        let min_tiles_log2 = min_cols_log2.max(tile_log2(max_area, sb_rows * sb_cols));
+        Ok(Self {
+            mis: (mi_rows, mi_cols),
+            sbs: (sb_rows, sb_cols),
+            max_width,
+            cols_log2: (min_cols_log2, max_cols_log2),
+            max_rows_log2,
+            min_tiles_log2,
+        })
+    }
+
+    /// The smallest number of rows with `cols` columns of the same size
+    fn min_rows_log2(&self, cols: usize) -> u32 {
+        self.min_tiles_log2.saturating_sub(tile_log2(1, cols as u32))
+    }
+}
+
 impl TileInfo {
     /// Rows and columns of a tile in 4x4 units, for a frame of the given size.
     pub fn bounds(&self, tile: usize, mi_rows: u32, mi_cols: u32) -> [Range<usize>; 2] {
@@ -85,25 +139,11 @@ impl TileInfo {
         sb: SuperblockSize,
         (tier, level): (bool, u8),
     ) -> Result<Self> {
-        let mi_cols = 2 * ((width + 7) >> 3);
-        let mi_rows = 2 * ((height + 7) >> 3);
+        let limits = Limits::new((width, height), sb, (tier, level))?;
+        let Limits { mis: (mi_rows, mi_cols), sbs: (sb_rows, sb_cols), max_width, .. } = limits;
+        let Limits { cols_log2: (min_cols_log2, max_cols_log2), max_rows_log2, .. } = limits;
+        let min_tiles_log2 = limits.min_tiles_log2;
         let mut sb_shift = sb.mi_log2();
-        let round = (1 << sb_shift) - 1;
-        let sb_cols = (mi_cols + round) >> sb_shift;
-        let sb_rows = (mi_rows + round) >> sb_shift;
-        let (max_width, max_area) = if level != 31 {
-            let (w, a) = level_scaling(tier, level)?;
-            (
-                (w * MAX_TILE_WIDTH) >> (sb_shift + 4),
-                (a * MAX_TILE_AREA) >> (2 * (sb_shift + 2) + 2),
-            )
-        } else {
-            (sb_cols, sb_cols * sb_rows)
-        };
-        let min_cols_log2 = tile_log2(max_width, sb_cols);
-        let max_cols_log2 = tile_log2(1, sb_cols.min(MAX_TILE_COLS));
-        let max_rows_log2 = tile_log2(1, sb_rows.min(MAX_TILE_ROWS));
-        let min_tiles_log2 = min_cols_log2.max(tile_log2(max_area, sb_rows * sb_cols));
 
         let uniform_spacing = r.flag()?;
         let (col_starts, row_starts);
@@ -114,7 +154,7 @@ impl TileInfo {
                 log2 += 1;
             }
             col_starts = uniform_starts(log2, mi_cols, sb_shift);
-            let mut log2 = min_tiles_log2.saturating_sub(tile_log2(1, col_starts.len() as u32));
+            let mut log2 = limits.min_rows_log2(col_starts.len());
             while log2 < max_rows_log2 && r.flag()? {
                 log2 += 1;
             }
@@ -133,6 +173,43 @@ impl TileInfo {
             return Err(Error::Invalid("too many tiles"));
         }
         Ok(Self::new(uniform_spacing, col_starts, row_starts, sb_shift))
+    }
+
+    /// Tiles of about the same size: at least 2 to the power of `log2` columns and rows, as far
+    /// as the frame and the level allow.
+    pub fn uniform(
+        size: (u32, u32),
+        sb: SuperblockSize,
+        level: (bool, u8),
+        (cols_log2, rows_log2): (u32, u32),
+    ) -> Result<Self> {
+        let limits = Limits::new(size, sb, level)?;
+        let shift = sb.mi_log2();
+        let cols_log2 = cols_log2.min(limits.cols_log2.1).max(limits.cols_log2.0);
+        let cols = uniform_starts(cols_log2, limits.mis.1, shift);
+        let min_rows_log2 = limits.min_rows_log2(cols.len());
+        let rows_log2 = rows_log2.min(limits.max_rows_log2).max(min_rows_log2);
+        Ok(Self::new(true, cols, uniform_starts(rows_log2, limits.mis.0, shift), shift))
+    }
+
+    pub(crate) fn write(
+        &self,
+        w: &mut BitWriter,
+        size: (u32, u32),
+        uniform_sb: SuperblockSize,
+        sb: SuperblockSize,
+        level: (bool, u8),
+    ) -> Result<()> {
+        let limits = Limits::new(size, sb, level)?;
+        if !self.uniform_spacing || self.sb_shift != uniform_sb.mi_log2() {
+            return Err(Error::Unsupported("tiles of different sizes"));
+        }
+        w.flag(true);
+        let (min, max) = limits.cols_log2;
+        w.tu(max - min, self.cols_log2 - min);
+        let min = limits.min_rows_log2(self.col_starts.len());
+        w.tu(limits.max_rows_log2.saturating_sub(min), self.rows_log2 - min);
+        Ok(())
     }
 
     fn new(

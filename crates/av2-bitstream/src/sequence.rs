@@ -4,11 +4,11 @@ const MAX_MLAYERS: usize = 8;
 const MAX_TLAYERS: usize = 4;
 const MAX_REF_MV_STACK_SIZE: u32 = 6;
 const MAX_REF_BV_STACK_SIZE: u32 = 4;
-const DELTA_DCQUANT_MIN: i32 = 8 - 32 + 1;
+pub(crate) const DELTA_DCQUANT_MIN: i32 = 8 - 32 + 1;
 const SEG_LVL_MAX: usize = 3;
 const MAXQ_BITS: i32 = 255 + 4 * 24;
 /// Value of a "force" element that leaves the choice to each frame.
-const SELECT: u8 = 2;
+pub(crate) const SELECT: u8 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChromaFormat {

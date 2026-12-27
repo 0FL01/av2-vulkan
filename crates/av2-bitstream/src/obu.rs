@@ -33,39 +33,50 @@ pub enum ObuType {
     Reserved(u8),
 }
 
+/// The types from 1 on.
+const TABLE: [ObuType; 25] = {
+    use ObuType::*;
+    [
+        SequenceHeader,
+        TemporalDelimiter,
+        MultiFrameHeader,
+        ClosedLoopKey,
+        OpenLoopKey,
+        LeadingTileGroup,
+        RegularTileGroup,
+        MetadataShort,
+        MetadataGroup,
+        Switch,
+        LeadingSef,
+        RegularSef,
+        LeadingTip,
+        RegularTip,
+        BufferRemovalTiming,
+        LayerConfigurationRecord,
+        AtlasSegment,
+        OperatingPointSet,
+        BridgeFrame,
+        Msdo,
+        RasFrame,
+        QuantizationMatrix,
+        FilmGrain,
+        ContentInterpretation,
+        Padding,
+    ]
+};
+
 impl ObuType {
     fn from_raw(v: u8) -> Self {
-        use ObuType::*;
-        const TABLE: [ObuType; 25] = [
-            SequenceHeader,
-            TemporalDelimiter,
-            MultiFrameHeader,
-            ClosedLoopKey,
-            OpenLoopKey,
-            LeadingTileGroup,
-            RegularTileGroup,
-            MetadataShort,
-            MetadataGroup,
-            Switch,
-            LeadingSef,
-            RegularSef,
-            LeadingTip,
-            RegularTip,
-            BufferRemovalTiming,
-            LayerConfigurationRecord,
-            AtlasSegment,
-            OperatingPointSet,
-            BridgeFrame,
-            Msdo,
-            RasFrame,
-            QuantizationMatrix,
-            FilmGrain,
-            ContentInterpretation,
-            Padding,
-        ];
         match v {
             1..=25 => TABLE[v as usize - 1],
-            _ => Reserved(v),
+            _ => Self::Reserved(v),
+        }
+    }
+
+    pub(crate) fn to_raw(self) -> u8 {
+        match self {
+            Self::Reserved(v) => v,
+            _ => TABLE.iter().position(|&known| known == self).map_or(0, |i| i as u8 + 1),
         }
     }
 

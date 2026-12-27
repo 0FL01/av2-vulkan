@@ -7,7 +7,7 @@ use crate::frame::{
 use crate::RestorationType as R;
 use std::ops::Range;
 
-impl TileParser<'_> {
+impl<S: Symbols> TileParser<'_, S> {
     /// read_cdef() of a block that is not skipped, in units of 64x64 blocks.
     pub(super) fn read_cdef(&mut self, r: usize, c: usize, size: BlockSize) {
         let Some(cdef) = &self.h.cdef else { return };
