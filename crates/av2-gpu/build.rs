@@ -32,6 +32,9 @@ fn main() {
             Ok(o) if o.status.success() => {}
             Ok(o) => panic!("{source}:\n{}", String::from_utf8_lossy(&o.stdout)),
             Err(_) => {
+                println!(
+                    "cargo:warning={compiler} not found; using the checked-in shaders/{name}.spv"
+                );
                 fs::copy(format!("shaders/{name}.spv"), &out).unwrap();
             }
         }

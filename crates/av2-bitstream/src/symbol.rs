@@ -139,6 +139,8 @@ impl<'a> SymbolDecoder<'a> {
         if self.update_cdfs {
             let uses = cdf[n];
             let interval = usize::from(uses > 15) + usize::from(uses > 31);
+            // The rate slot cdf[n - 1] is never adapted, so it stays below the table.
+            debug_assert!(usize::from(cdf[n - 1]) < PARA_ADJUSTMENT_LIST.len());
             let adjustment = PARA_ADJUSTMENT_LIST[usize::from(cdf[n - 1])][interval];
             let rate = (3 + interval as i32 + n.ilog2().min(2) as i32 + i32::from(adjustment)) & 15;
             let less = lanes(|i| p[i] >> rate);
@@ -215,6 +217,8 @@ pub(crate) fn adapt<const LEN: usize>(cdf: &mut [u16; LEN], symbol: usize) {
     let n = LEN - 1;
     let uses = cdf[n];
     let interval = usize::from(uses > 15) + usize::from(uses > 31);
+    // The rate slot cdf[n - 1] is never adapted, so it stays below the table.
+    debug_assert!(usize::from(cdf[n - 1]) < PARA_ADJUSTMENT_LIST.len());
     let adjustment = PARA_ADJUSTMENT_LIST[usize::from(cdf[n - 1])][interval];
     let rate = 3 + interval as i32 + n.ilog2().min(2) as i32 + i32::from(adjustment);
     for (i, p) in cdf[..n - 1].iter_mut().enumerate() {

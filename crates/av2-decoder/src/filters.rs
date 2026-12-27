@@ -386,7 +386,7 @@ impl Filters<'_> {
     }
 
     /// Loop restoration and guided detail filter. `deblocked` is CurrFrame,
-    /// `source` is CdefFrame; returns LrFrame.
+    /// `source` is the output of CCSO; returns LrFrame.
     pub fn restore(&self, deblocked: &[Plane], source: Vec<Plane>) -> Vec<Plane> {
         let mut out = source.clone();
         for plane in 0..source.len() {

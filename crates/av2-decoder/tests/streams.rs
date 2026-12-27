@@ -74,11 +74,16 @@ fn damaged_streams_do_not_panic() {
     for (_, _, stream) in streams("").into_iter().chain(streams("inter")) {
         for round in 0..ROUNDS {
             let mut damaged = stream.clone();
+            if damaged.len() <= 40 {
+                continue;
+            }
             for _ in 0..1 + round % 3 {
                 // The sequence header is left alone: its size limits the memory.
                 let at = 40 + random(damaged.len() - 40);
                 damaged[at] ^= 1 << random(8);
             }
+            // Everything, including the in-loop filters and film grain.
+            let _ = decode(&damaged);
             let _ = plan(&damaged);
         }
     }

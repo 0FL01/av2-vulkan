@@ -271,17 +271,17 @@ impl Context {
         if regions.is_empty() {
             return;
         }
-        barrier(&self.device, commands, commands.any_access, commands.any_access);
+        barrier(&self.device, commands, ALL_WRITES, commands.any_access);
         unsafe { self.device.cmd_copy_buffer(commands.raw, from, to, &regions) };
-        barrier(&self.device, commands, commands.any_access, commands.any_access);
+        barrier(&self.device, commands, ALL_WRITES, commands.any_access);
     }
 
     /// Fills a buffer with zeros, after all earlier commands and before all later ones
     /// on the device.
     pub(crate) fn clear_buffer(&self, commands: Commands, buffer: vk::Buffer) {
-        barrier(&self.device, commands, commands.any_access, commands.any_access);
+        barrier(&self.device, commands, ALL_WRITES, commands.any_access);
         unsafe { self.device.cmd_fill_buffer(commands.raw, buffer, 0, vk::WHOLE_SIZE, 0) };
-        barrier(&self.device, commands, commands.any_access, commands.any_access);
+        barrier(&self.device, commands, ALL_WRITES, commands.any_access);
     }
 
     /// Records commands, submits them after `after`, and waits until they finish. Returns the
@@ -605,7 +605,7 @@ impl Submission {
             let count = TIMESTAMPS as u32;
             unsafe { device.cmd_reset_query_pool(commands.raw, self.queries, 0, count) };
         }
-        barrier(device, commands, self.any_access, self.any_access);
+        barrier(device, commands, ALL_WRITES, self.any_access);
         record(commands);
         unsafe { device.end_command_buffer(commands.raw)? };
         self.used += 1;
@@ -779,6 +779,17 @@ const COPY_ACCESS: Access = (
     vk::PipelineStageFlags2::ALL_TRANSFER,
     vk::AccessFlags2::from_raw(
         vk::AccessFlags2::TRANSFER_READ.as_raw() | vk::AccessFlags2::TRANSFER_WRITE.as_raw(),
+    ),
+);
+/// The writes of all earlier commands, whatever wrote them, as the source of a barrier.
+/// ALL_COMMANDS is a valid stage on every queue family and access flags are not limited
+/// by the family, so this also makes the writes of compute shaders on other queues
+/// available on a queue that only copies. A semaphore wait alone orders execution
+/// only; it does not make writes available.
+pub(crate) const ALL_WRITES: Access = (
+    vk::PipelineStageFlags2::ALL_COMMANDS,
+    vk::AccessFlags2::from_raw(
+        vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw() | vk::AccessFlags2::TRANSFER_WRITE.as_raw(),
     ),
 );
 pub(crate) const HOST_READ: Access = (vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ);

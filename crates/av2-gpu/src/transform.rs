@@ -28,6 +28,11 @@ struct Block {
     nonzero: u32,
 }
 
+/// In the high bit of `Block::types`: add the residual to the samples of the frame
+/// instead of storing it to the target. For inter blocks whose prediction no blend
+/// changes afterwards. Mirrors `ADD` in shaders/inverse_transform.comp.
+const ADD: u32 = 1 << 31;
+
 impl Block {
     /// `coefs` is the position of the first of the `nonzero` columns by rows.
     fn new(
@@ -110,10 +115,11 @@ impl TransformBatch {
         let (w, h) = size.dims();
         assert!(x + w <= self.stride);
         self.extent = (self.extent.0.max(x + w), self.extent.1.max(y + h));
-        self.push_at(y * self.stride + x, self.stride, size, kind, coefs);
+        self.push_at(y * self.stride + x, self.stride, size, kind, coefs, false);
     }
 
-    /// Adds a block whose first sample has the index `dst`.
+    /// Adds a block whose first sample has the index `dst`. `add` lets the shader add
+    /// the residual to the frame's samples instead of storing it.
     pub(crate) fn push_at(
         &mut self,
         dst: usize,
@@ -121,6 +127,7 @@ impl TransformBatch {
         size: TxSize,
         kind: TxKind,
         coefs: &[i32],
+        add: bool,
     ) {
         let (w, h) = size.coded_dims();
         assert_eq!(coefs.len(), w * h);
@@ -138,7 +145,8 @@ impl TransformBatch {
             (columns, rows) = (w, h);
         }
         let start = self.coefs.len() as u32;
-        let (key, block) = Block::new((dst, stride), (size, kind), start, (columns, rows));
+        let (key, mut block) = Block::new((dst, stride), (size, kind), start, (columns, rows));
+        block.types |= u32::from(add) * ADD;
         for row in coefs.chunks(w).take(rows) {
             self.coefs.extend_from_slice(&row[..columns]);
         }
@@ -154,9 +162,11 @@ impl TransformBatch {
         size: TxSize,
         kind: TxKind,
         coefs: CoefRange,
+        add: bool,
     ) {
         let dims = (coefs.columns.into(), coefs.rows.into());
-        let (key, block) = Block::new((dst, stride), (size, kind), coefs.start, dims);
+        let (key, mut block) = Block::new((dst, stride), (size, kind), coefs.start, dims);
+        block.types |= u32::from(add) * ADD;
         self.stored.entry(key).or_default().push(block);
     }
 
@@ -255,7 +265,7 @@ impl TransformPass {
         Ok(Self {
             kernels: Buffer::from_slice(context, &kernel_table())?,
             context: context.clone(),
-            program: Program::new(context, 4, 12, &[])?,
+            program: Program::new(context, 5, 12, &[])?,
             shaders: BTreeMap::new(),
             store,
             blocks: None,
@@ -321,12 +331,13 @@ impl TransformPass {
         Ok(())
     }
 
-    /// Sets where the prepared batch adds or stores its residuals.
-    pub(crate) fn set_target(&self, target: vk::Buffer) {
+    /// Sets where the prepared batch stores its residuals (`target`), and the samples of
+    /// the frame (`frame`) that blocks with [`ADD`] add to.
+    pub(crate) fn set_targets(&self, target: vk::Buffer, frame: vk::Buffer) {
         let (Some(blocks), Some(coefs)) = (&self.blocks, &self.coefs) else {
             panic!("prepare() comes first");
         };
-        self.program.set_buffers(&[blocks.raw, coefs.raw, self.kernels.raw, target]);
+        self.program.set_buffers(&[blocks.raw, coefs.raw, self.kernels.raw, target, frame]);
     }
 
     /// Records the transforms of a part of the prepared batch.
@@ -374,7 +385,7 @@ impl TransformPass {
         samples.write(0, plane);
         let uploaded = start.elapsed();
         self.prepare(batch, &[])?;
-        self.set_target(target);
+        self.set_targets(target, target);
         let mut times = self.times;
         times.allocate += allocated;
         times.upload += uploaded;

@@ -460,14 +460,14 @@ int dipFeature(int i) {
 int blend(int a, int b, int k, int n) { return ((n - 1 - k) * a + (k + 1) * b) / n; }
 
 int dipWide(int i, int x) {
-    int upX = max(w / 8, 1), upY = max(h / 8, 1), downX = max(8 / w, 1), downY = max(8 / h, 1);
+    int upX = max(w >> 3, 1), upY = max(h >> 3, 1), downX = max(8 / w, 1), downY = max(8 / h, 1);
     int j = x / upX;
     int start = j == 0 ? edge(1, (i + 1) * upY - 1) : small[i * downY * 8 + (j - 1) * downX];
     return blend(start, small[i * downY * 8 + j * downX], x % upX, upX);
 }
 
 int dipSample(int x, int y) {
-    int upY = max(h / 8, 1);
+    int upY = max(h >> 3, 1);
     int i = y / upY;
     int start = i == 0 ? edge(0, x) : dipWide(i - 1, x);
     return blend(start, dipWide(i, x), y % upY, upY);
@@ -724,7 +724,7 @@ void completeBlock(uint id, uint index) {
 
 // The position of a pair of samples in the block.
 ivec2 pairPosition(int item) {
-    return ivec2((item & (w / 2 - 1)) * 2, item >> (log2W - 1));
+    return ivec2((item & ((w >> 1) - 1)) * 2, item >> (log2W - 1));
 }
 
 void storePair(ivec2 at, ivec2 values) {
@@ -749,7 +749,7 @@ void reconstruct(uint id) {
     int line = int(block.direction >> 16 & 15u), lineAbove = int(block.direction >> 20 & 15u);
     if (kind == INTER) {
         // Nothing but the sum with the residual. This is most of the blocks of many frames.
-        for (int item = int(id); item < w * h / 2; item += 64) {
+        for (int item = int(id); item < (w * h >> 1); item += 64) {
             ivec2 at = pairPosition(item);
             storePair(at, ivec2(near(x0 + at.x, y0 + at.y) + residualAt(at.x, at.y),
                 near(x0 + at.x + 1, y0 + at.y) + residualAt(at.x + 1, at.y)));
@@ -845,7 +845,7 @@ void reconstruct(uint id) {
     }
 
     // 3. Samples, in pairs
-    for (int item = int(id); item < w * h / 2; item += 64) {
+    for (int item = int(id); item < (w * h >> 1); item += 64) {
         ivec2 at = pairPosition(item), values;
         // The code for one sample is long enough.
         [[dont_unroll]] for (int i = 0; i < 2; i++) {

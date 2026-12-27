@@ -38,7 +38,9 @@ So motion vectors are not derived while parsing. The stages of a frame are:
 
 Stage 2 on the CPU means reading refined vectors back from the GPU for each
 reference frame, which costs a round trip. On the GPU it would avoid that, but its
-candidate scan depends on neighbouring blocks.
+candidate scan depends on neighbouring blocks. The refined parts of each slice are
+submitted on the urgent queue one slice per submission, so that later frames can
+read each slice's vectors as soon as the device has them, not when all are done.
 
 Intra blocks need reconstructed neighbours, so stage 3 runs them as a wavefront.
 Inter blocks can run all at once. Key frames are the hard case for the GPU.
@@ -75,7 +77,10 @@ detected at run time and must have a fallback.
   the columns and rows that hold non-zero coefficients, and the shader skips the rest.
 - Samples are 16 bit, packed two per word. Blocks are at least 4 samples wide and
   aligned, so two blocks never write the same word.
-- Residuals are stored first and added by the prediction shader.
+- Residuals are stored in a buffer first, except those of inter blocks whose prediction
+  no blend step changes: the shader adds those to the samples directly (the `ADD` flag in
+  `Block::types`), so the prediction pass skips the block. A barrier between the inter
+  and transform stages makes the predictions visible to it.
 - The secondary and cross component transforms run on the CPU for now, because
   they touch few coefficients. So do the transforms of lossless blocks.
 
@@ -91,7 +96,9 @@ detected at run time and must have a fallback.
     Vulkan does not promise that, but current AMD, Nvidia and Intel devices do it.
   - One dispatch per level with a barrier in between, on all other devices.
 - The CPU makes all decisions that do not depend on samples, with the same code as
-  the CPU decoder (`av2_decoder::recon`, `DirectionalSetup`).
+  the CPU decoder (`av2_decoder::recon`, `DirectionalSetup`). Inter blocks whose
+  prediction is final after the inter stage (no BAWP, interintra or copy blend) are
+  left out here; their residual was already added by the transform stage.
 
 ## Inter prediction
 

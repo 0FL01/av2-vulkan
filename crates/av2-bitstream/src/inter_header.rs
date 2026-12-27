@@ -169,7 +169,8 @@ impl<'a> HeaderContext<'a> {
                 const DIST_SCORE: [i32; 7] = [0, 64, 96, 112, 120, 124, 126];
                 DIST_SCORE[t.clamp(0, 6) as usize] + (t - 6).max(0) + q
             };
-            score -= ((w * h).ilog2() << 5) as i32;
+            // 64 bits: a 65536x65536 frame would overflow u32.
+            score -= ((u64::from(w) * u64::from(h)).ilog2() << 5) as i32;
             let layer = r.mlayer_id;
             if !ranked.iter().any(|s| s.hint == hint && s.score == score && s.layer == layer) {
                 ranked.push(Score { slot: i as u8, score, hint, distance, q, layer });
@@ -524,6 +525,11 @@ impl FrameHeader {
             }
         }
         inter.find_closest(cx, self.order_hint);
+        // TIP blocks and TIP output need both closest references. Without them the
+        // motion field and prediction would index with NONE, so reject the frame.
+        if inter.tip.mode != TipFrameMode::Disabled && inter.closest.contains(&None) {
+            return Err(Error::Invalid("TIP references"));
+        }
         self.inter = Some(inter);
         Ok(())
     }
@@ -557,7 +563,8 @@ impl FrameHeader {
                 index: Some(i as u8),
                 qp_diff: (h.quant.base_q_idx - base_q).abs(),
                 hint: h.order_hint,
-                ratio: (h.width * h.height).ilog2() as i32,
+                // 64 bits: a 65536x65536 frame would overflow u32.
+                ratio: (u64::from(h.width) * u64::from(h.height)).ilog2() as i32,
             };
             let better = |old: &Candidate| {
                 let d = |c: &Candidate| relative_dist(order_hint, c.hint).abs() - (c.ratio << 1);

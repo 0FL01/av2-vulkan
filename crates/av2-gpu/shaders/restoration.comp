@@ -106,7 +106,7 @@ void loadWindow(ivec2 size) {
 
 // Coefficients are packed four per word.
 int coefficient(int filterAt, int i) {
-    return bitfieldExtract(side[filterAt + i / 4], (i & 3) * 8, 8);
+    return bitfieldExtract(side[filterAt + (i >> 2)], (i & 3) * 8, 8);
 }
 
 // Of the filter for the unit. The last one of PC_WIENER is that of the center.
@@ -233,7 +233,7 @@ ivec4 gdfErrors(ivec2 block, ivec4 sums, int category) {
 // The restoration unit of a luma position, for one dimension.
 int unitIndex(int start, int end, int position, int offset, int ss) {
     int size = planes[planeIndex].lrUnitSize;
-    int count = max((((end - start) >> ss) + size / 2) / size, 1);
+    int count = max((((end - start) >> ss) + (size >> 1)) / size, 1);
     int index = ((position - start + offset) >> ss) / size;
     return (start >> ss) / size + min(index, count - 1);
 }

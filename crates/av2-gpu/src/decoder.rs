@@ -21,7 +21,8 @@ use std::{
 
 /// Frames that the device can work on at the same time.
 const FRAMES_IN_FLIGHT: usize = 8;
-/// OBUs that wait for the parser.
+/// OBUs that wait for the parser. More let it run ahead, e.g. parse the key frame of the
+/// next part of a stream while the device decodes the current one (`AV2_QUEUE` overrides).
 const QUEUE_LENGTH: usize = 4;
 /// Most threads that decode frames. Each needs memory for one, and more than this only take
 /// room in the caches from each other.
@@ -32,8 +33,10 @@ const KEY_FRAME_THREADS: usize = 4;
 /// How many frames after those that have a thread are searched for key frames.
 const FRAMES_SEARCHED: usize = 32;
 /// Frames whose input is uploaded while they wait for their turn on the device.
+/// (`AV2_UPLOADS` overrides, for measurements.)
 const FRAMES_WAITING: usize = 4;
 /// Threads that store refined motion vectors. Mostly they wait for the device.
+/// (`AV2_SAVERS` overrides, for measurements.)
 const SAVE_THREADS: usize = 8;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -315,19 +318,20 @@ fn compile_shaders(context: &Arc<Context>) -> Result<()> {
 
 impl Decoder {
     pub fn new(context: &Arc<Context>) -> Result<Self> {
-        // For measurements
-        let setting = |name| std::env::var(name).ok().and_then(|value| value.parse().ok());
-        let in_flight = setting("AV2_FRAMES").unwrap_or(FRAMES_IN_FLIGHT).max(1);
+        // The AV2_* settings are for measurements.
+        let in_flight = crate::env_usize("AV2_FRAMES", FRAMES_IN_FLIGHT);
         compile_shaders(context)?;
         let slots = (0..in_flight).map(|_| Slot::new(context)).collect::<Result<_>>()?;
-        let uploads = (0..FRAMES_WAITING).map(|_| TransformPass::for_residuals(context));
+        let uploads = (0..crate::env_usize("AV2_UPLOADS", FRAMES_WAITING))
+            .map(|_| TransformPass::for_residuals(context));
         let uploads = uploads.collect::<Result<_>>()?;
         let mut grain_pass = GrainPass::new(context, in_flight)?;
-        let (input, obus) = sync_channel::<(ObuHeader, Vec<u8>)>(QUEUE_LENGTH);
+        let (input, obus) =
+            sync_channel::<(ObuHeader, Vec<u8>)>(crate::env_usize("AV2_QUEUE", QUEUE_LENGTH));
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         // Many of them wait for the symbols or motion vectors of earlier frames.
-        let frame_threads = setting("AV2_FRAME_THREADS");
-        let frame_threads = frame_threads.unwrap_or((4 * cores).min(MAX_FRAME_THREADS)).max(1);
+        let frame_threads =
+            crate::env_usize("AV2_FRAME_THREADS", (4 * cores).min(MAX_FRAME_THREADS));
         // This also limits how many frames wait for a thread.
         let frames = frame_threads + FRAMES_SEARCHED;
         let (parts, waiting) = sync_channel::<Result<OutputPart>>(frames);
@@ -397,8 +401,8 @@ impl Decoder {
         };
         let mut threads =
             vec![spawn("av2 parser", Box::new(parse))?, spawn("av2 output", Box::new(collect))?];
-        let savers = Arc::new(Savers::new(SAVE_THREADS)?);
-        let key_frame_threads = setting("AV2_KEY_FRAME_THREADS").unwrap_or(KEY_FRAME_THREADS);
+        let savers = Arc::new(Savers::new(crate::env_usize("AV2_SAVERS", SAVE_THREADS))?);
+        let key_frame_threads = crate::env_usize("AV2_KEY_FRAME_THREADS", KEY_FRAME_THREADS);
         for i in 0..frame_threads + key_frame_threads {
             let (workshop, savers) = (workshop.clone(), savers.clone());
             let decode = move || workshop.run(savers.sender(), i >= frame_threads);

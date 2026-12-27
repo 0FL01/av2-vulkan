@@ -22,13 +22,13 @@ ivec2 findDirection(ivec2 origin) {
         for (int j = 0; j < 8; j++) {
             int x = (sampleA(position(0, origin.x + j, origin.y + i)) >> (bitDepth - 8)) - 128;
             partial[0][i + j] += x;
-            partial[1][i + j / 2] += x;
+            partial[1][i + (j >> 1)] += x;
             partial[2][i] += x;
-            partial[3][3 + i - j / 2] += x;
+            partial[3][3 + i - (j >> 1)] += x;
             partial[4][7 + i - j] += x;
-            partial[5][3 - i / 2 + j] += x;
+            partial[5][3 - (i >> 1) + j] += x;
             partial[6][j] += x;
-            partial[7][i / 2 + j] += x;
+            partial[7][(i >> 1) + j] += x;
         }
     }
     int cost[8];

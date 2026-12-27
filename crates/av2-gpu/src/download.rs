@@ -1,6 +1,6 @@
 //! Copies of decoded pictures in host memory.
 use crate::{
-    context::{barrier, Commands, Submission, ANY_ACCESS, HOST_READ},
+    context::{barrier, Commands, Submission, ALL_WRITES, ANY_ACCESS, HOST_READ},
     program::{shader, Program},
     Buffer, Context, MemoryUse, Picture, PlaneLayout, Result,
 };
@@ -119,7 +119,9 @@ impl Downloader {
         if source != bytes {
             let copy = |commands: Commands| {
                 context.copy_buffer(commands, source, bytes, size as u64);
-                barrier(&context.device, commands, commands.any_access, HOST_READ);
+                // ALL_WRITES: on the queue that only copies, the source buffer's
+                // compute-shader writes are only made available by the wide source.
+                barrier(&context.device, commands, ALL_WRITES, HOST_READ);
             };
             match (&mut slot.copies, context.copy_queue()) {
                 (Some(copies), Some(queue)) => copies.submit(queue, after, copy)?,

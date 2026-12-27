@@ -696,6 +696,10 @@ pub fn stores_refined_mvs(frame: &CodedFrame, block: &Block) -> bool {
 
 /// opfl_allowed_for_refs(), for two references that are not TIP.
 pub fn allows_optflow(header: &InterHeader, refs: [i8; 2]) -> bool {
+    // NONE (-1) or TIP (7) would index past the reference tables.
+    if !refs.iter().all(|&r| usize::try_from(r).is_ok_and(|i| i < REFS_PER_FRAME)) {
+        return false;
+    }
     let [a, b] = refs.map(|r| r as usize);
     header.allows_adaptation(a)
         && header.allows_adaptation(b)

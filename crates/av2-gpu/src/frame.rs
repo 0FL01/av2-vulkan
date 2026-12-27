@@ -140,8 +140,13 @@ impl PreparedFrame {
             Submissions::Frame => Bands::whole(&frame),
         };
         let filters = FilterInput::new(&frame, &layouts);
-        let (blocks, transforms) = PreparedBlocks::new(&frame, &layouts, bands);
         let blends = |band| band_blends(&frame, &motion, bands, band);
+        // Blocks whose prediction a blend step changes; the others can get their
+        // residual added by the transform stage already.
+        let blended: std::collections::HashSet<u32> = (0..bands.count())
+            .flat_map(|band| blends(band).into_iter().map(|step| step.block))
+            .collect();
+        let (blocks, transforms) = PreparedBlocks::new(&frame, &layouts, bands, &blended);
         let can_wait = context.runs_all_workgroups;
         let pool = &context.writers;
         let predict = PredictInput::new(&frame, blocks, bands, blends, &layouts, can_wait, pool);
@@ -370,6 +375,10 @@ struct Submitter<'a, 'd> {
     passes: usize,
     /// Waiting for the references
     waited: Duration,
+    /// Slices of refined motion vectors per submission. One per slice makes each slice's
+    /// vectors readable sooner, which measured faster end to end at 1080p on the 7900 XT
+    /// (`AV2_REFINED_GROUP` overrides, for measurements).
+    refined_group: usize,
 }
 
 impl Submitter<'_, '_> {
@@ -448,19 +457,23 @@ impl Submitter<'_, '_> {
         Ok(first..self.passes)
     }
 
-    fn submit_refined(&mut self, parts: Vec<InterPart>) -> Result<()> {
-        let passes = self.prepare(&parts)?;
-        let mut needed = NeededRows::default();
-        parts.iter().for_each(|(input, _)| needed.merge(&input.needed));
-        let after = self.references.wait(&needed)?;
-        let (context, inter, samples) = (self.context, &self.inter[passes], self.shared[0]);
-        let point = self.submission.submit(Context::URGENT_QUEUE, after, |commands| {
-            // They write different samples.
-            inter.iter().for_each(|pass| pass.record(commands, samples));
-            barrier(&context.device, commands, SHADER_ACCESS, HOST_READ);
-        })?;
-        self.points.push(point);
-        self.save(parts, point);
+    fn submit_refined(&mut self, mut parts: Vec<InterPart>) -> Result<()> {
+        while !parts.is_empty() {
+            let chunk: Vec<InterPart> =
+                parts.drain(..self.refined_group.min(parts.len())).collect();
+            let passes = self.prepare(&chunk)?;
+            let mut needed = NeededRows::default();
+            chunk.iter().for_each(|(input, _)| needed.merge(&input.needed));
+            let after = self.references.wait(&needed)?;
+            let (context, inter, samples) = (self.context, &self.inter[passes], self.shared[0]);
+            let point = self.submission.submit(Context::URGENT_QUEUE, after, |commands| {
+                // They write different samples.
+                inter.iter().for_each(|pass| pass.record(commands, samples));
+                barrier(&context.device, commands, SHADER_ACCESS, HOST_READ);
+            })?;
+            self.points.push(point);
+            self.save(chunk, point);
+        }
         Ok(())
     }
 
@@ -499,9 +512,8 @@ impl Submitter<'_, '_> {
             let wait = |to| barrier(&context.device, commands, SHADER_ACCESS, to);
             write_timestamp(0);
             inter.iter().for_each(|pass| pass.record(commands, samples));
-            if is_whole {
-                wait(SHADER_ACCESS);
-            }
+            // The transform stage reads the samples for blocks whose residual it adds.
+            wait(SHADER_ACCESS);
             write_timestamp(1);
             transform.record(commands, transforms, band, seq.bit_depth.into());
             wait(SHADER_ACCESS);
@@ -710,7 +722,11 @@ impl Slot {
         let saved = pending.saved.clone();
         let deriver = MotionDeriver::new(&frame);
         let slices = deriver.motion().slice_count();
-        let threads = if header.inter.is_some() { MOTION_THREADS.min(slices) } else { 1 };
+        let threads = if header.inter.is_some() {
+            crate::env_usize("AV2_MOTION_THREADS", MOTION_THREADS).min(slices)
+        } else {
+            1
+        };
         let submitter = Submitter {
             context,
             frame: &frame,
@@ -732,8 +748,13 @@ impl Slot {
             queue: None,
             passes: 0,
             waited: Duration::ZERO,
+            refined_group: crate::env_usize("AV2_REFINED_GROUP", 1),
         };
-        let helpers = if header.inter.is_some() { TRAJECTORY_THREADS } else { 0 };
+        let helpers = if header.inter.is_some() {
+            crate::env_usize("AV2_TRAJECTORY_THREADS", TRAJECTORY_THREADS)
+        } else {
+            0
+        };
         let (helpers, helped): (Vec<_>, Vec<_>) = (0..helpers).map(|_| channel()).unzip();
         let mut workers: Vec<_> = (0..threads)
             .map(|_| MotionWorker {
@@ -756,7 +777,7 @@ impl Slot {
         team.scope(|scope| {
             let (own_frame, own_layouts) = (&*frame, &*layouts);
             let uploads = scope.spawn(move || {
-                transform.set_target(residuals);
+                transform.set_targets(residuals, shared[0]);
                 filters.prepare(own_frame, &filter_input)?;
                 predict.prepare(own_frame, &input, own_layouts, shared)?;
                 Ok::<_, Error>(UploadedPasses { transform, predict, filters })

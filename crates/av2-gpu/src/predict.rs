@@ -398,7 +398,9 @@ impl Writers {
             // The same area of luma with the block itself. The filters reach one
             // sample further than two chroma samples, so up to two units.
             let (sx, sy) = (|v: usize| v << self.ss.0, |v: usize| v << self.ss.1);
-            let (x0, y0) = (sx(x) - 2 * left, sy(y) - 2 * above);
+            // Without subsampling one chroma unit is one luma unit, so 2 * left can
+            // exceed sx(x) at the frame edge; saturating keeps the luma area a superset.
+            let (x0, y0) = (sx(x).saturating_sub(2 * left), sy(y).saturating_sub(2 * above));
             find(0, (x0, y0), (2 * left + sx(w + right) + 1, 2 * above));
             find(0, (x0, sy(y)), (2 * left, sy(h + below) + 1));
             find(0, (sx(x), sy(y)), (sx(w), sy(h)));
@@ -796,13 +798,14 @@ impl Piece {
         layouts: &[PlaneLayout],
         (band, first): (usize, usize),
         txs: &[TxBlock],
+        blended: &std::collections::HashSet<u32>,
     ) -> Self {
         let blocks = Vec::with_capacity(txs.len());
         let transforms = TransformBatch::default();
         let reads = Vec::with_capacity(txs.len());
         let mut piece = Self { band, first, reads, blocks, transforms, raw: Vec::new() };
         for tx in txs {
-            let block = piece.block(reconstruction, &layouts[usize::from(tx.plane)], tx);
+            let block = piece.block(reconstruction, &layouts[usize::from(tx.plane)], tx, blended);
             piece.reads.push(block.map(|(_, reads)| reads));
             piece.blocks.extend(block.map(|(block, _)| block));
         }
@@ -814,30 +817,51 @@ impl Piece {
         reconstruction: &Reconstruction,
         layout: &PlaneLayout,
         tx: &TxBlock,
+        blended: &std::collections::HashSet<u32>,
     ) -> Option<(Block, Reads)> {
         let site = reconstruction.site(tx);
-        let (mut block, reads) = if reconstruction.is_inter(tx) {
-            if tx.coefs == [None, None] {
-                return None;
-            }
+        let inter = reconstruction.is_inter(tx);
+        if inter && tx.coefs == [None, None] {
+            return None;
+        }
+        let (mut block, reads) = if inter {
             let block = Block::inter(INTER, tx.plane, (site.x, site.y), (site.w, site.h));
             (block, Reads::Nothing)
         } else {
             let block = Block::new(tx.plane, &site, &reconstruction.step(tx), layout);
             (block, Reads::of(&block, &site))
         };
+        // An inter block whose prediction no blend changes gets its residual added to the
+        // samples by the transform stage, which runs after the inter prediction of the
+        // band. Then this pass has nothing to do for it.
+        let mut add_in_transform = false;
         match reconstruction.residual(tx) {
             None => {}
             Some(Residual::Transform(kind, coefs)) => {
                 block.info |= RESIDUAL;
+                add_in_transform = inter && !blended.contains(&tx.block);
                 let start = layout.offset + site.y * layout.stride + site.x;
                 let transforms = &mut self.transforms;
                 match coefs {
                     Coefs::Stored(range) => {
-                        transforms.push_stored(start, layout.stride, tx.size, kind, range);
+                        transforms.push_stored(
+                            start,
+                            layout.stride,
+                            tx.size,
+                            kind,
+                            range,
+                            add_in_transform,
+                        );
                     }
                     Coefs::New(coefs) => {
-                        transforms.push_at(start, layout.stride, tx.size, kind, &coefs);
+                        transforms.push_at(
+                            start,
+                            layout.stride,
+                            tx.size,
+                            kind,
+                            &coefs,
+                            add_in_transform,
+                        );
                     }
                 }
             }
@@ -846,6 +870,9 @@ impl Piece {
                 block.raw_residual = self.raw.len() as u32;
                 self.raw.extend(residual);
             }
+        }
+        if add_in_transform {
+            return None;
         }
         Some((block, reads))
     }
@@ -862,11 +889,13 @@ pub(crate) struct PreparedBlocks {
 const INTRA_THREADS: usize = 4;
 
 impl PreparedBlocks {
-    /// Returns also the residuals that need an inverse transform.
+    /// Returns also the residuals that need an inverse transform. `blended` are the
+    /// blocks whose prediction a blend step changes in this pass.
     pub fn new(
         frame: &CodedFrame,
         layouts: &[PlaneLayout],
         bands: Bands,
+        blended: &std::collections::HashSet<u32>,
     ) -> (Self, TransformBatch) {
         let CodedFrame { sequence: seq, header, parsed, .. } = frame;
         let reconstruction = Reconstruction::new(seq, header, parsed);
@@ -885,12 +914,18 @@ impl PreparedBlocks {
             }
         }
         let prepare = |runs: &[(usize, usize, &[TxBlock])]| -> Vec<Piece> {
-            let new =
-                |&(band, first, txs): &_| Piece::new(&reconstruction, layouts, (band, first), txs);
+            let new = |&(band, first, txs): &_| {
+                Piece::new(&reconstruction, layouts, (band, first), txs, blended)
+            };
             runs.iter().map(new).collect()
         };
-        // Other frames wait for a frame without references, and it is large.
-        let threads = if header.inter.is_none() { INTRA_THREADS } else { 1 };
+        // Key frames are large and others wait for them. `AV2_INTRA_THREADS` sets the
+        // threads for those; `AV2_PREP_THREADS` for the rest (default 1), for measurements.
+        let threads = if header.inter.is_none() {
+            crate::env_usize("AV2_INTRA_THREADS", INTRA_THREADS)
+        } else {
+            crate::env_usize("AV2_PREP_THREADS", 1)
+        };
         let mut pieces = std::thread::scope(|scope| {
             let mut shares = runs.chunks(runs.len().div_ceil(threads).max(1));
             let own = shares.next().unwrap_or_default();
@@ -1184,5 +1219,55 @@ impl PredictPass {
             program.dispatch_range(commands, first..first + count);
             first += count;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layouts() -> [PlaneLayout; 3] {
+        std::array::from_fn(|_| PlaneLayout {
+            width: 64,
+            height: 64,
+            stride: 64,
+            offset: 0,
+            len: 64 * 64,
+        })
+    }
+
+    fn site(x: usize, y: usize) -> Site {
+        Site {
+            x,
+            y,
+            w: 4,
+            h: 4,
+            have_above: true,
+            have_left: true,
+            above_right: 0,
+            below_left: 0,
+            bit_depth: 8,
+        }
+    }
+
+    /// 4:4:4 chroma that reads luma at the second unit of a row: one chroma unit is one
+    /// luma unit there, and `2 * left` would exceed it. Regression test for the underflow.
+    #[test]
+    fn find_around_444_at_the_edge() {
+        let mut writers = Writers::new(&layouts(), (0, 0));
+        writers.write(0, 0, (0, 0), (8, 8));
+        let mut list = Vec::new();
+        writers.find_around((&mut list, 0), 1, &site(4, 4), true);
+        assert!(list.contains(&0), "{list:?}");
+    }
+
+    /// 4:2:2: same vertically, where ss_y is zero.
+    #[test]
+    fn find_around_422_at_the_edge() {
+        let mut writers = Writers::new(&layouts(), (1, 0));
+        writers.write(0, 0, (0, 0), (8, 8));
+        let mut list = Vec::new();
+        writers.find_around((&mut list, 0), 1, &site(4, 4), true);
+        assert!(list.contains(&0), "{list:?}");
     }
 }

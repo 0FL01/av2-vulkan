@@ -31,6 +31,11 @@ use av2_dsp::plane::Plane;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// A tuning knob from the environment, for measurements: `AV2_<NAME>` with a default.
+pub(crate) fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default).max(1)
+}
+
 /// Where a plane is in a buffer that holds all planes of a frame, in samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PlaneLayout {

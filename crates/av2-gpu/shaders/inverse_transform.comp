@@ -35,14 +35,20 @@ const uint FDDT = 5;
 struct Block {
     uint coefs;    // first coefficient; `nonzero` of them, row by row
     uint dst;      // first sample, even
-    uint types;    // row type | column type << 4 | stride << 8
+    uint types;    // row type | column type << 4 | stride << 8 | ADD << 31
     uint nonzero;  // columns | rows << 16; the coefficients after them are zero
 };
+
+/// Set in `types`: add the residual to the samples of the frame (binding 4) instead of
+/// storing it to the target (binding 3). Used for inter blocks whose prediction no blend
+/// changes afterwards, so that the prediction pass has nothing left to do for them.
+const uint ADD = 1u << 31u;
 
 layout(std430, binding = 0) readonly buffer Blocks { Block blocks[]; };
 layout(std430, binding = 1) readonly buffer Coefs { int coefs[]; };
 layout(std430, binding = 2) readonly buffer Kernels { int kernels[]; };
-layout(std430, binding = 3) buffer Samples { uint samples[]; };
+layout(std430, binding = 3) buffer Target { uint target[]; };
+layout(std430, binding = 4) buffer Frame { uint frame[]; };
 
 layout(push_constant) uniform Push {
     uint first_block;
@@ -124,15 +130,19 @@ int column_transform(Block b, uint base, uint x, uint y) {
     return clamp(round2(sum, COL_SHIFT), -limit, limit - 1);
 }
 
-void add_pair(uint at, ivec2 residual) {
-    if (STORE != 0) {
-        samples[at >> 1] = uint(residual.x & 0xffff) | uint(residual.y) << 16;
+void add_pair(uint at, ivec2 residual, bool toFrame) {
+    if (STORE != 0u && !toFrame) {
+        target[at >> 1] = uint(residual.x & 0xffff) | uint(residual.y) << 16;
         return;
     }
-    uint word = samples[at >> 1];
+    uint word = toFrame ? frame[at >> 1] : target[at >> 1];
     ivec2 p = ivec2(word & 0xffffu, word >> 16);
     uvec2 q = uvec2(clamp(p + residual, ivec2(0), ivec2((1 << bit_depth) - 1)));
-    samples[at >> 1] = q.x | q.y << 16;
+    if (toFrame) {
+        frame[at >> 1] = q.x | q.y << 16;
+    } else {
+        target[at >> 1] = q.x | q.y << 16;
+    }
 }
 
 void main() {
@@ -162,17 +172,18 @@ void main() {
             continue;
         }
         Block b = blocks[first_block + index];
+        bool toFrame = (b.types & ADD) != 0u;
         uint base = item - item % N;
         uint x = item % W;
         uint y = item % N / W;
         ivec2 r = ivec2(column_transform(b, base, x, y), column_transform(b, base, x + 1, y));
         for (uint copy = 0; copy <= high; copy++) {
-            uint at = b.dst + ((y << high) + copy) * (b.types >> 8) + (x << wide);
+            uint at = b.dst + ((y << high) + copy) * (b.types >> 8 & 0xffffu) + (x << wide);
             if (wide == 0) {
-                add_pair(at, r);
+                add_pair(at, r, toFrame);
             } else {
-                add_pair(at, r.xx);
-                add_pair(at + 2, r.yy);
+                add_pair(at, r.xx, toFrame);
+                add_pair(at + 2, r.yy, toFrame);
             }
         }
     }

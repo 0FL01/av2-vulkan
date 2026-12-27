@@ -1,0 +1,86 @@
+# AGENTS.md — av2-vulkan
+
+AV2 v1.0.0 decoder in Rust: the CPU parses the bitstream, Vulkan compute shaders do
+the sample work (inverse transform, prediction, in-loop filters, film grain). The goal is
+bit-exactness with the AVM v1.0.0 reference decoder on the test streams. See
+`docs/architecture.md` for the stage pipeline and why it is split this way.
+
+## Layout
+
+- `crates/av2-bitstream` — OBU/header/tile parsing, no unsafe. Feature `trace` prints every
+  symbol (for diffing against a traced AVM).
+- `crates/av2-dsp` — scalar kernels that follow the spec literally. This is the model the
+  shaders are tested against.
+- `crates/av2-decoder` — CPU decoder, written for clarity; it is the model the GPU decoder
+  is tested against. Binary `av2dec` lives here.
+- `crates/av2-gpu` — Vulkan 1.3 compute device handling and stages. Shaders in
+  `crates/av2-gpu/shaders/*.comp` with checked-in compiled `*.spv` next to them.
+- `tools/` — generators for kernel tables and reference test data (AVM v1.0.0). See
+  `tools/README.md` before regenerating anything in `*/tests/data`.
+
+Testing model, three levels: `av2-dsp` vs AVM golden hashes → `av2-decoder` vs AVM output
+hashes (`crates/av2-decoder/tests/data/reference.txt`) → `av2-gpu` vs the CPU decoder per
+stage. Keep all three exact; "bit-exact" is the bar, not approximate match.
+
+## Commands
+
+- Full check (what CI runs, `.github/workflows/test.yml`):
+  `cargo test --workspace` then `cargo clippy --workspace --all-targets -- -D warnings`
+  (CI sets `AV2_VALIDATION=1`).
+- GPU tests need a Vulkan 1.3 device and panic with "this test needs a Vulkan device"
+  otherwise. A software driver (lavapipe / `mesa-vulkan-drivers`) is enough for
+  correctness. On a machine without any Vulkan device, test only the CPU crates:
+  `cargo test -p av2-bitstream -p av2-dsp -p av2-decoder`.
+- One package / one test: `cargo test -p av2-gpu` or `cargo test -p av2-gpu --test frames`.
+- Decode a stream: `cargo run --release --bin av2dec -- input.obu output.yuv`.
+- Benchmarks/examples: `cargo run --release -p av2-gpu --example bench_decode -- clip.obu`,
+  plus `bench_transform`, `bench_cpu`, `bench_parse`, and `test_clip` (see README).
+
+## Shaders (edit this before touching a `.comp`)
+
+`crates/av2-gpu/build.rs` runs `glslangValidator -V --target-env vulkan1.3` when it is
+installed (or `$GLSLANG` points at it) and otherwise copies the checked-in `.spv`. So after
+editing any `shaders/*.comp` you must regenerate the checked-in SPIR-V and commit both:
+
+    cd crates/av2-gpu/shaders
+    for s in *.comp; do glslangValidator -V --target-env vulkan1.3 $s -o ${s%.comp}.spv; done
+
+(PowerShell: `foreach ($s in Get-ChildItem *.comp) { glslangValidator -V --target-env vulkan1.3 $s.Name -o "$($s.BaseName).spv" }`.)
+If you add a new shader, also add its name to the `SHADERS` array in `build.rs`.
+
+## Environment variables
+
+- `AV2_GPU=<text>` — pick the device whose name contains `<text>`.
+- `AV2_VALIDATION=1` — enable the Khronos validation layer (any value except `0` enables it).
+- `AV2_WAIT=0|1` — force how prediction workgroups wait for neighbouring blocks
+  (default: wait-in-one-dispatch on AMD/NVIDIA/Intel/CPU devices, else one dispatch per
+  level; see `docs/architecture.md`).
+- `AV2_STREAMS=<dir>` — run the `av2-gpu` tests on the `.obu` files in `<dir>` instead of
+  the built-in test data.
+- `AV2_TRACE=<path>` — write per-frame/per-slice timing trace to `<path>`.
+- `AV2_FRAMES`, `AV2_FRAME_THREADS`, `AV2_KEY_FRAME_THREADS`, `AV2_UPLOADS`, `AV2_SAVERS`,
+  `AV2_MOTION_THREADS`, `AV2_TRAJECTORY_THREADS`, `AV2_INTRA_THREADS`, `AV2_PREP_THREADS`,
+  `AV2_REFINED_GROUP`, `AV2_QUEUE`,
+  `AV2_QUEUES`, `AV2_QUEUE_FAMILY`, `AV2_COPY_QUEUE` — tuning knobs for frames in flight,
+  threads, OBU parse-ahead, upload passes and queues (parsed in `av2-gpu/src/decoder.rs`,
+  `frame.rs`, `predict.rs` and `context.rs`). Benchmark with
+  `cargo run --release -p av2-gpu --example thr -- <clip.obu>` (median of several runs; the
+  shared PC's load swings timings by ~2x, so compare interleaved runs). `AV2_REFINED_GROUP`
+  defaults to 1 (one refined-MV submission per slice), measured fastest at 1080p on the
+  7900 XT.
+- `AV2_DUMP_PLANES=ref` with `av2dec` dumps planes after each stage; compare with AVM's
+  dumps per `tools/README.md`.
+
+## Gotchas
+
+- Software Vulkan drivers (lavapipe) prove correctness only — never quote their timings as
+  GPU performance. The real target is a Radeon RX 7900 XT (RDNA 3).
+- User-defined quantizer matrices are not implemented (AVM's encoder cannot produce them,
+  so no test covers them).
+- Workspace lints: `unused_must_use` is denied; clippy `needless_range_loop` is allowed
+  (loops index several arrays). `rustfmt.toml` sets `use_small_heuristics = "Max"` — run
+  `cargo fmt` before committing.
+- The repo is public: no personal details in files or commits.
+- Test streams are synthetic clips encoded with `avmenc` (AVM v1.0.0); there are no official
+  conformance streams. To find the first divergence in a stream, follow the
+  compare-planes-then-symbols recipe in `tools/README.md`.

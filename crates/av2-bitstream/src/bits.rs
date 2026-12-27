@@ -30,7 +30,9 @@ impl<'a> BitReader<'a> {
 
     /// f(n), n <= 32.
     pub fn f(&mut self, n: u32) -> Result<u32> {
-        debug_assert!(n <= 32);
+        if n > 32 {
+            return Err(Error::Invalid("f(n) with n > 32"));
+        }
         if n as usize > self.remaining() {
             return Err(Error::UnexpectedEnd);
         }
@@ -60,13 +62,18 @@ impl<'a> BitReader<'a> {
 
     /// su(n), 1 <= n <= 31.
     pub fn su(&mut self, n: u32) -> Result<i32> {
+        if n == 0 || n > 31 {
+            return Err(Error::Invalid("su(n) with n outside 1..=31"));
+        }
         let v = self.f(n)? as i32;
         Ok(if v & 1 << (n - 1) != 0 { v - (1 << n) } else { v })
     }
 
     /// ns(n), n >= 1.
     pub fn ns(&mut self, n: u32) -> Result<u32> {
-        debug_assert!(n >= 1);
+        if n == 0 {
+            return Err(Error::Invalid("ns(0)"));
+        }
         let w = n.ilog2() + 1;
         let m = ((1u64 << w) - u64::from(n)) as u32;
         let v = self.f(w - 1)?;
@@ -147,5 +154,14 @@ mod tests {
         assert_eq!(BitReader::new(&[1]).f(9), Err(Error::UnexpectedEnd));
         assert_eq!(leb128(&[0xe5, 0x8e, 0x26]).unwrap(), (624485, 3));
         assert!(leb128(&[0x80; 9]).is_err());
+    }
+
+    #[test]
+    fn descriptors_reject_out_of_range_widths() {
+        let mut r = BitReader::new(&[0xff; 8]);
+        assert!(matches!(r.f(33), Err(Error::Invalid(_))));
+        assert!(matches!(r.ns(0), Err(Error::Invalid(_))));
+        assert!(matches!(r.su(0), Err(Error::Invalid(_))));
+        assert!(matches!(r.su(32), Err(Error::Invalid(_))));
     }
 }

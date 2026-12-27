@@ -19,7 +19,7 @@ void main() {
     int plane = KIND == TRANSFORMS ? pass : int(word >> 16);
     ivec2 size = KIND == TRANSFORMS ? (ivec2(1) << ivec2(word & 7u, word >> 3 & 7u)) >> 2
                                     : ivec2(word & 0xffu, word >> 8 & 0xffu);
-    ivec2 end = min(first + size, ivec2(planes[plane].width, planes[plane].height) / 4);
+    ivec2 end = min(first + size, ivec2(planes[plane].width, planes[plane].height) >> 2);
     size = end - first;
     if (size.x <= 0) return;
     for (int i = int(gl_LocalInvocationIndex); i < size.x * size.y; i += 64) {
