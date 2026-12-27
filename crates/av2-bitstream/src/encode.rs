@@ -83,7 +83,7 @@ pub fn mv_answers(mvd: [i32; 2], precision: u8) -> Vec<MvAnswer> {
                 }
             }
         }
-        if !(this_pair == max_pair && index % 2 == 0) {
+        if !(this_pair == max_pair && index.is_multiple_of(2)) {
             out.push(Sym(usize::from(sb > max_pair)));
         }
     }

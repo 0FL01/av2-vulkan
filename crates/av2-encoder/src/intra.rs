@@ -482,6 +482,7 @@ pub fn inter_chooser_me(
             }
         }
         if !skip {
+            out.sym(0); // tx_do_partition: no
             tx_answers(&mut out, 0, y_tx, &ly, bit_depth);
             tx_answers(&mut out, 1, uv_tx, &lu, bit_depth);
             tx_answers(&mut out, 2, uv_tx, &lv, bit_depth);
@@ -634,6 +635,9 @@ const FULL_CANDIDATES: usize = 5;
 /// really help.
 const SPLIT_COST: i64 = 1 << 12;
 
+/// The cost of splitting the luma transform of a 64x64 block, in squared-error units.
+const TX_SPLIT_COST: i64 = 1 << 11;
+
 /// The joint mode of a luma mode: non-directional modes are their REORDERED_Y_MODE
 /// position, directional ones are 5 + position * 7 + (angle + 3).
 fn joint_of(y: YMode) -> u8 {
@@ -647,6 +651,20 @@ fn joint_of(y: YMode) -> u8 {
 /// The transform size of a block with these sample dimensions.
 fn tx_size(w: usize, h: usize) -> TxSize {
     TxSize::all().find(|s| s.dims() == (w, h)).expect("tx size")
+}
+
+/// The transform blocks of a luma block: one with the block's max tx size, or four when
+/// `tx_split` is set (64x64 blocks only). Each entry is the tx size and the block offset in
+/// samples, in Z order (the order the parser reads them).
+fn tx_blocks(w: usize, h: usize, tx_split: bool) -> Vec<(TxSize, usize, usize)> {
+    if tx_split && (w, h) == (64, 64) {
+        [(0, 0), (0, 32), (32, 0), (32, 32)]
+            .into_iter()
+            .map(|(dy, dx)| (tx_size(32, 32), dx, dy))
+            .collect()
+    } else {
+        vec![(tx_size(w, h), 0, 0)]
+    }
 }
 
 /// Builds the chooser for one key frame of `frame`, on the CPU.
@@ -687,8 +705,32 @@ pub fn frame_chooser_with(
         dst: 0,
     };
     for row in (0..mi_rows).step_by(16) {
+        // Choose the whole superblock row first, so that the GPU forward pass runs in
+        // one dispatch per row instead of one per superblock.
+        let mut trees = Vec::with_capacity(mi_cols / 16);
         for col in (0..mi_cols).step_by(16) {
-            encoder.encode_superblock(&mut out, row, col)?;
+            let root = Pos { r: row, c: col, size: av2_bitstream::BlockSize::B64X64 };
+            trees.push(encoder.choose(root)?);
+        }
+        if encoder.forward.is_some() {
+            encoder.gpu_blocks.clear();
+            encoder.residuals.clear();
+            encoder.dst = 0;
+            for tree in &trees {
+                encoder.collect_gpu_blocks(tree);
+            }
+            let count = encoder.dst;
+            encoder.levels.resize(count, 0);
+            if let Some(forward) = &mut encoder.forward {
+                forward.run(&encoder.residuals, &encoder.gpu_blocks, &mut encoder.levels)?;
+            }
+            let mut at = 0;
+            for tree in &mut trees {
+                BlockEncoder::assign_gpu_levels(tree, &encoder.levels, &mut at);
+            }
+        }
+        for tree in &trees {
+            encoder.emit(&mut out, tree)?;
         }
     }
     Ok(out)
@@ -729,7 +771,11 @@ struct Cand {
     ymode: YMode,
     /// Predicted samples of the block, row by row.
     pred: Vec<i32>,
-    /// The quantized levels in coded order.
+    /// Whether the luma transform is split into four (64x64 blocks only).
+    tx_split: bool,
+    /// The residual of each transform block, concatenated in Z order.
+    residual: Vec<i32>,
+    /// The quantized levels of each transform block, concatenated in Z order.
     levels: Vec<i32>,
     /// The squared error of the reconstruction, for the search.
     error: i64,
@@ -774,33 +820,6 @@ struct BlockEncoder<'a> {
 }
 
 impl BlockEncoder<'_> {
-    /// Chooses the partition tree of one superblock, recomputes its chosen blocks' levels
-    /// on the GPU if enabled, then emits the symbols and reconstructs.
-    fn encode_superblock(
-        &mut self,
-        out: &mut Chooser,
-        row: usize,
-        col: usize,
-    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        let root = Pos { r: row, c: col, size: av2_bitstream::BlockSize::B64X64 };
-        let mut tree = self.choose(root)?;
-        if self.forward.is_some() {
-            self.gpu_blocks.clear();
-            self.residuals.clear();
-            self.dst = 0;
-            self.collect_gpu_blocks(&tree);
-            let count = self.dst;
-            self.levels.resize(count, 0);
-            if let Some(forward) = &mut self.forward {
-                forward.run(&self.residuals, &self.gpu_blocks, &mut self.levels)?;
-            }
-            let mut at = 0;
-            Self::assign_gpu_levels(&mut tree, &self.levels, &mut at);
-        }
-        self.emit(out, &tree)?;
-        Ok(())
-    }
-
     /// Chooses the partition of a node: NONE with the best modes, or SPLIT into four.
     fn choose(&mut self, pos: Pos) -> std::result::Result<Node, Box<dyn std::error::Error>> {
         let leaf = self.eval_leaf(pos)?;
@@ -849,11 +868,20 @@ impl BlockEncoder<'_> {
         let mut ranked: Vec<(i64, YMode)> =
             Y_MODES.iter().map(|&ym| (self.pred_error(pos, 0, &mut scratch[0], ym), ym)).collect();
         ranked.sort_by_key(|&(err, _)| err);
+        // 64x64 blocks also try splitting the luma transform into four 32x32.
+        let tx_options: &[bool] = if (w, h) == (64, 64) { &[false, true] } else { &[false] };
         let mut y: Option<Cand> = None;
-        for &(_, ym) in ranked.iter().take(FULL_CANDIDATES) {
-            let cand = self.full_candidate(pos, 0, ym, y_quant, tx, &mut scratch[0])?;
-            if y.as_ref().is_none_or(|b| cand.error < b.error) {
-                y = Some(cand);
+        for &tx_split in tx_options {
+            for &(_, ym) in ranked.iter().take(FULL_CANDIDATES) {
+                let cand =
+                    self.full_candidate(pos, 0, ym, y_quant, tx, &mut scratch[0], tx_split)?;
+                // A split costs two extra symbols, so it must really help.
+                let cost = if tx_split { TX_SPLIT_COST } else { 0 };
+                let best_cost =
+                    y.as_ref().map_or(0, |b| if b.tx_split { TX_SPLIT_COST } else { 0 });
+                if y.as_ref().is_none_or(|b| cand.error + cost < b.error + best_cost) {
+                    y = Some(cand);
+                }
             }
         }
         let y = y.expect("at least one candidate");
@@ -863,8 +891,8 @@ impl BlockEncoder<'_> {
         let mut uv: Option<(u8, Cand, Cand)> = None;
         for &uvmode in &UV_MODES {
             let ym = YMode { mode: uvmode, angle: 0 };
-            let u = self.full_candidate(pos, 1, ym, uv_quant, uv_tx, &mut scratch[1])?;
-            let v = self.full_candidate(pos, 2, ym, uv_quant, uv_tx, &mut scratch[2])?;
+            let u = self.full_candidate(pos, 1, ym, uv_quant, uv_tx, &mut scratch[1], false)?;
+            let v = self.full_candidate(pos, 2, ym, uv_quant, uv_tx, &mut scratch[2], false)?;
             let err = u.error + v.error;
             if uv.as_ref().is_none_or(|(_, bu, bv)| err < bu.error + bv.error) {
                 uv = Some((uvmode, u, v));
@@ -942,9 +970,22 @@ impl BlockEncoder<'_> {
             out.sym(7);
             out.literal(3, (uvi - 7) as u32);
         }
-        // The coefficients: luma, then U, then V.
+        // The transform partition of the luma block: no split, or four 32x32 at 64x64.
+        if leaf.y.tx_split {
+            out.sym(1); // tx_do_partition
+            out.sym(0); // tx_partition_type: split into four
+        } else {
+            out.sym(0); // tx_do_partition: no
+        }
+        // The coefficients: per luma transform block in Z order, then U, then V.
         let bit_depth = if self.seq.bit_depth == 8 { 8 } else { 10 };
-        tx_answers(out, 0, tx_size(w, h), &leaf.y.levels, bit_depth);
+        let txs = tx_blocks(w, h, leaf.y.tx_split);
+        let mut at = 0;
+        for &(ttx, _, _) in &txs {
+            let n = ttx.coded_dims().0 * ttx.coded_dims().1;
+            tx_answers(out, 0, ttx, &leaf.y.levels[at..at + n], bit_depth);
+            at += n;
+        }
         tx_answers(out, 1, tx_size(w / 2, h / 2), &leaf.u.levels, bit_depth);
         tx_answers(out, 2, tx_size(w / 2, h / 2), &leaf.v.levels, bit_depth);
         // Reconstruct as the decoder will.
@@ -967,20 +1008,27 @@ impl BlockEncoder<'_> {
         for (plane, cand, bw, bh) in
             [(0usize, &leaf.y, w, h), (1, &leaf.u, w / 2, h / 2), (2, &leaf.v, w / 2, h / 2)]
         {
-            let residual = self.residual_of(leaf.pos, plane, bw, bh, &cand.pred);
-            let quant = Quant::of(self.header, plane, bw, bh);
-            let log2_n = (bw.min(32) as u32).ilog2();
-            let src = self.residuals.len() as u32;
-            self.residuals.extend_from_slice(&residual);
-            self.gpu_blocks.push(av2_gpu::ForwardBlock {
-                src,
-                dst: self.dst as u32,
-                q: quant.q,
-                shift: quant.shift,
-                cap: quant.cap,
-                log2_n,
-            });
-            self.dst += av2_gpu::coded(log2_n);
+            // One GPU block per transform block, in emission (Z) order.
+            let txs = tx_blocks(bw, bh, cand.tx_split && plane == 0);
+            let mut at = 0;
+            for &(ttx, _, _) in &txs {
+                let (tw, th) = ttx.dims();
+                let n = ttx.coded_dims().0 * ttx.coded_dims().1;
+                let quant = Quant::of(self.header, plane, tw, th);
+                let log2_n = (tw.min(32) as u32).ilog2();
+                let src = self.residuals.len() as u32;
+                self.residuals.extend_from_slice(&cand.residual[at..at + n]);
+                self.gpu_blocks.push(av2_gpu::ForwardBlock {
+                    src,
+                    dst: self.dst as u32,
+                    q: quant.q,
+                    shift: quant.shift,
+                    cap: quant.cap,
+                    log2_n,
+                });
+                self.dst += av2_gpu::coded(log2_n);
+                at += n;
+            }
         }
     }
 
@@ -1022,6 +1070,7 @@ impl BlockEncoder<'_> {
     }
 
     /// One fully evaluated candidate: prediction, residual, levels, reconstruction error.
+    /// The luma transform may be split (`tx_split`); chroma never is.
     fn full_candidate(
         &mut self,
         pos: Pos,
@@ -1030,6 +1079,7 @@ impl BlockEncoder<'_> {
         quant: Quant,
         tx: TxSize,
         scratch: &mut Plane,
+        tx_split: bool,
     ) -> std::result::Result<Cand, Box<dyn std::error::Error>> {
         let (w, h) = if plane == 0 {
             (pos.size.width(), pos.size.height())
@@ -1037,10 +1087,20 @@ impl BlockEncoder<'_> {
             (pos.size.width() / 2, pos.size.height() / 2)
         };
         let pred = self.predict_block(pos, plane, w, h, ym, scratch);
-        let residual = self.residual_of(pos, plane, w, h, &pred);
-        let levels = self.quantize(&residual, quant, tx);
-        let error = self.error(pos, plane, w, h, tx, &pred, &levels);
-        Ok(Cand { ymode: ym, pred, levels, error })
+        let txs = tx_blocks(w, h, tx_split && plane == 0);
+        let mut residual = Vec::new();
+        let mut levels = Vec::new();
+        let mut error = 0;
+        for &(ttx, dx, dy) in &txs {
+            let r = self.residual_of_tx(pos, plane, w, h, &pred, ttx, dx, dy);
+            let tquant = Quant::of(self.header, plane, ttx.dims().0, ttx.dims().1);
+            let l = quantize_levels(&r, tquant, ttx);
+            error += self.error_tx(pos, plane, w, h, ttx, dx, dy, &pred, &l);
+            residual.extend_from_slice(&r);
+            levels.extend_from_slice(&l);
+        }
+        let _ = (quant, tx);
+        Ok(Cand { ymode: ym, pred, tx_split, residual, levels, error })
     }
 
     /// The prediction of one block for one mode, exactly as the decoder computes it.
@@ -1101,26 +1161,37 @@ impl BlockEncoder<'_> {
         pred
     }
 
-    /// The residual of a block in coded order, 2x2-averaged for 64x64 blocks.
-    fn residual_of(&self, pos: Pos, plane: usize, w: usize, h: usize, pred: &[i32]) -> Vec<i32> {
+    /// The residual of one transform block of a block, in coded order. A 64x64 transform
+    /// codes 32x32 coefficients, one per 2x2 group of samples; smaller transforms code
+    /// their samples directly.
+    fn residual_of_tx(
+        &self,
+        pos: Pos,
+        plane: usize,
+        w: usize,
+        h: usize,
+        pred: &[i32],
+        tx: TxSize,
+        dx: usize,
+        dy: usize,
+    ) -> Vec<i32> {
         let orig = [self.frame.y, self.frame.u, self.frame.v][plane];
         let stride = if plane == 0 { self.frame.width } else { self.frame.width / 2 };
         let (x, y) = sample_origin(pos, plane);
+        let (tw, th) = tx.dims();
         let sample = |sx: usize, sy: usize| i32::from(orig[sy * stride + sx]);
-        if (w, h) == (64, 64) {
-            // A 64x64 transform codes 32x32 coefficients, one per 2x2 group of samples.
+        let at = |i: usize, j: usize| sample(x + dx + i, y + dy + j) - pred[(dy + j) * w + dx + i];
+        if (tw, th) == (64, 64) {
             let mut residual = vec![0i32; 32 * 32];
             for j in 0..32 {
                 for i in 0..32 {
-                    let r = |dx: usize, dy: usize| {
-                        sample(x + 2 * i + dx, y + 2 * j + dy) - pred[(2 * j + dy) * w + 2 * i + dx]
-                    };
+                    let r = |ddx: usize, ddy: usize| at(2 * i + ddx, 2 * j + ddy);
                     residual[j * 32 + i] = (r(0, 0) + r(1, 0) + r(0, 1) + r(1, 1) + 2) / 4;
                 }
             }
             residual
         } else {
-            (0..h * w).map(|k| sample(x + k % w, y + k / w) - pred[k]).collect()
+            (0..th).flat_map(|j| (0..tw).map(move |i| at(i, j))).collect()
         }
     }
 
@@ -1138,36 +1209,39 @@ impl BlockEncoder<'_> {
             .collect()
     }
 
-    /// The squared error of a candidate's reconstruction against the original block.
-    fn error(
+    /// The squared error of one transform block's reconstruction against the original.
+    fn error_tx(
         &self,
         pos: Pos,
         plane: usize,
         w: usize,
         h: usize,
         tx: TxSize,
+        dx: usize,
+        dy: usize,
         pred: &[i32],
         levels: &[i32],
     ) -> i64 {
         let orig = [self.frame.y, self.frame.u, self.frame.v][plane];
         let stride = if plane == 0 { self.frame.width } else { self.frame.width / 2 };
         let (x, y) = sample_origin(pos, plane);
-        let dequant = dequantize(self.header, plane, w, h, levels);
-        let mut plane_scratch = Plane::new(w, h);
-        for j in 0..h {
-            for i in 0..w {
-                plane_scratch.data[j * plane_scratch.stride + i] =
-                    pred[j * w + i].clamp(0, 255) as u16;
+        let (tw, th) = tx.dims();
+        let dequant = dequantize(self.header, plane, tw, th, levels);
+        let mut scratch = Plane::new(tw, th);
+        for j in 0..th {
+            for i in 0..tw {
+                scratch.data[j * scratch.stride + i] =
+                    pred[(dy + j) * w + dx + i].clamp(0, 255) as u16;
             }
         }
         let kind = TxKind::Lossy { row: Tx1d::Dct, col: Tx1d::Dct };
-        let pstride = plane_scratch.stride;
-        inverse_add(tx, kind, 8, &dequant, plane_scratch.block_mut(0, 0), pstride);
+        let pstride = scratch.stride;
+        inverse_add(tx, kind, 8, &dequant, scratch.block_mut(0, 0), pstride);
         let mut err = 0i64;
-        for j in 0..h {
-            for i in 0..w {
-                let d =
-                    i64::from(plane_scratch.at(i, j)) - i64::from(orig[(y + j) * stride + x + i]);
+        for j in 0..th {
+            for i in 0..tw {
+                let d = i64::from(scratch.at(i, j))
+                    - i64::from(orig[(y + dy + j) * stride + x + dx + i]);
                 err += d * d;
             }
         }
@@ -1177,8 +1251,7 @@ impl BlockEncoder<'_> {
     /// Reconstructs one chosen block in `recon` as the decoder will.
     fn reconstruct(&mut self, pos: Pos, plane: usize, w: usize, h: usize, cand: &Cand) {
         let (x, y) = sample_origin(pos, plane);
-        let dequant = dequantize(self.header, plane, w, h, &cand.levels);
-        let tx = tx_size(w, h);
+        let txs = tx_blocks(w, h, cand.tx_split && plane == 0);
         let plane_recon = &mut self.recon[plane];
         for j in 0..h {
             for i in 0..w {
@@ -1188,7 +1261,14 @@ impl BlockEncoder<'_> {
         }
         let kind = TxKind::Lossy { row: Tx1d::Dct, col: Tx1d::Dct };
         let stride = plane_recon.stride;
-        inverse_add(tx, kind, 8, &dequant, plane_recon.block_mut(x, y), stride);
+        let mut at = 0;
+        for &(ttx, dx, dy) in &txs {
+            let (tw, th) = ttx.dims();
+            let n = ttx.coded_dims().0 * ttx.coded_dims().1;
+            let dequant = dequantize(self.header, plane, tw, th, &cand.levels[at..at + n]);
+            inverse_add(ttx, kind, 8, &dequant, plane_recon.block_mut(x + dx, y + dy), stride);
+            at += n;
+        }
     }
 }
 

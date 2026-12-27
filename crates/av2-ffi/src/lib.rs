@@ -104,9 +104,9 @@ pub struct Av2Decoder {
 }
 
 enum Backend {
-    Cpu(CpuDecoder),
+    Cpu(Box<CpuDecoder>),
     #[cfg(feature = "gpu")]
-    Gpu(Option<GpuDecoder>),
+    Gpu(Option<Box<GpuDecoder>>),
 }
 
 impl Backend {
@@ -158,13 +158,13 @@ fn host_frame(picture: &av2_gpu::Picture) -> Result<Frame, String> {
 
 fn open_backend(use_gpu: c_int, _gpu_name: Option<String>) -> Result<Backend, String> {
     if use_gpu == 0 {
-        return Ok(Backend::Cpu(CpuDecoder::default()));
+        return Ok(Backend::Cpu(Box::default()));
     }
     #[cfg(feature = "gpu")]
     {
         match Context::with_device_filter(_gpu_name) {
             Ok(context) => match GpuDecoder::new(&context) {
-                Ok(decoder) => return Ok(Backend::Gpu(Some(decoder))),
+                Ok(decoder) => return Ok(Backend::Gpu(Some(Box::new(decoder)))),
                 Err(e) if use_gpu == 2 => return Err(e.to_string()),
                 Err(_) => {}
             },
@@ -172,7 +172,7 @@ fn open_backend(use_gpu: c_int, _gpu_name: Option<String>) -> Result<Backend, St
             Err(_) => {}
         }
     }
-    Ok(Backend::Cpu(CpuDecoder::default()))
+    Ok(Backend::Cpu(Box::default()))
 }
 
 fn set_error(decoder: &mut Av2Decoder, message: String) {

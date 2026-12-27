@@ -23,9 +23,9 @@ use winit::window::{Window, WindowId};
 use av2_gpu::{Context, Decoder as GpuDecoder};
 
 enum Dec {
-    Cpu(CpuDecoder),
+    Cpu(Box<CpuDecoder>),
     #[cfg(feature = "gpu")]
-    Gpu(Option<GpuDecoder>),
+    Gpu(Option<Box<GpuDecoder>>),
 }
 
 impl Dec {
@@ -34,11 +34,11 @@ impl Dec {
         if use_gpu {
             if let Ok(context) = Context::with_device_filter(None) {
                 if let Ok(decoder) = GpuDecoder::new(&context) {
-                    return Ok((Self::Gpu(Some(decoder)), "GPU"));
+                    return Ok((Self::Gpu(Some(Box::new(decoder))), "GPU"));
                 }
             }
         }
-        Ok((Self::Cpu(CpuDecoder::default()), "CPU"))
+        Ok((Self::Cpu(Box::default()), "CPU"))
     }
 
     fn feed(&mut self, obu: &Obu, shown: &mut VecDeque<Arc<Frame>>) -> Result<(), String> {

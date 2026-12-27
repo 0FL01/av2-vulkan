@@ -78,7 +78,8 @@ pub fn key_header(
         subclass_lookup: None,
         ccso: [None, None, None],
         ccso_luma_size_log2: 6,
-        tx_mode_select: false,
+        // The encoder searches the transform partition, so the header selects it per block.
+        tx_mode_select: true,
         reduced_tx_set: 0,
         film_grain: None,
         inter: None,
