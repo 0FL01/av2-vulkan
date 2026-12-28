@@ -764,7 +764,9 @@ pub fn frame_chooser_with(
     let mut out = Chooser { answers: VecDeque::new() };
     let mi_rows = h / 4;
     let mi_cols = w / 4;
-    let mut encoder = BlockEncoder {
+    let sb_rows = mi_rows / 16;
+    let sb_cols = mi_cols / 16;
+    let mut sh = Shared {
         frame,
         seq,
         header,
@@ -773,46 +775,138 @@ pub fn frame_chooser_with(
         mi_ymodes: vec![0; mi_rows * mi_cols],
         mi_uvmodes: vec![0; mi_rows * mi_cols],
         mi_cols,
-        sb_flags: Default::default(),
-        residuals: Vec::new(),
-        gpu_blocks: Vec::new(),
-        levels: Vec::new(),
-        dst: 0,
     };
-    for row in (0..mi_rows).step_by(16) {
-        // Choose the superblocks of the row in raster order, each committing its
-        // reconstruction before the next is predicted from it (as the decoder does).
-        // The GPU forward pass still runs in one dispatch per row.
-        let ncols = mi_cols / 16;
-        let mut trees: Vec<Node> = Vec::with_capacity(ncols);
-        for col in (0..mi_cols).step_by(16) {
-            encoder.sb_flags = Default::default();
-            let root = Pos { r: row, c: col, size: av2_bitstream::BlockSize::B64X64 };
-            let tree = encoder.choose(root).map_err(|e| -> Box<dyn std::error::Error> { e })?;
-            trees.push(tree);
+    // Choose superblocks in wavefront diagonals: the superblocks of diagonal d = r + c
+    // only depend on earlier diagonals (above and left), so they run in parallel, each
+    // with its own local state, which is merged after the diagonal. The emitted stream
+    // is identical to a raster-order run.
+    let mut trees: Vec<Option<Node>> = (0..sb_rows * sb_cols).map(|_| None).collect();
+    for d in 0..(sb_rows + sb_cols - 1) {
+        let diag: Vec<(usize, usize)> = (0..sb_rows)
+            .filter_map(|r| {
+                let c = d.checked_sub(r)?;
+                (c < sb_cols).then_some((r, c))
+            })
+            .collect();
+        let results = par_map(diag.len(), |i| {
+            let (r, c) = diag[i];
+            let mut ctx = Ctx { sh: &sh, lc: SbLocal::new(c * 64, r * 64) };
+            let root = Pos { r: r * 16, c: c * 16, size: av2_bitstream::BlockSize::B64X64 };
+            let node = ctx.choose(root)?;
+            Ok::<(Node, SbLocal), Box<dyn std::error::Error + Send + Sync>>((node, ctx.lc))
+        });
+        for (i, result) in results.into_iter().enumerate() {
+            let (r, c) = diag[i];
+            let (node, lc) = result.map_err(|e| -> Box<dyn std::error::Error> { e })?;
+            trees[r * sb_cols + c] = Some(node);
+            merge_sb(&mut sh, r, c, lc);
         }
+    }
+    let mut trees: Vec<Node> = trees.into_iter().map(|t| t.expect("every SB chosen")).collect();
+    // GPU forward pass and emission, in raster order.
+    let mut gpu = GpuScratch::default();
+    for row in 0..sb_rows {
+        let row_trees = &mut trees[row * sb_cols..(row + 1) * sb_cols];
         if forward.is_some() {
-            encoder.gpu_blocks.clear();
-            encoder.residuals.clear();
-            encoder.dst = 0;
-            for tree in &trees {
-                encoder.collect_gpu_blocks(tree);
+            gpu.residuals.clear();
+            gpu.gpu_blocks.clear();
+            gpu.dst = 0;
+            for tree in row_trees.iter() {
+                collect_gpu_blocks(
+                    sh.header,
+                    tree,
+                    &mut gpu.residuals,
+                    &mut gpu.gpu_blocks,
+                    &mut gpu.dst,
+                );
             }
-            let count = encoder.dst;
-            encoder.levels.resize(count, 0);
+            let count = gpu.dst;
+            gpu.levels.resize(count, 0);
             if let Some(forward) = &mut forward {
-                forward.run(&encoder.residuals, &encoder.gpu_blocks, &mut encoder.levels)?;
+                forward.run(&gpu.residuals, &gpu.gpu_blocks, &mut gpu.levels)?;
             }
             let mut at = 0;
-            for tree in &mut trees {
-                BlockEncoder::assign_gpu_levels(tree, &encoder.levels, &mut at);
+            for tree in row_trees.iter_mut() {
+                Ctx::assign_gpu_levels(tree, &gpu.levels, &mut at);
             }
         }
-        for tree in &trees {
-            encoder.emit(&mut out, tree)?;
+        for tree in row_trees.iter() {
+            Ctx::emit(&sh, &mut out, tree)?;
         }
     }
     Ok(out)
+}
+
+/// Merges one superblock's local state into the shared reconstruction and mode arrays.
+fn merge_sb(sh: &mut Shared, r: usize, c: usize, lc: SbLocal) {
+    let (sb_x, sb_y) = (c * 64, r * 64);
+    for plane in 0..3 {
+        let (sw, sh_, ox, oy) =
+            if plane == 0 { (64usize, 64usize, sb_x, sb_y) } else { (32, 32, sb_x / 2, sb_y / 2) };
+        let recon = &mut sh.recon[plane];
+        for j in 0..sh_ {
+            for i in 0..sw {
+                recon.data[(oy + j) * recon.stride + ox + i] = lc.recon[plane][j * sw + i];
+            }
+        }
+    }
+    for (at, &(joint, ymode, uvmode)) in &lc.mi {
+        sh.mi_joints[*at] = joint;
+        sh.mi_ymodes[*at] = ymode;
+        sh.mi_uvmodes[*at] = uvmode;
+    }
+}
+
+/// Scratch for the GPU forward pass over a row of superblocks.
+#[derive(Default)]
+struct GpuScratch {
+    residuals: Vec<i32>,
+    gpu_blocks: Vec<av2_gpu::ForwardBlock>,
+    levels: Vec<i32>,
+    dst: usize,
+}
+
+/// Collects the chosen blocks of a tree, in emission order, for the GPU pass.
+fn collect_gpu_blocks(
+    header: &FrameHeader,
+    node: &Node,
+    residuals: &mut Vec<i32>,
+    gpu_blocks: &mut Vec<av2_gpu::ForwardBlock>,
+    dst: &mut usize,
+) {
+    if node.split {
+        for kid in &node.kids {
+            collect_gpu_blocks(header, kid, residuals, gpu_blocks, dst);
+        }
+        return;
+    }
+    let leaf = node.leaf.as_ref().expect("a leaf");
+    let (w, h) = (leaf.pos.size.width(), leaf.pos.size.height());
+    for (plane, cand, bw, bh) in
+        [(0usize, &leaf.y, w, h), (1, &leaf.u, w / 2, h / 2), (2, &leaf.v, w / 2, h / 2)]
+    {
+        // One GPU block per transform block, in emission (Z) order.
+        let txs = tx_blocks(bw, bh, cand.tx_split && plane == 0);
+        let mut at = 0;
+        for &(ttx, _, _) in &txs {
+            let (tw, th) = ttx.dims();
+            let n = ttx.coded_dims().0 * ttx.coded_dims().1;
+            let quant = Quant::of(header, plane, tw, th);
+            let log2_n = (tw.min(32) as u32).ilog2();
+            let src = residuals.len() as u32;
+            residuals.extend_from_slice(&cand.residual[at..at + n]);
+            gpu_blocks.push(av2_gpu::ForwardBlock {
+                src,
+                dst: *dst as u32,
+                q: quant.q,
+                shift: quant.shift,
+                cap: quant.cap,
+                log2_n,
+            });
+            *dst += av2_gpu::coded(log2_n);
+            at += n;
+        }
+    }
 }
 
 /// One block position and size, in 4x4 units (mi) for luma.
@@ -875,9 +969,9 @@ const SCRATCH_OY: usize = 2;
 struct SavedSbState {
     recon: [Vec<u16>; 3],
     flags: [SbFlags; 3],
-    joints: Vec<u8>,
-    ymodes: Vec<u8>,
-    uvmodes: Vec<u8>,
+    /// (joint, y_mode, uv_mode) of the block's mi units, plus its mi origin and size.
+    mi: Vec<(u8, u8, u8)>,
+    mi_at0: (usize, usize, usize, usize),
 }
 
 /// A chosen leaf block: the best luma candidate and the best chroma mode for U and V.
@@ -899,8 +993,10 @@ struct Node {
     error: i64,
 }
 
-/// Encodes the blocks of one frame, keeping the reconstruction the decoder will produce.
-struct BlockEncoder<'a> {
+/// State shared by the superblock workers of one wavefront diagonal: the frame and the
+/// reconstruction and neighbor modes of the superblocks merged so far. Read-only while
+/// the diagonal runs.
+struct Shared<'a> {
     frame: &'a Frame<'a>,
     seq: &'a SequenceHeader,
     header: &'a FrameHeader,
@@ -910,35 +1006,90 @@ struct BlockEncoder<'a> {
     mi_ymodes: Vec<u8>,
     mi_uvmodes: Vec<u8>,
     mi_cols: usize,
-    /// Decoded flags of the current superblock, per plane (see [`SbFlags`]).
-    sb_flags: [SbFlags; 3],
-    // Scratch for the GPU pass.
-    residuals: Vec<i32>,
-    gpu_blocks: Vec<av2_gpu::ForwardBlock>,
-    levels: Vec<i32>,
-    /// Running offset into `levels` while collecting GPU blocks.
-    dst: usize,
 }
 
-impl BlockEncoder<'_> {
+/// The superblock-local state of one worker: its own reconstruction patch (the SB's
+/// 64x64 luma / 32x32 chroma region), the decoded flags and the mode patch. Merged into
+/// [`Shared`] when the diagonal finishes.
+struct SbLocal {
+    /// Frame-sample origin of this superblock.
+    sb_x: usize,
+    sb_y: usize,
+    /// The SB's region of each plane, row-major (64x64 luma, 32x32 chroma).
+    recon: [Vec<u16>; 3],
+    flags: [SbFlags; 3],
+    /// (joint, y_mode, uv_mode) per mi of the SB, keyed by `r * mi_cols + c`.
+    mi: std::collections::HashMap<usize, (u8, u8, u8)>,
+}
+
+impl SbLocal {
+    fn new(sb_x: usize, sb_y: usize) -> Self {
+        Self {
+            sb_x,
+            sb_y,
+            recon: [vec![0; 64 * 64], vec![0; 32 * 32], vec![0; 32 * 32]],
+            flags: Default::default(),
+            mi: Default::default(),
+        }
+    }
+
+    fn mi_at(&self, sh: &Shared, idx: usize) -> (u8, u8, u8) {
+        self.mi.get(&idx).copied().unwrap_or((
+            sh.mi_joints[idx],
+            sh.mi_ymodes[idx],
+            sh.mi_uvmodes[idx],
+        ))
+    }
+}
+
+/// One superblock's encoder context: shared read-only state plus its own local state.
+struct Ctx<'a> {
+    sh: &'a Shared<'a>,
+    lc: SbLocal,
+}
+
+impl<'a> Ctx<'a> {
+    /// The chosen luma / uv mode of the mi at (`r`, `c`): the local patch of this
+    /// superblock if it covers the mi, else the merged shared state.
+    fn mi_ymode(&self, r: usize, c: usize) -> u8 {
+        self.lc.mi_at(self.sh, r * self.sh.mi_cols + c).1
+    }
+    fn mi_uvmode(&self, r: usize, c: usize) -> u8 {
+        self.lc.mi_at(self.sh, r * self.sh.mi_cols + c).2
+    }
+
     /// A scratch tile for one candidate: the block at (`SCRATCH_OX`, `SCRATCH_OY`), with
     /// the prediction edges around it copied from `recon`, edge-replicated at the
     /// frame border like the decoder's plane. Sized to hold the widest edge read
     /// (about `w + h` samples).
     fn make_scratch(&self, plane: usize, x: usize, y: usize, w: usize, h: usize) -> Plane {
         let (fw, fh) = if plane == 0 {
-            (self.frame.width, self.frame.height)
+            (self.sh.frame.width, self.sh.frame.height)
         } else {
-            (self.frame.width / 2, self.frame.height / 2)
+            (self.sh.frame.width / 2, self.sh.frame.height / 2)
+        };
+        let (sw, sh_) = if plane == 0 { (64usize, 64usize) } else { (32, 32) };
+        let (sb_x, sb_y) = if plane == 0 {
+            (self.lc.sb_x, self.lc.sb_y)
+        } else {
+            (self.lc.sb_x / 2, self.lc.sb_y / 2)
         };
         let (tw, th) = (w + h + 8, 2 * h + 4);
         let mut p = Plane::new(tw, th);
-        let recon = &self.recon[plane];
+        let recon = &self.sh.recon[plane];
+        let patch = &self.lc.recon[plane];
         for ty in 0..th {
             let fy = (y + ty).saturating_sub(SCRATCH_OY).min(fh - 1);
             for cx in 0..tw {
                 let fx = (x + cx).saturating_sub(SCRATCH_OX).min(fw - 1);
-                p.data[ty * p.stride + cx] = recon.data[fy * recon.stride + fx];
+                // Samples inside this superblock come from the local patch (the shared
+                // recon does not have them yet); everything else from the merged recon.
+                let v = if fx >= sb_x && fx < sb_x + sw && fy >= sb_y && fy < sb_y + sh_ {
+                    patch[(fy - sb_y) * sw + (fx - sb_x)]
+                } else {
+                    recon.data[fy * recon.stride + fx]
+                };
+                p.data[ty * p.stride + cx] = v;
             }
         }
         p
@@ -990,68 +1141,75 @@ impl BlockEncoder<'_> {
         Ok(best)
     }
 
-    /// The superblock-local state a split may overwrite: the reconstruction, the
+    /// The superblock-local state a split may overwrite: the reconstruction patch, the
     /// decoded flags and the chosen modes of the block's mi units.
     fn save_sb_state(&self, pos: Pos) -> SavedSbState {
         let (w, h) = (pos.size.width(), pos.size.height());
         let h4 = pos.size.h4();
         let w4 = pos.size.w4();
+        // Read a block region out of the local patch (SB-region vectors).
         let save_recon = |plane: usize, pw: usize, ph: usize| {
             let (x, y) = sample_origin(pos, plane);
-            let p = &self.recon[plane];
+            let (sw, sb_x, sb_y) = Self::patch_geom(plane, self.lc.sb_x, self.lc.sb_y);
+            let p = &self.lc.recon[plane];
             (0..ph)
-                .flat_map(|j| (0..pw).map(move |i| p.data[(y + j) * p.stride + x + i]))
+                .flat_map(|j| (0..pw).map(move |i| p[(y + j - sb_y) * sw + (x + i - sb_x)]))
                 .collect::<Vec<u16>>()
         };
-        let mi = |v: &[u8]| {
+        let save_mi = || {
             (0..h4)
-                .flat_map(|r| (0..w4).map(move |c| v[(pos.r + r) * self.mi_cols + pos.c + c]))
-                .collect::<Vec<u8>>()
+                .flat_map(|r| {
+                    (0..w4).map(move |c| {
+                        let at = (pos.r + r) * self.sh.mi_cols + pos.c + c;
+                        self.lc.mi_at(self.sh, at)
+                    })
+                })
+                .collect::<Vec<(u8, u8, u8)>>()
         };
         SavedSbState {
             recon: [save_recon(0, w, h), save_recon(1, w / 2, h / 2), save_recon(2, w / 2, h / 2)],
-            flags: self.sb_flags,
-            joints: mi(&self.mi_joints),
-            ymodes: mi(&self.mi_ymodes),
-            uvmodes: mi(&self.mi_uvmodes),
+            flags: self.lc.flags,
+            mi: save_mi(),
+            mi_at0: (pos.r, pos.c, w4, h4),
+        }
+    }
+
+    /// (patch width, patch x, patch y) of a plane's SB region.
+    fn patch_geom(plane: usize, sb_x: usize, sb_y: usize) -> (usize, usize, usize) {
+        if plane == 0 {
+            (64, sb_x, sb_y)
+        } else {
+            (32, sb_x / 2, sb_y / 2)
         }
     }
 
     fn restore_sb_state(&mut self, pos: Pos, saved: SavedSbState) {
         let (w, h) = (pos.size.width(), pos.size.height());
-        let h4 = pos.size.h4();
-        let w4 = pos.size.w4();
-        let SavedSbState { recon, flags, joints, ymodes, uvmodes } = saved;
-        let r0 = recon[0].as_slice();
-        let r1 = recon[1].as_slice();
-        let r2 = recon[2].as_slice();
+        let SavedSbState { recon, flags, mi, mi_at0 } = saved;
+        let (pr, pc, w4, _h4) = mi_at0;
         let mut restore_recon = |plane: usize, pw: usize, ph: usize, data: &[u16]| {
             let (x, y) = sample_origin(pos, plane);
-            let p = &mut self.recon[plane];
+            let (sw, sb_x, sb_y) = Self::patch_geom(plane, self.lc.sb_x, self.lc.sb_y);
+            let p = &mut self.lc.recon[plane];
             for j in 0..ph {
                 for i in 0..pw {
-                    p.data[(y + j) * p.stride + x + i] = data[j * pw + i];
+                    p[(y + j - sb_y) * sw + (x + i - sb_x)] = data[j * pw + i];
                 }
             }
         };
-        restore_recon(0, w, h, r0);
-        restore_recon(1, w / 2, h / 2, r1);
-        restore_recon(2, w / 2, h / 2, r2);
-        self.sb_flags = flags;
-        let restore_mi = |v: &mut [u8], data: &[u8]| {
-            for r in 0..h4 {
-                for c in 0..w4 {
-                    v[(pos.r + r) * self.mi_cols + pos.c + c] = data[r * w4 + c];
-                }
-            }
-        };
-        restore_mi(&mut self.mi_joints, &joints);
-        restore_mi(&mut self.mi_ymodes, &ymodes);
-        restore_mi(&mut self.mi_uvmodes, &uvmodes);
+        restore_recon(0, w, h, &recon[0]);
+        restore_recon(1, w / 2, h / 2, &recon[1]);
+        restore_recon(2, w / 2, h / 2, &recon[2]);
+        self.lc.flags = flags;
+        for (k, entry) in mi.into_iter().enumerate() {
+            let r = pr + k / w4;
+            let c = pc + k % w4;
+            self.lc.mi.insert(r * self.sh.mi_cols + c, entry);
+        }
     }
 
-    /// Commits a chosen leaf: its reconstruction, decoded flags and modes become the
-    /// state later blocks predict from, exactly as the decoder reconstructs them.
+    /// Commits a chosen leaf into the superblock-local patch: its reconstruction, decoded
+    /// flags and modes become the state later blocks of this superblock predict from.
     fn commit_leaf(&mut self, leaf: &Leaf) {
         let pos = leaf.pos;
         let (w, h) = (pos.size.width(), pos.size.height());
@@ -1060,23 +1218,22 @@ impl BlockEncoder<'_> {
         let joint = joint_of(leaf.y.ymode);
         for r in pos.r..pos.r + h4 {
             for c in pos.c..pos.c + w4 {
-                let at = r * self.mi_cols + c;
-                self.mi_joints[at] = joint;
-                self.mi_ymodes[at] = leaf.y.ymode.mode;
-                self.mi_uvmodes[at] = leaf.uvmode;
+                let at = r * self.sh.mi_cols + c;
+                self.lc.mi.insert(at, (joint, leaf.y.ymode.mode, leaf.uvmode));
             }
         }
         for (plane, cand, pw, ph) in
             [(0usize, &leaf.y, w, h), (1, &leaf.u, w / 2, h / 2), (2, &leaf.v, w / 2, h / 2)]
         {
             let (x, y) = sample_origin(pos, plane);
-            let recon = &mut self.recon[plane];
+            let (sw, sb_x, sb_y) = Self::patch_geom(plane, self.lc.sb_x, self.lc.sb_y);
+            let p = &mut self.lc.recon[plane];
             for j in 0..ph {
                 for i in 0..pw {
-                    recon.data[(y + j) * recon.stride + x + i] = cand.recon[j * pw + i];
+                    p[(y + j - sb_y) * sw + (x + i - sb_x)] = cand.recon[j * pw + i];
                 }
             }
-            self.sb_flags[plane] = cand.flags;
+            self.lc.flags[plane] = cand.flags;
         }
     }
 
@@ -1144,7 +1301,7 @@ impl BlockEncoder<'_> {
     /// Emits a node in the order the parser reads: partition symbols, then either the
     /// four sub-blocks or the block itself (modes, then coefficients).
     fn emit(
-        &self,
+        sh: &Shared,
         out: &mut Chooser,
         node: &Node,
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -1158,13 +1315,13 @@ impl BlockEncoder<'_> {
                 out.sym(1); // do_split
                 out.sym(1); // rect_type: 1 -> VERT
                 for k in 0..2 {
-                    self.emit(out, &node.kids[half * 2 + k])?;
+                    Self::emit(sh, out, &node.kids[half * 2 + k])?;
                 }
             }
         } else {
             out.sym(0); // do_split: no
             let leaf = node.leaf.as_ref().expect("a leaf");
-            self.emit_leaf(out, leaf)?;
+            Self::emit_leaf(sh, out, leaf)?;
         }
         Ok(())
     }
@@ -1172,7 +1329,7 @@ impl BlockEncoder<'_> {
     /// Emits one leaf block's symbols. The reconstruction and the neighbor mode
     /// contexts were already committed when the leaf was chosen (see `commit_leaf`).
     fn emit_leaf(
-        &self,
+        sh: &Shared,
         out: &mut Chooser,
         leaf: &Leaf,
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -1184,8 +1341,8 @@ impl BlockEncoder<'_> {
         let joint = joint_of(leaf.y.ymode);
         // joint_modes(): the blocks at (r + h4 - 1, c - 1) and (r - 1, c + w4 - 1).
         let neighbors = [
-            if pos.c > 0 { self.mi_joints[(pos.r + h4 - 1) * self.mi_cols + pos.c - 1] } else { 0 },
-            if pos.r > 0 { self.mi_joints[(pos.r - 1) * self.mi_cols + pos.c + w4 - 1] } else { 0 },
+            if pos.c > 0 { sh.mi_joints[(pos.r + h4 - 1) * sh.mi_cols + pos.c - 1] } else { 0 },
+            if pos.r > 0 { sh.mi_joints[(pos.r - 1) * sh.mi_cols + pos.c + w4 - 1] } else { 0 },
         ];
         let index = av2_bitstream::y_mode_index_of(joint, pos.size, neighbors)
             .expect("every joint mode has an index");
@@ -1218,7 +1375,7 @@ impl BlockEncoder<'_> {
             out.sym(0); // tx_do_partition: no
         }
         // The coefficients: per luma transform block in Z order, then U, then V.
-        let bit_depth = if self.seq.bit_depth == 8 { 8 } else { 10 };
+        let bit_depth = if sh.seq.bit_depth == 8 { 8 } else { 10 };
         let txs = tx_blocks(w, h, leaf.y.tx_split);
         let mut at = 0;
         for &(ttx, _, _) in &txs {
@@ -1229,43 +1386,6 @@ impl BlockEncoder<'_> {
         tx_answers(out, 1, tx_size(w / 2, h / 2), &leaf.u.levels, bit_depth);
         tx_answers(out, 2, tx_size(w / 2, h / 2), &leaf.v.levels, bit_depth);
         Ok(())
-    }
-
-    /// Collects the chosen blocks of a tree, in emission order, for the GPU pass.
-    fn collect_gpu_blocks(&mut self, node: &Node) {
-        if node.split {
-            for kid in &node.kids {
-                self.collect_gpu_blocks(kid);
-            }
-            return;
-        }
-        let leaf = node.leaf.as_ref().expect("a leaf");
-        let (w, h) = (leaf.pos.size.width(), leaf.pos.size.height());
-        for (plane, cand, bw, bh) in
-            [(0usize, &leaf.y, w, h), (1, &leaf.u, w / 2, h / 2), (2, &leaf.v, w / 2, h / 2)]
-        {
-            // One GPU block per transform block, in emission (Z) order.
-            let txs = tx_blocks(bw, bh, cand.tx_split && plane == 0);
-            let mut at = 0;
-            for &(ttx, _, _) in &txs {
-                let (tw, th) = ttx.dims();
-                let n = ttx.coded_dims().0 * ttx.coded_dims().1;
-                let quant = Quant::of(self.header, plane, tw, th);
-                let log2_n = (tw.min(32) as u32).ilog2();
-                let src = self.residuals.len() as u32;
-                self.residuals.extend_from_slice(&cand.residual[at..at + n]);
-                self.gpu_blocks.push(av2_gpu::ForwardBlock {
-                    src,
-                    dst: self.dst as u32,
-                    q: quant.q,
-                    shift: quant.shift,
-                    cap: quant.cap,
-                    log2_n,
-                });
-                self.dst += av2_gpu::coded(log2_n);
-                at += n;
-            }
-        }
     }
 
     /// Copies the GPU levels back into the tree's candidates, in emission order.
@@ -1292,10 +1412,10 @@ impl BlockEncoder<'_> {
             (pos.size.width() / 2, pos.size.height() / 2)
         };
         let (x, y) = sample_origin(pos, plane);
-        let flags = self.sb_flags[plane];
+        let flags = self.lc.flags[plane];
         let pred = self.predict_tx(pos, plane, x, y, w, h, 0, 0, ym, scratch, &flags);
-        let orig = [self.frame.y, self.frame.u, self.frame.v][plane];
-        let stride = if plane == 0 { self.frame.width } else { self.frame.width / 2 };
+        let orig = [self.sh.frame.y, self.sh.frame.u, self.sh.frame.v][plane];
+        let stride = if plane == 0 { self.sh.frame.width } else { self.sh.frame.width / 2 };
         let mut err = 0i64;
         for j in 0..h {
             for i in 0..w {
@@ -1324,9 +1444,9 @@ impl BlockEncoder<'_> {
         let (x, y) = sample_origin(pos, plane);
         let mut scratch = self.make_scratch(plane, x, y, w, h);
         let txs = tx_blocks(w, h, tx_split && plane == 0);
-        let mut flags = self.sb_flags[plane];
-        let orig = [self.frame.y, self.frame.u, self.frame.v][plane];
-        let stride = if plane == 0 { self.frame.width } else { self.frame.width / 2 };
+        let mut flags = self.lc.flags[plane];
+        let orig = [self.sh.frame.y, self.sh.frame.u, self.sh.frame.v][plane];
+        let stride = if plane == 0 { self.sh.frame.width } else { self.sh.frame.width / 2 };
         let kind = TxKind::Lossy { row: Tx1d::Dct, col: Tx1d::Dct };
         let mut residual = Vec::new();
         let mut levels = Vec::new();
@@ -1337,11 +1457,11 @@ impl BlockEncoder<'_> {
             let (px, py) = (x + dx, y + dy);
             let pred = self.predict_tx(pos, plane, x, y, tw, th, dx, dy, ym, &mut scratch, &flags);
             let r = residual_of_tx_at(orig, stride, px, py, ttx, &pred);
-            let tquant = Quant::of(self.header, plane, tw, th);
+            let tquant = Quant::of(self.sh.header, plane, tw, th);
             let l = quantize_levels(&r, tquant, ttx);
             // Reconstruct the transform in the scratch tile, as the decoder will,
             // so the next transform's prediction sees it.
-            let dequant = dequantize(self.header, plane, tw, th, &l);
+            let dequant = dequantize(self.sh.header, plane, tw, th, &l);
             let (sx, sy) = (SCRATCH_OX + dx, SCRATCH_OY + dy);
             let pstride = scratch.stride;
             inverse_add(ttx, kind, 8, &dequant, scratch.block_mut(sx, sy), pstride);
@@ -1381,16 +1501,12 @@ impl BlockEncoder<'_> {
         let smooth = |m: u8| matches!(m, mode::SMOOTH | mode::SMOOTH_V | mode::SMOOTH_H);
         let (smooth_above, smooth_left) = if plane == 0 {
             (
-                pos.r > 0 && smooth(self.mi_ymodes[(pos.r - 1) * self.mi_cols + pos.c]),
-                pos.c > 0 && smooth(self.mi_ymodes[pos.r * self.mi_cols + pos.c - 1]),
+                pos.r > 0 && smooth(self.mi_ymode(pos.r - 1, pos.c)),
+                pos.c > 0 && smooth(self.mi_ymode(pos.r, pos.c - 1)),
             )
         } else {
             let (r, c) = (pos.r >> 1, pos.c >> 1);
-            let cols = self.mi_cols >> 1;
-            (
-                r > 0 && smooth(self.mi_uvmodes[(r - 1) * cols + c]),
-                c > 0 && smooth(self.mi_uvmodes[r * cols + c - 1]),
-            )
+            (r > 0 && smooth(self.mi_uvmode(r - 1, c)), c > 0 && smooth(self.mi_uvmode(r, c - 1)))
         };
         let (above_right, below_left) = tx_corners(flags, plane, x + dx, y + dy, w, h);
         let (sx, sy) = (SCRATCH_OX + dx, SCRATCH_OY + dy);
