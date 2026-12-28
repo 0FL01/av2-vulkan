@@ -61,9 +61,11 @@ stage. Keep all three exact; "bit-exact" is the bar, not approximate match.
 
 ## Shaders (edit this before touching a `.comp`)
 
-`crates/av2-gpu/build.rs` runs `glslangValidator -V --target-env vulkan1.3` when it is
-installed (or `$GLSLANG` points at it) and otherwise copies the checked-in `.spv`. So after
-editing any `shaders/*.comp` you must regenerate the checked-in SPIR-V and commit both:
+`crates/av2-gpu/build.rs` (and `crates/av2-player/build.rs`) run `glslangValidator -V
+--target-env vulkan1.3` when a compiler is installed (`$GLSLANG`, `glslangValidator`, or
+`glslang` — glslang 15+ merged the validator into the main binary) and otherwise copy the
+checked-in `.spv`. Without a compiler they warn only when a source is newer than its `.spv`.
+So after editing any `shaders/*.comp` you must regenerate the checked-in SPIR-V and commit both:
 
     cd crates/av2-gpu/shaders
     for s in *.comp; do glslangValidator -V --target-env vulkan1.3 $s -o ${s%.comp}.spv; done

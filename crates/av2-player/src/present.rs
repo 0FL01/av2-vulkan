@@ -389,9 +389,9 @@ impl Presenter {
             for view in self.views.drain(..) {
                 self.device.destroy_image_view(view, None);
             }
-            if self.swapchain != vk::SwapchainKHR::null() {
-                self.swapchain_loader.destroy_swapchain(self.swapchain, None);
-            }
+            // The old swapchain must stay alive until the new one is created with it
+            // as old_swapchain.
+            let old = self.swapchain;
             let capabilities = self
                 .surface_loader
                 .get_physical_device_surface_capabilities(self.physical, self.surface)
@@ -427,7 +427,6 @@ impl Presenter {
             if capabilities.max_image_count > 0 {
                 count = count.min(capabilities.max_image_count);
             }
-            let old = self.swapchain;
             let info = vk::SwapchainCreateInfoKHR::default()
                 .surface(self.surface)
                 .min_image_count(count)
@@ -446,6 +445,9 @@ impl Presenter {
                 .swapchain_loader
                 .create_swapchain(&info, None)
                 .map_err(|e| format!("{e:?}"))?;
+            if old != vk::SwapchainKHR::null() {
+                self.swapchain_loader.destroy_swapchain(old, None);
+            }
             self.swapchain = swapchain;
             self.extent = extent;
             let images = self
