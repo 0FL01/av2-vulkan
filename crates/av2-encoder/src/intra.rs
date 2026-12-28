@@ -623,18 +623,25 @@ fn eval_inter_leaf(
     };
     let mut pred_y = pred_at(mv8);
     let mut best_err = sse(cur.y, width, bx, by, w, h, &pred_y);
-    // Half-pel refinement: a 3x3 grid first, then the +/-1 pel points around the best
-    // only if they improve it (smaller blocks skip the second stage).
-    for d0 in [-4i32, 0, 4] {
-        for d1 in [-4i32, 0, 4] {
-            let cand = [mv8[0] + d0, mv8[1] + d1];
-            let pred = pred_at(cand);
-            let err = sse(cur.y, width, bx, by, w, h, &pred);
-            if err < best_err {
-                best_err = err;
-                pred_y = pred;
-                mv8 = cand;
+    // Half-pel refinement: a 3x3 grid around the best point, repeated until it stops
+    // improving (at most 3 passes), then the +/-1 pel points around the best for 64x64+.
+    for _ in 0..3 {
+        let mut improved = false;
+        for d0 in [-4i32, 0, 4] {
+            for d1 in [-4i32, 0, 4] {
+                let cand = [mv8[0] + d0, mv8[1] + d1];
+                let pred = pred_at(cand);
+                let err = sse(cur.y, width, bx, by, w, h, &pred);
+                if err < best_err {
+                    best_err = err;
+                    pred_y = pred;
+                    mv8 = cand;
+                    improved = true;
+                }
             }
+        }
+        if !improved {
+            break;
         }
     }
     if w >= 64 {
