@@ -12,8 +12,9 @@ are inter frames with integer + half-pel motion estimation against the previous
   device (`ForwardPass` / `MotionPass` in `crates/av2-gpu`). Key-frame streams are
   bit-identical either way; inter streams use the GPU's MVs, which may differ from
   the CPU's — both decode identically under `av2dec` and AVM's `avmdec`.
-- `AV2_ENC_THREADS=<n>` — threads for inter motion estimation (default: available
-  parallelism). The encoded stream does not depend on it.
+- `AV2_ENC_THREADS=<n>` — threads for the RDO (default: available parallelism). The
+  encoded stream does not depend on it.
+- `AV2_INTER_SPLIT=0` — disable the inter partition search (faster, coarser).
 
 Frame sizes must be multiples of 64 (the superblock size used).
 
