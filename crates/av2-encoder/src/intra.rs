@@ -642,25 +642,38 @@ const NON_DIR_Y: [u8; 5] = [mode::DC, mode::SMOOTH, mode::SMOOTH_V, mode::SMOOTH
 const DIR_Y: [u8; 8] =
     [mode::D45, mode::D67, mode::V, mode::D113, mode::D135, mode::D157, mode::H, mode::D203];
 
-/// The luma modes searched: the non-directional ones, then V, H, D45, D135 at a few angles.
-const Y_MODES: [YMode; 17] = [
+/// The luma modes searched: the non-directional ones, then every directional mode at a
+/// few angles.
+const Y_MODES: [YMode; 29] = [
     YMode { mode: mode::DC, angle: 0 },
     YMode { mode: mode::SMOOTH, angle: 0 },
     YMode { mode: mode::SMOOTH_V, angle: 0 },
     YMode { mode: mode::SMOOTH_H, angle: 0 },
     YMode { mode: mode::PAETH, angle: 0 },
-    YMode { mode: mode::V, angle: -1 },
-    YMode { mode: mode::V, angle: 0 },
-    YMode { mode: mode::V, angle: 1 },
-    YMode { mode: mode::H, angle: -1 },
-    YMode { mode: mode::H, angle: 0 },
-    YMode { mode: mode::H, angle: 1 },
     YMode { mode: mode::D45, angle: -1 },
     YMode { mode: mode::D45, angle: 0 },
     YMode { mode: mode::D45, angle: 1 },
+    YMode { mode: mode::D67, angle: -1 },
+    YMode { mode: mode::D67, angle: 0 },
+    YMode { mode: mode::D67, angle: 1 },
+    YMode { mode: mode::V, angle: -1 },
+    YMode { mode: mode::V, angle: 0 },
+    YMode { mode: mode::V, angle: 1 },
+    YMode { mode: mode::D113, angle: -1 },
+    YMode { mode: mode::D113, angle: 0 },
+    YMode { mode: mode::D113, angle: 1 },
     YMode { mode: mode::D135, angle: -1 },
     YMode { mode: mode::D135, angle: 0 },
     YMode { mode: mode::D135, angle: 1 },
+    YMode { mode: mode::D157, angle: -1 },
+    YMode { mode: mode::D157, angle: 0 },
+    YMode { mode: mode::D157, angle: 1 },
+    YMode { mode: mode::H, angle: -1 },
+    YMode { mode: mode::H, angle: 0 },
+    YMode { mode: mode::H, angle: 1 },
+    YMode { mode: mode::D203, angle: -1 },
+    YMode { mode: mode::D203, angle: 0 },
+    YMode { mode: mode::D203, angle: 1 },
 ];
 
 /// The modes searched for chroma (non-directional; a directional luma mode shifts the
@@ -694,13 +707,14 @@ fn tx_size(w: usize, h: usize) -> TxSize {
 }
 
 /// The transform blocks of a luma block: one with the block's max tx size, or four when
-/// `tx_split` is set (64x64 blocks only). Each entry is the tx size and the block offset in
-/// samples, in Z order (the order the parser reads them).
+/// `tx_split` is set (square blocks of 32x32 and up). Each entry is the tx size and the
+/// block offset in samples, in Z order (the order the parser reads them).
 fn tx_blocks(w: usize, h: usize, tx_split: bool) -> Vec<(TxSize, usize, usize)> {
-    if tx_split && (w, h) == (64, 64) {
-        [(0, 0), (0, 32), (32, 0), (32, 32)]
+    if tx_split && w == h && w >= 32 {
+        let half = w / 2;
+        [(0, 0), (0, half), (half, 0), (half, half)]
             .into_iter()
-            .map(|(dy, dx)| (tx_size(32, 32), dx, dy))
+            .map(|(dy, dx)| (tx_size(half, half), dx, dy))
             .collect()
     } else {
         vec![(tx_size(w, h), 0, 0)]
@@ -776,28 +790,32 @@ pub fn frame_chooser_with(
         seq,
         header,
         recon: [Plane::new(w, h), Plane::new(w / 2, h / 2), Plane::new(w / 2, h / 2)],
+        scratch: [Plane::new(w, 66), Plane::new(w / 2, 34), Plane::new(w / 2, 34)],
+        row_base: 0,
         forward,
         mi_joints: vec![0; mi_rows * mi_cols],
         mi_ymodes: vec![0; mi_rows * mi_cols],
+        mi_uvmodes: vec![0; mi_rows * mi_cols],
         mi_cols,
+        sb_flags: Default::default(),
         residuals: Vec::new(),
         gpu_blocks: Vec::new(),
         levels: Vec::new(),
         dst: 0,
     };
     for row in (0..mi_rows).step_by(16) {
-        // Choose the whole superblock row first, so that the GPU forward pass runs in
-        // one dispatch per row instead of one per superblock. The superblocks of a row
-        // are independent (choose only reads the reconstruction of earlier rows), so
-        // they are searched on several threads; the stream is identical either way.
+        // Choose the superblocks of the row in raster order, each committing its
+        // reconstruction before the next is predicted from it (as the decoder does).
+        // The GPU forward pass still runs in one dispatch per row.
+        encoder.row_base = row * 4;
+        encoder.fill_scratch();
         let ncols = mi_cols / 16;
-        let chosen = par_map(ncols, |i| {
-            let root = Pos { r: row, c: i * 16, size: av2_bitstream::BlockSize::B64X64 };
-            encoder.choose(root)
-        });
         let mut trees: Vec<Node> = Vec::with_capacity(ncols);
-        for tree in chosen {
-            trees.push(tree.map_err(|e| -> Box<dyn std::error::Error> { e })?);
+        for col in (0..mi_cols).step_by(16) {
+            encoder.sb_flags = Default::default();
+            let root = Pos { r: row, c: col, size: av2_bitstream::BlockSize::B64X64 };
+            let tree = encoder.choose(root).map_err(|e| -> Box<dyn std::error::Error> { e })?;
+            trees.push(tree);
         }
         if encoder.forward.is_some() {
             encoder.gpu_blocks.clear();
@@ -856,16 +874,33 @@ impl Quant {
 #[derive(Clone)]
 struct Cand {
     ymode: YMode,
-    /// Predicted samples of the block, row by row.
-    pred: Vec<i32>,
-    /// Whether the luma transform is split into four (64x64 blocks only).
+    /// Whether the luma transform is split into four (square blocks of 32x32 and up).
     tx_split: bool,
     /// The residual of each transform block, concatenated in Z order.
     residual: Vec<i32>,
     /// The quantized levels of each transform block, concatenated in Z order.
     levels: Vec<i32>,
+    /// The reconstructed samples of the block, row by row, as the decoder computes them.
+    recon: Vec<u16>,
     /// The squared error of the reconstruction, for the search.
     error: i64,
+    /// The decoded flags of the superblock after this block's transforms (SB-local,
+    /// in 4x4 units of this plane; chroma uses the top-left 8x8).
+    flags: SbFlags,
+}
+
+/// Decoded flags of one superblock, in 4x4 units of the plane (luma 16x16, chroma 8x8).
+type SbFlags = [[bool; 16]; 16];
+
+/// The superblock-local state a partition split may overwrite, to roll back if the
+/// unsplit leaf wins instead.
+struct SavedSbState {
+    recon: [Vec<u16>; 3],
+    scratch: [Vec<u16>; 3],
+    flags: [SbFlags; 3],
+    joints: Vec<u8>,
+    ymodes: Vec<u8>,
+    uvmodes: Vec<u8>,
 }
 
 /// A chosen leaf block: the best luma candidate and the best chroma mode for U and V.
@@ -893,12 +928,21 @@ struct BlockEncoder<'a> {
     seq: &'a SequenceHeader,
     header: &'a FrameHeader,
     recon: [Plane; 3],
+    /// Working copy of the current superblock row (one row of superblocks plus the row
+    /// above, for the prediction edges), in tile coordinates: frame row `row_base` is at
+    /// tile row 1.
+    scratch: [Plane; 3],
+    /// Frame y of the current superblock row.
+    row_base: usize,
     /// The GPU forward transform pass, if the levels are recomputed on the GPU.
     forward: Option<&'a mut av2_gpu::ForwardPass>,
-    /// Chosen joint mode and luma mode per mi (4x4 unit), for neighbor contexts.
+    /// Chosen joint mode and luma/uv mode per mi (4x4 unit), for neighbor contexts.
     mi_joints: Vec<u8>,
     mi_ymodes: Vec<u8>,
+    mi_uvmodes: Vec<u8>,
     mi_cols: usize,
+    /// Decoded flags of the current superblock, per plane (see [`SbFlags`]).
+    sb_flags: [SbFlags; 3],
     // Scratch for the GPU pass.
     residuals: Vec<i32>,
     gpu_blocks: Vec<av2_gpu::ForwardBlock>,
@@ -908,9 +952,85 @@ struct BlockEncoder<'a> {
 }
 
 impl BlockEncoder<'_> {
+    /// Copies the current superblock row (and the row above, for the prediction edges)
+    /// from `recon` into the row-sized `scratch` tiles.
+    fn fill_scratch(&mut self) {
+        let (w, h) = (self.frame.width, self.frame.height);
+        let rb = self.row_base;
+        for plane in 0..3 {
+            let (pw, ph) = if plane == 0 { (w, h) } else { (w / 2, h / 2) };
+            let fy0 = if plane == 0 { rb } else { rb / 2 };
+            let th = if plane == 0 { 66 } else { 34 };
+            let scratch = &mut self.scratch[plane];
+            let recon = &self.recon[plane];
+            for ty in 0..th {
+                if ty == 0 && fy0 == 0 {
+                    continue; // no row above the frame
+                }
+                let fy = fy0 + ty - 1;
+                if fy < ph {
+                    scratch.data[ty * scratch.stride..ty * scratch.stride + pw]
+                        .copy_from_slice(&recon.data[fy * recon.stride..fy * recon.stride + pw]);
+                }
+            }
+        }
+    }
+
+    /// The tile y of a frame row of `plane` in `scratch` (the row of `row_base` is tile
+    /// row 1; chroma rows are half).
+    fn tile_y(&self, plane: usize, y: usize) -> usize {
+        if plane == 0 {
+            y - self.row_base + 1
+        } else {
+            y - self.row_base / 2 + 1
+        }
+    }
+
+    /// The tile coordinates of a block's origin in `plane`.
+    fn tile_origin(&self, pos: Pos, plane: usize) -> (usize, usize) {
+        if plane == 0 {
+            (pos.c * 4, self.tile_y(0, pos.r * 4))
+        } else {
+            (pos.c * 2, self.tile_y(plane, pos.r * 2))
+        }
+    }
+
+    /// Saves a block's region of the row scratch (per plane), to restore between
+    /// candidates. Tile coordinates.
+    fn save_region(&self, pos: Pos) -> [Vec<u16>; 3] {
+        let (w, h) = (pos.size.width(), pos.size.height());
+        let mut out = [Vec::new(), Vec::new(), Vec::new()];
+        for plane in 0..3 {
+            let (pw, ph) = if plane == 0 { (w, h) } else { (w / 2, h / 2) };
+            let (x, y) = self.tile_origin(pos, plane);
+            let p = &self.scratch[plane];
+            out[plane] = (0..ph)
+                .flat_map(|j| (0..pw).map(move |i| p.data[(y + j) * p.stride + x + i]))
+                .collect();
+        }
+        out
+    }
+
+    /// Restores a region saved by [`Self::save_region`].
+    fn restore_region(&mut self, pos: Pos, saved: &[Vec<u16>; 3]) {
+        let (w, h) = (pos.size.width(), pos.size.height());
+        for plane in 0..3 {
+            let (pw, ph) = if plane == 0 { (w, h) } else { (w / 2, h / 2) };
+            let (x, y) = self.tile_origin(pos, plane);
+            let p = &mut self.scratch[plane];
+            let data = &saved[plane];
+            for j in 0..ph {
+                for i in 0..pw {
+                    p.data[(y + j) * p.stride + x + i] = data[j * pw + i];
+                }
+            }
+        }
+    }
+
     /// Chooses the partition of a node: NONE with the best modes, or SPLIT into four.
+    /// Commits the chosen leaf's reconstruction so later blocks predict from it.
     fn choose(
-        &self,
+        &mut self,
         pos: Pos,
     ) -> std::result::Result<Node, Box<dyn std::error::Error + Send + Sync>> {
         let leaf = self.eval_leaf(pos)?;
@@ -919,6 +1039,9 @@ impl BlockEncoder<'_> {
         // SPLIT is tried down to 16x16 blocks.
         let (w, h) = (pos.size.width(), pos.size.height());
         if w > 16 && h > 16 {
+            // Save the superblock-local state, to roll back if the unsplit leaf wins
+            // (the kids commit their reconstruction as they are chosen).
+            let saved = self.save_sb_state(pos);
             let sub = (0..av2_bitstream::BlockSize::COUNT as u8)
                 .filter_map(av2_bitstream::BlockSize::from_index)
                 .find(|s| s.width() == w / 2 && s.height() == h / 2)
@@ -940,35 +1063,142 @@ impl BlockEncoder<'_> {
                     );
                 }
                 best = Node { pos, split: true, leaf: None, kids, error: err };
+            } else {
+                self.restore_sb_state(pos, saved);
             }
         }
+        if !best.split {
+            self.commit_leaf(best.leaf.as_ref().expect("a leaf"));
+        }
         Ok(best)
+    }
+
+    /// The superblock-local state a split may overwrite: the reconstruction, the
+    /// decoded flags and the chosen modes of the block's mi units.
+    fn save_sb_state(&self, pos: Pos) -> SavedSbState {
+        let (w, h) = (pos.size.width(), pos.size.height());
+        let h4 = pos.size.h4();
+        let w4 = pos.size.w4();
+        let save_recon = |plane: usize, pw: usize, ph: usize| {
+            let (x, y) = sample_origin(pos, plane);
+            let p = &self.recon[plane];
+            (0..ph)
+                .flat_map(|j| (0..pw).map(move |i| p.data[(y + j) * p.stride + x + i]))
+                .collect::<Vec<u16>>()
+        };
+        let mi = |v: &[u8]| {
+            (0..h4)
+                .flat_map(|r| (0..w4).map(move |c| v[(pos.r + r) * self.mi_cols + pos.c + c]))
+                .collect::<Vec<u8>>()
+        };
+        SavedSbState {
+            recon: [save_recon(0, w, h), save_recon(1, w / 2, h / 2), save_recon(2, w / 2, h / 2)],
+            scratch: self.save_region(pos),
+            flags: self.sb_flags,
+            joints: mi(&self.mi_joints),
+            ymodes: mi(&self.mi_ymodes),
+            uvmodes: mi(&self.mi_uvmodes),
+        }
+    }
+
+    fn restore_sb_state(&mut self, pos: Pos, saved: SavedSbState) {
+        let (w, h) = (pos.size.width(), pos.size.height());
+        let h4 = pos.size.h4();
+        let w4 = pos.size.w4();
+        let SavedSbState { recon, scratch, flags, joints, ymodes, uvmodes } = saved;
+        self.restore_region(pos, &scratch);
+        let r0 = recon[0].as_slice();
+        let r1 = recon[1].as_slice();
+        let r2 = recon[2].as_slice();
+        let mut restore_recon = |plane: usize, pw: usize, ph: usize, data: &[u16]| {
+            let (x, y) = sample_origin(pos, plane);
+            let p = &mut self.recon[plane];
+            for j in 0..ph {
+                for i in 0..pw {
+                    p.data[(y + j) * p.stride + x + i] = data[j * pw + i];
+                }
+            }
+        };
+        restore_recon(0, w, h, r0);
+        restore_recon(1, w / 2, h / 2, r1);
+        restore_recon(2, w / 2, h / 2, r2);
+        self.sb_flags = flags;
+        let restore_mi = |v: &mut [u8], data: &[u8]| {
+            for r in 0..h4 {
+                for c in 0..w4 {
+                    v[(pos.r + r) * self.mi_cols + pos.c + c] = data[r * w4 + c];
+                }
+            }
+        };
+        restore_mi(&mut self.mi_joints, &joints);
+        restore_mi(&mut self.mi_ymodes, &ymodes);
+        restore_mi(&mut self.mi_uvmodes, &uvmodes);
+    }
+
+    /// Commits a chosen leaf: its reconstruction, decoded flags and modes become the
+    /// state later blocks predict from, exactly as the decoder reconstructs them.
+    fn commit_leaf(&mut self, leaf: &Leaf) {
+        let pos = leaf.pos;
+        let (w, h) = (pos.size.width(), pos.size.height());
+        let h4 = pos.size.h4();
+        let w4 = pos.size.w4();
+        let joint = joint_of(leaf.y.ymode);
+        for r in pos.r..pos.r + h4 {
+            for c in pos.c..pos.c + w4 {
+                let at = r * self.mi_cols + c;
+                self.mi_joints[at] = joint;
+                self.mi_ymodes[at] = leaf.y.ymode.mode;
+                self.mi_uvmodes[at] = leaf.uvmode;
+            }
+        }
+        for (plane, cand, pw, ph) in
+            [(0usize, &leaf.y, w, h), (1, &leaf.u, w / 2, h / 2), (2, &leaf.v, w / 2, h / 2)]
+        {
+            let (x, y) = sample_origin(pos, plane);
+            let recon = &mut self.recon[plane];
+            for j in 0..ph {
+                for i in 0..pw {
+                    recon.data[(y + j) * recon.stride + x + i] = cand.recon[j * pw + i];
+                }
+            }
+            let (sx, sy) = self.tile_origin(pos, plane);
+            let scratch = &mut self.scratch[plane];
+            for j in 0..ph {
+                for i in 0..pw {
+                    scratch.data[(sy + j) * scratch.stride + sx + i] = cand.recon[j * pw + i];
+                }
+            }
+            self.sb_flags[plane] = cand.flags;
+        }
     }
 
     /// Evaluates one leaf block: the best luma mode and chroma mode, with their levels
     /// computed on the CPU (the GPU recomputes them after the tree is chosen).
     fn eval_leaf(
-        &self,
+        &mut self,
         pos: Pos,
     ) -> std::result::Result<Leaf, Box<dyn std::error::Error + Send + Sync>> {
         let (w, h) = (pos.size.width(), pos.size.height());
-        let y_quant = Quant::of(self.header, 0, w, h);
-        let tx = tx_size(w, h);
-        // One scratch copy of the plane per leaf; the prediction of each candidate is
-        // written into it in turn.
-        let mut scratch = [self.recon[0].clone(), self.recon[1].clone(), self.recon[2].clone()];
+        // The row scratch holds the reconstruction so far; save the block's region of it
+        // so every candidate starts from the same state.
+        let saved = self.save_region(pos);
         // Rank the luma modes by the error of the prediction alone, then fully evaluate
         // only the best few.
-        let mut ranked: Vec<(i64, YMode)> =
-            Y_MODES.iter().map(|&ym| (self.pred_error(pos, 0, &mut scratch[0], ym), ym)).collect();
+        let mut ranked: Vec<(i64, YMode)> = Y_MODES
+            .iter()
+            .map(|&ym| {
+                self.restore_region(pos, &saved);
+                (self.pred_error(pos, 0, ym), ym)
+            })
+            .collect();
         ranked.sort_by_key(|&(err, _)| err);
-        // 64x64 blocks also try splitting the luma transform into four 32x32.
-        let tx_options: &[bool] = if (w, h) == (64, 64) { &[false, true] } else { &[false] };
+        // Square blocks of 32x32 and up also try splitting the luma transform into four.
+        let tx_options: &[bool] = if w == h && w >= 32 { &[false, true] } else { &[false] };
         let mut y: Option<Cand> = None;
         for &tx_split in tx_options {
             for &(_, ym) in ranked.iter().take(FULL_CANDIDATES) {
-                let cand =
-                    self.full_candidate(pos, 0, ym, y_quant, tx, &mut scratch[0], tx_split)?;
+                self.restore_region(pos, &saved);
+                let cand = self.full_candidate(pos, 0, ym, tx_split)?;
                 // A split costs two extra symbols, so it must really help.
                 let cost = if tx_split { TX_SPLIT_COST } else { 0 };
                 let best_cost =
@@ -980,13 +1210,13 @@ impl BlockEncoder<'_> {
         }
         let y = y.expect("at least one candidate");
         // The chroma mode is shared by U and V of this block.
-        let uv_quant = Quant::of(self.header, 1, w / 2, h / 2);
-        let uv_tx = tx_size(w / 2, h / 2);
         let mut uv: Option<(u8, Cand, Cand)> = None;
         for &uvmode in &UV_MODES {
             let ym = YMode { mode: uvmode, angle: 0 };
-            let u = self.full_candidate(pos, 1, ym, uv_quant, uv_tx, &mut scratch[1], false)?;
-            let v = self.full_candidate(pos, 2, ym, uv_quant, uv_tx, &mut scratch[2], false)?;
+            self.restore_region(pos, &saved);
+            let u = self.full_candidate(pos, 1, ym, false)?;
+            self.restore_region(pos, &saved);
+            let v = self.full_candidate(pos, 2, ym, false)?;
             let err = u.error + v.error;
             if uv.as_ref().is_none_or(|(_, bu, bv)| err < bu.error + bv.error) {
                 uv = Some((uvmode, u, v));
@@ -999,7 +1229,7 @@ impl BlockEncoder<'_> {
     /// Emits a node in the order the parser reads: partition symbols, then either the
     /// four sub-blocks or the block itself (modes, then coefficients).
     fn emit(
-        &mut self,
+        &self,
         out: &mut Chooser,
         node: &Node,
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -1024,9 +1254,10 @@ impl BlockEncoder<'_> {
         Ok(())
     }
 
-    /// Emits one leaf block and reconstructs it in `recon` as the decoder will.
+    /// Emits one leaf block's symbols. The reconstruction and the neighbor mode
+    /// contexts were already committed when the leaf was chosen (see `commit_leaf`).
     fn emit_leaf(
-        &mut self,
+        &self,
         out: &mut Chooser,
         leaf: &Leaf,
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -1055,13 +1286,6 @@ impl BlockEncoder<'_> {
             out.sym(1 + (index - 13) / 16);
             out.literal(4, ((index - 13) % 16) as u32);
         }
-        // Record the choice for the neighbors of later blocks.
-        for r in pos.r..pos.r + h4 {
-            for c in pos.c..pos.c + w4 {
-                self.mi_joints[r * self.mi_cols + c] = joint;
-                self.mi_ymodes[r * self.mi_cols + c] = leaf.y.ymode.mode;
-            }
-        }
         // The uv mode symbol; a directional luma mode comes first in its list.
         let uvi = av2_bitstream::uv_mode_index_of(leaf.uvmode, leaf.y.ymode.mode)
             .expect("in the uv list");
@@ -1071,7 +1295,7 @@ impl BlockEncoder<'_> {
             out.sym(7);
             out.literal(3, (uvi - 7) as u32);
         }
-        // The transform partition of the luma block: no split, or four 32x32 at 64x64.
+        // The transform partition of the luma block: no split, or four at 64x64/32x32.
         if leaf.y.tx_split {
             out.sym(1); // tx_do_partition
             out.sym(0); // tx_partition_type: split into four
@@ -1089,10 +1313,6 @@ impl BlockEncoder<'_> {
         }
         tx_answers(out, 1, tx_size(w / 2, h / 2), &leaf.u.levels, bit_depth);
         tx_answers(out, 2, tx_size(w / 2, h / 2), &leaf.v.levels, bit_depth);
-        // Reconstruct as the decoder will.
-        self.reconstruct(pos, 0, w, h, &leaf.y);
-        self.reconstruct(pos, 1, w / 2, h / 2, &leaf.u);
-        self.reconstruct(pos, 2, w / 2, h / 2, &leaf.v);
         Ok(())
     }
 
@@ -1150,16 +1370,17 @@ impl BlockEncoder<'_> {
     }
 
     /// The squared error of a prediction alone, without the transform: ranks the modes.
-    fn pred_error(&self, pos: Pos, plane: usize, scratch: &mut Plane, ym: YMode) -> i64 {
+    fn pred_error(&mut self, pos: Pos, plane: usize, ym: YMode) -> i64 {
         let (w, h) = if plane == 0 {
             (pos.size.width(), pos.size.height())
         } else {
             (pos.size.width() / 2, pos.size.height() / 2)
         };
-        let pred = self.predict_block(pos, plane, w, h, ym, scratch);
+        let (x, y) = sample_origin(pos, plane);
+        let flags = self.sb_flags[plane];
+        let pred = self.predict_tx(pos, plane, x, y, w, h, 0, 0, ym, &flags);
         let orig = [self.frame.y, self.frame.u, self.frame.v][plane];
         let stride = if plane == 0 { self.frame.width } else { self.frame.width / 2 };
-        let (x, y) = sample_origin(pos, plane);
         let mut err = 0i64;
         for j in 0..h {
             for i in 0..w {
@@ -1170,17 +1391,14 @@ impl BlockEncoder<'_> {
         err
     }
 
-    /// One fully evaluated candidate: prediction, residual, levels, reconstruction error.
-    /// The luma transform may be split (`tx_split`); chroma never is.
-    #[allow(clippy::too_many_arguments)]
+    /// One fully evaluated candidate: per-transform prediction, residual, levels,
+    /// reconstruction and error, exactly as the decoder computes them. The luma
+    /// transform may be split (`tx_split`); chroma never is.
     fn full_candidate(
-        &self,
+        &mut self,
         pos: Pos,
         plane: usize,
         ym: YMode,
-        quant: Quant,
-        tx: TxSize,
-        scratch: &mut Plane,
         tx_split: bool,
     ) -> std::result::Result<Cand, Box<dyn std::error::Error + Send + Sync>> {
         let (w, h) = if plane == 0 {
@@ -1188,35 +1406,62 @@ impl BlockEncoder<'_> {
         } else {
             (pos.size.width() / 2, pos.size.height() / 2)
         };
-        let pred = self.predict_block(pos, plane, w, h, ym, scratch);
+        let (x, y) = sample_origin(pos, plane);
         let txs = tx_blocks(w, h, tx_split && plane == 0);
+        let mut flags = self.sb_flags[plane];
+        let orig = [self.frame.y, self.frame.u, self.frame.v][plane];
+        let stride = if plane == 0 { self.frame.width } else { self.frame.width / 2 };
+        let kind = TxKind::Lossy { row: Tx1d::Dct, col: Tx1d::Dct };
         let mut residual = Vec::new();
         let mut levels = Vec::new();
-        let mut error = 0;
+        let mut recon = vec![0u16; w * h];
+        let mut error = 0i64;
         for &(ttx, dx, dy) in &txs {
-            let r = self.residual_of_tx(pos, plane, w, h, &pred, ttx, dx, dy);
-            let tquant = Quant::of(self.header, plane, ttx.dims().0, ttx.dims().1);
+            let (tw, th) = ttx.dims();
+            let (px, py) = (x + dx, y + dy);
+            let pred = self.predict_tx(pos, plane, px, py, tw, th, dx, dy, ym, &flags);
+            let r = residual_of_tx_at(orig, stride, px, py, ttx, &pred);
+            let tquant = Quant::of(self.header, plane, tw, th);
             let l = quantize_levels(&r, tquant, ttx);
-            error += self.error_tx(pos, plane, w, h, ttx, dx, dy, &pred, &l);
+            // Reconstruct the transform in the scratch tile, as the decoder will,
+            // so the next transform's prediction sees it.
+            let dequant = dequantize(self.header, plane, tw, th, &l);
+            let (sx, sy) = (px, self.tile_y(plane, py));
+            let scratch = &mut self.scratch[plane];
+            let pstride = scratch.stride;
+            inverse_add(ttx, kind, 8, &dequant, scratch.block_mut(sx, sy), pstride);
+            for j in 0..th {
+                for i in 0..tw {
+                    let rec = scratch.at(sx + i, sy + j);
+                    recon[(dy + j) * w + dx + i] = rec as u16;
+                    let d = i64::from(rec) - i64::from(orig[(py + j) * stride + px + i]);
+                    error += d * d;
+                }
+            }
+            mark_decoded(&mut flags, plane, px, py, tw, th);
             residual.extend_from_slice(&r);
             levels.extend_from_slice(&l);
         }
-        let _ = (quant, tx);
-        Ok(Cand { ymode: ym, pred, tx_split, residual, levels, error })
+        Ok(Cand { ymode: ym, tx_split, residual, levels, recon, error, flags })
     }
 
-    /// The prediction of one block for one mode, exactly as the decoder computes it.
-    /// The prediction is written into `scratch` (a copy of the plane), then read out.
-    fn predict_block(
-        &self,
+    /// The prediction of one transform block for one mode, exactly as the decoder
+    /// computes it: the site is the transform's own origin, with the decoded corners and
+    /// neighbor smoothness of the current superblock state. Written into `scratch`.
+    #[allow(clippy::too_many_arguments)]
+    fn predict_tx(
+        &mut self,
         pos: Pos,
         plane: usize,
+        x: usize,
+        y: usize,
         w: usize,
         h: usize,
+        dx: usize,
+        dy: usize,
         ym: YMode,
-        scratch: &mut Plane,
+        flags: &SbFlags,
     ) -> Vec<i32> {
-        let (x, y) = sample_origin(pos, plane);
         let smooth = |m: u8| matches!(m, mode::SMOOTH | mode::SMOOTH_V | mode::SMOOTH_H);
         let (smooth_above, smooth_left) = if plane == 0 {
             (
@@ -1224,8 +1469,15 @@ impl BlockEncoder<'_> {
                 pos.c > 0 && smooth(self.mi_ymodes[pos.r * self.mi_cols + pos.c - 1]),
             )
         } else {
-            (false, false)
+            let (r, c) = (pos.r >> 1, pos.c >> 1);
+            let cols = self.mi_cols >> 1;
+            (
+                r > 0 && smooth(self.mi_uvmodes[(r - 1) * cols + c]),
+                c > 0 && smooth(self.mi_uvmodes[r * cols + c - 1]),
+            )
         };
+        let (above_right, below_left) = tx_corners(flags, plane, x, y, w, h);
+        let yt = self.tile_y(plane, y);
         let prediction = if mode::is_directional(ym.mode) {
             Prediction::Directional(Directional {
                 mode: ym.mode,
@@ -1233,7 +1485,7 @@ impl BlockEncoder<'_> {
                 luma: plane == 0,
                 mrl_index: 0,
                 mrl_sec: false,
-                superblock_boundary: plane == 0 && pos.r.is_multiple_of(16),
+                superblock_boundary: y & 63 == 0,
                 ibp: false,
                 edge_filter: false,
                 smooth_above,
@@ -1244,137 +1496,106 @@ impl BlockEncoder<'_> {
         };
         let site = Site {
             x,
-            y,
+            y: yt,
             w,
             h,
-            have_above: y > 0,
-            have_left: x > 0,
-            above_right: w,
-            below_left: h,
+            have_above: dy > 0 || y > 0,
+            have_left: dx > 0 || x > 0,
+            above_right,
+            below_left,
             bit_depth: 8,
         };
+        // The prediction is written into the scratch tile (the caller restores the
+        // region before the next candidate), then read out.
+        let scratch = &mut self.scratch[plane];
         intra::predict(scratch, &site, &prediction);
         let mut pred = vec![0i32; w * h];
         for j in 0..h {
             for i in 0..w {
-                pred[j * w + i] = scratch.at(x + i, y + j);
+                pred[j * w + i] = scratch.at(x + i, yt + j);
             }
         }
         pred
     }
+}
 
-    /// The residual of one transform block of a block, in coded order. A 64x64 transform
-    /// codes 32x32 coefficients, one per 2x2 group of samples; smaller transforms code
-    /// their samples directly.
-    #[allow(clippy::too_many_arguments)]
-    fn residual_of_tx(
-        &self,
-        pos: Pos,
-        plane: usize,
-        w: usize,
-        _h: usize,
-        pred: &[i32],
-        tx: TxSize,
-        dx: usize,
-        dy: usize,
-    ) -> Vec<i32> {
-        let orig = [self.frame.y, self.frame.u, self.frame.v][plane];
-        let stride = if plane == 0 { self.frame.width } else { self.frame.width / 2 };
-        let (x, y) = sample_origin(pos, plane);
-        let (tw, th) = tx.dims();
-        let sample = |sx: usize, sy: usize| i32::from(orig[sy * stride + sx]);
-        let at = |i: usize, j: usize| sample(x + dx + i, y + dy + j) - pred[(dy + j) * w + dx + i];
-        if (tw, th) == (64, 64) {
-            let mut residual = vec![0i32; 32 * 32];
-            for j in 0..32 {
-                for i in 0..32 {
-                    let r = |ddx: usize, ddy: usize| at(2 * i + ddx, 2 * j + ddy);
-                    residual[j * 32 + i] = (r(0, 0) + r(1, 0) + r(0, 1) + r(1, 1) + 2) / 4;
-                }
-            }
-            residual
-        } else {
-            (0..th).flat_map(|j| (0..tw).map(move |i| at(i, j))).collect()
-        }
-    }
-
-    /// The quantized levels of a residual on the CPU: forward DCT, then quantization.
-    #[allow(dead_code)] // Not called yet.
-    fn quantize(&self, residual: &[i32], quant: Quant, tx: TxSize) -> Vec<i32> {
-        let (cw, ch) = tx.coded_dims();
-        let coefs = forward_dct(cw, ch, residual);
-        let Quant { shift, q, cap } = quant;
-        coefs
-            .iter()
-            .map(|&c| {
-                (((i64::from(c) << shift) + i64::from(q) / 2) / i64::from(q))
-                    .clamp(-i64::from(cap), i64::from(cap)) as i32
+/// count_top_right_avail/count_bottom_left_avail of the parser, in samples: the decoded
+/// 4x4 units to the right of the row above / below the column left of the transform.
+fn tx_corners(
+    flags: &SbFlags,
+    plane: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+) -> (usize, usize) {
+    let units = if plane == 0 { 16 } else { 8 };
+    let fx = (x / 4) & (units - 1);
+    let fy = (y / 4) & (units - 1);
+    let (w4, h4) = (w / 4, h / 4);
+    let right = if fy == 0 {
+        0
+    } else {
+        (0..w4)
+            .take_while(|&i| {
+                flags.get(fy - 1).and_then(|r| r.get(fx + w4 + i)).copied().unwrap_or(false)
             })
-            .collect()
-    }
+            .count()
+    };
+    let below = if fx == 0 {
+        0
+    } else {
+        (0..h4)
+            .take_while(|&i| {
+                flags.get(fy + h4 + i).and_then(|r| r.get(fx - 1)).copied().unwrap_or(false)
+            })
+            .count()
+    };
+    (right * 4, below * 4)
+}
 
-    /// The squared error of one transform block's reconstruction against the original.
-    #[allow(clippy::too_many_arguments)]
-    fn error_tx(
-        &self,
-        pos: Pos,
-        plane: usize,
-        w: usize,
-        _h: usize,
-        tx: TxSize,
-        dx: usize,
-        dy: usize,
-        pred: &[i32],
-        levels: &[i32],
-    ) -> i64 {
-        let orig = [self.frame.y, self.frame.u, self.frame.v][plane];
-        let stride = if plane == 0 { self.frame.width } else { self.frame.width / 2 };
-        let (x, y) = sample_origin(pos, plane);
-        let (tw, th) = tx.dims();
-        let dequant = dequantize(self.header, plane, tw, th, levels);
-        let mut scratch = Plane::new(tw, th);
-        for j in 0..th {
-            for i in 0..tw {
-                scratch.data[j * scratch.stride + i] =
-                    pred[(dy + j) * w + dx + i].clamp(0, 255) as u16;
-            }
+/// Marks a transform's 4x4 units decoded in the superblock-local flags.
+fn mark_decoded(flags: &mut SbFlags, plane: usize, x: usize, y: usize, w: usize, h: usize) {
+    let units = if plane == 0 { 16 } else { 8 };
+    let fx = (x / 4) & (units - 1);
+    let fy = (y / 4) & (units - 1);
+    for j in 0..h / 4 {
+        for i in 0..w / 4 {
+            flags[fy + j][fx + i] = true;
         }
-        let kind = TxKind::Lossy { row: Tx1d::Dct, col: Tx1d::Dct };
-        let pstride = scratch.stride;
-        inverse_add(tx, kind, 8, &dequant, scratch.block_mut(0, 0), pstride);
-        let mut err = 0i64;
-        for j in 0..th {
-            for i in 0..tw {
-                let d = i64::from(scratch.at(i, j))
-                    - i64::from(orig[(y + dy + j) * stride + x + dx + i]);
-                err += d * d;
-            }
-        }
-        err
     }
+}
 
-    /// Reconstructs one chosen block in `recon` as the decoder will.
-    fn reconstruct(&mut self, pos: Pos, plane: usize, w: usize, h: usize, cand: &Cand) {
-        let (x, y) = sample_origin(pos, plane);
-        let txs = tx_blocks(w, h, cand.tx_split && plane == 0);
-        let plane_recon = &mut self.recon[plane];
-        for j in 0..h {
-            for i in 0..w {
-                let at = (y + j) * plane_recon.stride + x + i;
-                plane_recon.data[at] = cand.pred[j * w + i].clamp(0, 255) as u16;
-            }
-        }
-        let kind = TxKind::Lossy { row: Tx1d::Dct, col: Tx1d::Dct };
-        let stride = plane_recon.stride;
-        let mut at = 0;
-        for &(ttx, dx, dy) in &txs {
-            let (tw, th) = ttx.dims();
-            let n = ttx.coded_dims().0 * ttx.coded_dims().1;
-            let dequant = dequantize(self.header, plane, tw, th, &cand.levels[at..at + n]);
-            inverse_add(ttx, kind, 8, &dequant, plane_recon.block_mut(x + dx, y + dy), stride);
-            at += n;
-        }
-    }
+/// The residual of one transform block in coded order: a transform larger than 32 codes
+/// one coefficient per fx x fy group of samples (2x2 for 64x64).
+fn residual_of_tx_at(
+    orig: &[u8],
+    stride: usize,
+    px: usize,
+    py: usize,
+    tx: TxSize,
+    pred: &[i32],
+) -> Vec<i32> {
+    let (tw, th) = tx.dims();
+    let (cw, ch) = tx.coded_dims();
+    let (fx, fy) = (tw / cw, th / ch);
+    let n = (fx * fy) as i32;
+    (0..ch)
+        .flat_map(|j| {
+            (0..cw).map(move |i| {
+                let mut sum = 0i32;
+                for ddy in 0..fy {
+                    for ddx in 0..fx {
+                        let sx = px + fx * i + ddx;
+                        let sy = py + fy * j + ddy;
+                        sum += i32::from(orig[sy * stride + sx])
+                            - pred[(fy * j + ddy) * tw + fx * i + ddx];
+                    }
+                }
+                (sum + n / 2) / n
+            })
+        })
+        .collect()
 }
 
 /// The sample origin of a block of a plane: luma at (c*4, r*4), chroma at half that.
