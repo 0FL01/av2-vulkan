@@ -89,13 +89,13 @@ Every stream below is bit-identical under `av2dec` and `avmdec`:
 | 512x512, 1 key frame | 60 | 44.7 KB | 23.7 dB | 0.37 s | 0.56 s |
 | 512x512, 1 key frame | 100 | 7.9 KB | 23.0 dB | 0.35 s | — |
 | 512x512, 10 frames | 60 | 52.9 KB | 27.8 dB | 1.4 s | — |
-| 512x512, 10 frames | 100 | 16.2 KB | 28.1 dB | 1.5 s | 1.4 s |
-| 1920x1024, 3 frames | 100 | 73.1 KB | 18.5 dB | 18.1 s | 18.6 s |
-| 256x256, 10 frames | 100 | 9.3 KB | 18.9 dB | 0.40 s | 0.44 s |
+| 512x512, 10 frames | 100 | 13.3 KB | 27.6 dB | 1.5 s | 1.4 s |
+| 1920x1024, 3 frames | 100 | 66.5 KB | 18.5 dB | 7.5 s | — |
+| 256x256, 10 frames | 100 | 7.3 KB | 18.9 dB | 0.40 s | 0.44 s |
 
 (A 1920x1024 key frame alone encodes in ~2.2 s at 12 threads; it was ~28 s with the
-first sequential version of the search. The 3-frame 1080p clip spends most of its time
-in inter partition search.)
+first sequential version of the search. `AV2_INTER_SPLIT=16` adds 16x16 inter leaves:
+18.5 -> 18.5 dB at 1080p for 2.7x the inter time.)
 
 For reference, AVM's `avmenc` (full RDO, lossless signaling) on the 256x256
 textured frame at its qp 220-255: 59-73 B at ~26-27 dB in 0.5-1.7 s — much stronger
