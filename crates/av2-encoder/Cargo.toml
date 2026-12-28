@@ -10,8 +10,8 @@ license.workspace = true
 av2-bitstream = { path = "../av2-bitstream" }
 av2-dsp = { path = "../av2-dsp" }
 av2-gpu = { path = "../av2-gpu" }
-
-[dev-dependencies]
+# av2enc decodes its own stream to get the exact (loop-filtered) reference frame
+# for inter prediction.
 av2-decoder = { path = "../av2-decoder" }
 
 [lints]
