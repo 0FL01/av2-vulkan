@@ -82,17 +82,23 @@ Every stream below is bit-identical under `av2dec` and `avmdec`:
 
 | Clip | qp | Size | PSNR (luma) | CPU | GPU (`AV2_ENC_GPU=1`) |
 | --- | --- | --- | --- | --- | --- |
-| 512x512, 1 key frame | 60 | 44.7 KB | 23.7 dB | 1.35 s | 1.41 s |
-| 512x512, 1 key frame | 100 | 7.9 KB | 23.0 dB | 1.19 s | — |
-| 512x512, 10 frames | 100 | 52.5 KB | 14.7 dB | 1.99 s | 2.02 s |
-| 1920x1024, 3 frames | 100 | 80.7 KB | 14.3 dB | 10.9 s | 8.6 s |
-| 256x256, 10 frames | 100 | 13.3 KB | 15.1 dB | 0.42 s | 0.54 s (11.1 KB) |
+| 512x512, 1 key frame | 60 | 44.7 KB | 23.7 dB | 0.37 s | 0.56 s |
+| 512x512, 1 key frame | 100 | 7.9 KB | 23.0 dB | 0.37 s | — |
+| 512x512, 10 frames | 100 | 61.3 KB | 13.7 dB | 1.07 s | 1.05 s (49.7 KB, 14.4 dB) |
+| 1920x1024, 3 frames | 100 | 79.3 KB | 13.6 dB | 3.9 s | 4.1 s |
+| 256x256, 10 frames | 100 | 7.3 KB | 17.1 dB | 0.30 s | 0.37 s (7.2 KB, 16.8 dB) |
+
+(A 1920x1024 key frame alone encodes in ~2.2 s at 12 threads; it was ~28 s with the
+first sequential version of the search.)
 
 For reference, AVM's `avmenc` (full RDO, lossless signaling) on the 256x256
 textured frame at its qp 220-255: 59-73 B at ~26-27 dB in 0.5-1.7 s — much stronger
 per bit on noise-like content (it can code blocks losslessly), while this encoder is
 a deliberately simple RDO. AVM's `--qp` scale is not comparable to ours.
 
-Key frames are encoded superblock by superblock in raster order (the reconstruction
-dependency is strictly sequential), so the speed lever there is RDO breadth, not
-threads; inter motion estimation is multi-threaded via `AV2_ENC_THREADS`.
+Key frames are chosen in wavefront diagonals of superblocks (a superblock only depends
+on the ones above and left of it), each with its own local reconstruction patch that is
+merged after the diagonal; the per-leaf RDO also runs on the rayon pool. Both are
+bit-identical to a sequential run at any thread count. Inter motion estimation is likewise
+multi-threaded. `AV2_ENC_THREADS` sizes the rayon pool (default: available
+parallelism).
