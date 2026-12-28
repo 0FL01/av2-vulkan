@@ -188,8 +188,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(format!("unexpected argument: {arg}").into()),
         }
     }
-    let input = input.ok_or("usage: av2play <input.obu> [--fps N] [--cpu]")?;
-    let data = std::fs::read(&input)?;
+    let input = input.ok_or("usage: av2play <input.obu> [--fps N] [--cpu]\n\
+                             sample clips: clips/tears1080.obu, clips/tears4k.obu")?;
+    let data = std::fs::read(&input).map_err(|e| format!("cannot read {input}: {e}"))?;
 
     // Split the stream into OBU byte ranges.
     let mut obus = Vec::new();

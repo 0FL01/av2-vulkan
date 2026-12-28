@@ -72,8 +72,9 @@ To time the decoding of a stream, encode a large clip and run the benchmark:
   (`crates/av2-ffi/include/av2.h`): `av2_decoder_open`, `av2_send_data`,
   `av2_get_picture`, `av2_picture_unref`, `av2_decoder_close`. Set
   `Av2Settings.use_gpu` to decode with Vulkan compute or on the CPU.
-- `cargo run --release -p av2-player -- clip.obu` plays a stream in a window
-  (`--fps N`, `--cpu` to decode on the CPU).
+- `cargo run --release -p av2-player -- clips/tears1080.obu` plays one of the bundled
+  sample clips (Tears of Steel, CC BY — see `clips/README.md`) in a window. Any other
+  length-delimited `.obu` stream works too (`--fps N`, `--cpu` to decode on the CPU).
 - `contrib/vlc-av2/` has a VLC codec module (`av2.c`) and a README with the steps
   to build VLC with AV2 playback through the library.
 
