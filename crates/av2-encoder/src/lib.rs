@@ -212,11 +212,12 @@ pub fn inter_header(
     let mut h = key_header(seq, width, height, base_q_idx, order_hint);
     h.frame_type = FrameType::Inter;
     h.refresh_frame_flags = refresh_frame_flags;
-    // Segmentation (per-block lossless) is key-frame only; inter frames read no
-    // segment symbols.
-    h.segmentation = None;
-    h.lossless = [false; 16];
-    h.segmentation_update_map = false;
+    // Segmentation (per-block lossless) stays on at high qp, as in key frames.
+    if base_q_idx < 128 {
+        h.segmentation = None;
+        h.lossless = [false; 16];
+        h.segmentation_update_map = false;
+    }
     let mut order_hints = [0; REFS_PER_FRAME];
     order_hints[0] = 0; // the key frame
     let mut frame_distance = [0; REFS_PER_FRAME];
@@ -243,7 +244,7 @@ pub fn encode_inter_frame_zero_mv(
     width: usize,
     height: usize,
 ) -> Result<Vec<u8>> {
-    let chooser = intra::inter_chooser(width, height);
+    let chooser = intra::inter_chooser(width, height, header.segmentation.is_some());
     let (tile, _ends) =
         encode_tile(seq, header, 0, true, TileEncoder::new(!header.disable_cdf_update, chooser))?;
     let mut payload = header.write_inter_frame(seq)?;

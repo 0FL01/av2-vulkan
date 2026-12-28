@@ -103,18 +103,24 @@ textured frame at its qp 220-255: 59-73 B at ~26-27 dB in 0.5-1.7 s — much str
 per bit on noise-like content (it can code blocks losslessly), while this encoder is
 a deliberately simple RDO. AVM's `--qp` scale is not comparable to ours.
 
-At `base_q_idx >= 128` the key-frame header enables segmentation with two segments:
-segment 0 at the frame's qp, segment 1 at qindex 0 (lossless). Per block the chooser
-codes the segment-id difference, and may move the block to segment 1 when the
-lossless bit cost (estimated in the same error units the split costs use) is below
-the quantized candidate's error — so high-qp frames keep their detail losslessly
-(e.g. pure noise at qp 255 decodes bit-exactly, ~99 dB) while smooth blocks stay in
-segment 0. Lossless intra/chroma blocks are coded as 4x4 DCT_DCT, which the decoder
-inverts with the 4x4 WHT; the encoder writes the exact integer inverse of that
-butterfly (`av2_dsp::transform::lossless_forward`, round-trip tested in
+At `base_q_idx >= 128` the frame header (key and inter) enables segmentation with two
+segments: segment 0 at the frame's qp, segment 1 at qindex 0 (lossless). Per block
+the chooser codes the segment-id difference, and may move the block to segment 1 when
+the lossless bit cost (estimated in the same error units the split costs use) is below
+the quantized candidate's error — so high-qp frames keep their detail losslessly (e.g.
+pure noise at qp 255 decodes bit-exactly, ~99 dB, key and inter frames alike) while
+smooth blocks stay in segment 0. At lower qp lossless can never win, so
+segmentation stays off and no per-block symbol is spent.
+
+Lossless intra/chroma blocks are coded as 4x4 DCT_DCT, which the decoder inverts with
+the 4x4 WHT; the encoder writes the exact integer inverse of that butterfly
+(`av2_dsp::transform::lossless_forward`, round-trip tested in
 `av2-dsp/tests/wht_roundtrip.rs`), and predicts per 4x4 transform, as the decoder
-does. At lower qp lossless can never win, so segmentation stays off and no per-block
-symbol is spent.
+does. Lossless inter blocks use 4x4 IDTX (no transform) with the raw residual as levels;
+the inter prediction is clipped to the sample range exactly as the decoder stores it.
+Inter headers signal "no primary reference" (7) so no reference frame is derived and no
+segmentation update-map flag is read — the writer and parser stay in sync on every
+frame.
 
 Key frames are chosen in wavefront diagonals of superblocks (a superblock only depends
 on the ones above and left of it), each with its own local reconstruction patch that is

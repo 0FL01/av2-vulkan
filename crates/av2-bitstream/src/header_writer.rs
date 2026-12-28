@@ -611,10 +611,12 @@ impl FrameHeader {
             w.f(seq.frame_width_bits, self.width - 1);
             w.f(seq.frame_height_bits, self.height - 1);
         }
-        // choose_primary_ref_frame: not signalled; disable cross-frame cdf init, so the
-        // tile CDFs come from the defaults and no reference is needed.
-        w.flag(false);
+        // choose_primary_ref_frame: signal "no primary reference" (7). Then none is
+        // derived, no segmentation update-map flag follows the features, and the tile
+        // CDFs come from the defaults (cross-frame cdf init is disabled either way).
         w.flag(true);
+        w.flag(true);
+        w.f(3, 7);
         // refresh_frame_flags (no short refresh flags in this sequence).
         w.f(u32::from(seq.num_ref_frames), self.refresh_frame_flags);
         // The rest of the inter header is derived or disabled in this sequence: no

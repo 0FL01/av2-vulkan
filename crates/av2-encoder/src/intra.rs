@@ -171,10 +171,13 @@ fn tx_answers(
     {
         out.sym(0);
     }
-    // Inter luma transforms always read the tx type (inter_tx_type()); only DCT_DCT is
-    // used: no symbol at 64x64 (DCTONLY), a flag at 32x32 (DCT_IDTX set, 1 = DCT_DCT),
-    // flag + index at 16x16 (INTER_2 set, index 3 = DCT_DCT).
-    if plane == 0 && is_inter {
+    // Inter luma transforms always read the tx type (inter_tx_type()); lossless reads
+    // one flag at 4x4 (1 = IDTX, the identity the raw levels assume). Otherwise only
+    // DCT_DCT is used: no symbol at 64x64 (DCTONLY), a flag at 32x32 (DCT_IDTX set,
+    // 1 = DCT_DCT), flag + index at 16x16 (INTER_2 set, index 3 = DCT_DCT).
+    if plane == 0 && is_inter && lossless {
+        out.sym(1); // lossless_inter_tx_type: IDTX
+    } else if plane == 0 && is_inter {
         match av2_bitstream::tables::lookup::TX_SIZE_SQR[size.index()] {
             4.. => {}
             3 => out.sym(1),
@@ -309,12 +312,15 @@ fn write_high_range(out: &mut Chooser, high: u32, predicted: u32) {
 /// The chooser of an inter frame whose blocks all copy the closest reference with a zero
 /// motion vector: per superblock, partition NONE, skip, select the first (closest)
 /// reference, NEARMV, no DRL.
-pub fn inter_chooser(width: usize, height: usize) -> Chooser {
+pub fn inter_chooser(width: usize, height: usize, segmentation: bool) -> Chooser {
     let mut out = Chooser { answers: VecDeque::new() };
     for _ in 0..(width / 64) * (height / 64) {
         out.sym(0); // do_split: no
         out.sym(1); // is_inter
         out.sym(1); // skip
+        if segmentation {
+            out.sym(0); // segment id: 0 (the predicted one), read even when skipping
+        }
         out.sym(0); // single_mode: NEARMV
         out.sym(0); // drl: none
     }
@@ -447,14 +453,16 @@ pub fn inter_chooser_me(
             &ref_v,
         )
     });
-    // Emit in raster order, tracking the MV of each mi for the reference base of later
-    // blocks.
+    // Emit in raster order, tracking the MV and segment of each mi for the reference
+    // base and segment prediction of later blocks.
     let mut out = Chooser { answers: VecDeque::new() };
     let mi_cols = width / 4;
     let mi_rows = height / 4;
     let mut mi_mvs = vec![[0i32; 2]; mi_rows * mi_cols];
+    let mut mi_segs = vec![0u8; mi_rows * mi_cols];
+    let segmentation = header.segmentation.is_some();
     for tree in &trees {
-        emit_inter_node(&mut out, tree, &mut mi_mvs, mi_cols, mi_rows, bit_depth);
+        emit_inter_node(&mut out, tree, &mut mi_mvs, &mut mi_segs, mi_cols, mi_rows, bit_depth, segmentation);
     }
     Ok(out)
 }
@@ -608,6 +616,10 @@ fn eval_inter_leaf(
             0, // EIGHTTAP
             av2_dsp::inter::Precision::Single,
         )
+        // The decoder clips the prediction to the sample range when storing it.
+        .into_iter()
+        .map(|v| v.clamp(0, 255))
+        .collect::<Vec<i32>>()
     };
     let mut pred_y = pred_at(mv8);
     let mut best_err = sse(cur.y, width, bx, by, w, h, &pred_y);
@@ -655,6 +667,9 @@ fn eval_inter_leaf(
             0,
             av2_dsp::inter::Precision::Single,
         )
+        .into_iter()
+        .map(|v| v.clamp(0, 255))
+        .collect::<Vec<i32>>()
     };
     let pred_u = pred_uv(ref_u);
     let pred_v = pred_uv(ref_v);
@@ -668,9 +683,9 @@ fn eval_inter_leaf(
     let ry = residual_of_block(cur.y, width, bx, by, w, h, &pred_y);
     let ru = residual_of_block(cur.u, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_u);
     let rv = residual_of_block(cur.v, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_v);
-    let ly = quantize_levels(&ry, y_quant, y_tx);
-    let lu = quantize_levels(&ru, uv_quant, uv_tx);
-    let lv = quantize_levels(&rv, uv_quant, uv_tx);
+    let mut ly = quantize_levels(&ry, y_quant, y_tx);
+    let mut lu = quantize_levels(&ru, uv_quant, uv_tx);
+    let mut lv = quantize_levels(&rv, uv_quant, uv_tx);
     let res_err = recon_error(cur.y, width, bx, by, w, h, y_tx, &pred_y, &ly, header, 0)
         + recon_error(
             cur.u,
@@ -701,19 +716,56 @@ fn eval_inter_leaf(
     // Skip unless the residuals improve the error by more than their rough bit cost.
     let nonzero = ly.iter().chain(&lu).chain(&lv).filter(|&&l| l != 0).count() as i64;
     let rate_cost = nonzero * 16384 * i64::from(header.quant.base_q_idx.max(1)) / 100;
-    let skip = res_err + rate_cost >= skip_err;
-    let error = if skip { skip_err } else { res_err };
-    InterSb { mv8, skip, ly, lu, lv, error }
+    let mut skip = res_err + rate_cost >= skip_err;
+    let mut error = if skip { skip_err } else { res_err };
+    // Lossless candidate (segment 1, qindex 0): inter blocks predict as a whole, and
+    // lossless inter transforms are 4x4 IDTX — the raw residual as levels, no transform.
+    // It wins when its bit cost is below the chosen candidate's error.
+    let mut seg = 0u8;
+    if header.segmentation.is_some() {
+        let raw_nonzero = ry.iter().chain(&ru).chain(&rv).filter(|&&r| r != 0).count() as i64;
+        let txs = (w / 4 * h / 4) + 2 * (w / 8 * h / 8);
+        let lossless_cost = raw_nonzero * 2 * 2048 + txs as i64 * 2048;
+        if lossless_cost < error {
+            seg = 1;
+            skip = false;
+            // Raw residuals, row by row over each plane (4x4 transforms, IDTX).
+            let raw = |orig: &[u8],
+                       stride: usize,
+                       ox: usize,
+                       oy: usize,
+                       pw: usize,
+                       ph: usize,
+                       pred: &[i32]| {
+                (0..ph)
+                    .flat_map(|j| {
+                        (0..pw).map(move |i| {
+                            i32::from(orig[(oy + j) * stride + ox + i]) - pred[j * pw + i]
+                        })
+                    })
+                    .collect::<Vec<i32>>()
+            };
+            ly = raw(cur.y, width, bx, by, w, h, &pred_y);
+            lu = raw(cur.u, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_u);
+            lv = raw(cur.v, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_v);
+            error = lossless_cost;
+        }
+    }
+    InterSb { mv8, skip, seg, ly, lu, lv, error }
 }
 
-/// Emits one inter node: partition symbols, then per leaf the mode, MV and coefficients.
+/// Emits one inter node: partition symbols, then per leaf the mode, MV, segment and
+/// coefficients.
+#[allow(clippy::too_many_arguments)]
 fn emit_inter_node(
     out: &mut Chooser,
     node: &InterNode,
     mi_mvs: &mut [[i32; 2]],
+    mi_segs: &mut [u8],
     mi_cols: usize,
     mi_rows: usize,
     bit_depth: u32,
+    segmentation: bool,
 ) {
     if !node.kids.is_empty() {
         // A 4-way square split: HORZ (two halves), then VERT inside each half.
@@ -723,7 +775,16 @@ fn emit_inter_node(
             out.sym(1); // do_split
             out.sym(1); // rect_type: 1 -> VERT
             for k in 0..2 {
-                emit_inter_node(out, &node.kids[half * 2 + k], mi_mvs, mi_cols, mi_rows, bit_depth);
+                emit_inter_node(
+                    out,
+                    &node.kids[half * 2 + k],
+                    mi_mvs,
+                    mi_segs,
+                    mi_cols,
+                    mi_rows,
+                    bit_depth,
+                    segmentation,
+                );
             }
         }
         return;
@@ -738,12 +799,32 @@ fn emit_inter_node(
     for j in 0..h / 4 {
         for i in 0..w / 4 {
             mi_mvs[(mr + j) * mi_cols + mc + i] = sb.mv8;
+            mi_segs[(mr + j) * mi_cols + mc + i] = sb.seg;
         }
     }
     let mvd = [sb.mv8[0] - refmv[0], sb.mv8[1] - refmv[1]]; // in 1/8 sample units
     out.sym(0); // do_split: no
     out.sym(1); // is_inter
     out.sym(usize::from(sb.skip)); // skip
+    if segmentation {
+        // The segment id, read after the skip flag: the difference to the predicted
+        // segment (from the above/left/above-left blocks), two segments.
+        let at = |r: isize, c: isize| -> Option<u8> {
+            (r >= 0 && c >= 0).then(|| mi_segs[r as usize * mi_cols + c as usize])
+        };
+        let (up, left) = (at(mr as isize - 1, mc as isize), at(mr as isize, mc as isize - 1));
+        let up_left =
+            if up.is_some() && left.is_some() { at(mr as isize - 1, mc as isize - 1) } else { None };
+        let predicted = match (up, left) {
+            (None, l) => l.unwrap_or(0),
+            (Some(u), None) => u,
+            (Some(u), Some(l)) => {
+                if up_left == Some(u) { u } else { l }
+            }
+        };
+        let diff = if predicted == 0 { sb.seg } else { 1 - sb.seg };
+        out.sym(usize::from(diff));
+    }
     if mvd == [0, 0] {
         out.sym(0); // single_mode: NEARMV
         out.sym(0); // drl: none
@@ -758,6 +839,36 @@ fn emit_inter_node(
         }
     }
     if !sb.skip {
+        if sb.seg == 1 {
+            // Lossless: 4x4 IDTX transforms, raw residual levels, gathered per 4x4
+            // transform (luma row by row, then U, then V). No tx partition symbol.
+            out.sym(0); // lossless_tx_size: TX_4X4
+            let mut blk = [0i32; 16];
+            for ty in 0..h / 4 {
+                for tx in 0..w / 4 {
+                    for j in 0..4 {
+                        for i in 0..4 {
+                            blk[j * 4 + i] = sb.ly[(ty * 4 + j) * w + tx * 4 + i];
+                        }
+                    }
+                    tx_answers(out, 0, TxSize::TX_4X4, &blk, bit_depth, true, true);
+                }
+            }
+            for (plane, levels) in [(1usize, &sb.lu), (2, &sb.lv)] {
+                let pw = w / 2;
+                for ty in 0..h / 8 {
+                    for tx in 0..w / 8 {
+                        for j in 0..4 {
+                            for i in 0..4 {
+                                blk[j * 4 + i] = levels[(ty * 4 + j) * pw + tx * 4 + i];
+                            }
+                        }
+                        tx_answers(out, plane, TxSize::TX_4X4, &blk, bit_depth, false, true);
+                    }
+                }
+            }
+            return;
+        }
         out.sym(0); // tx_do_partition: no
         tx_answers(out, 0, tx_size(w, h), &sb.ly, bit_depth, true, false);
         tx_answers(out, 1, tx_size(w / 2, h / 2), &sb.lu, bit_depth, false, false);
@@ -766,11 +877,13 @@ fn emit_inter_node(
 }
 
 /// What one inter leaf contributes to the stream: the chosen MV (1/8 luma samples,
-/// half-pel grid), the skip decision, the coded levels and the resulting error.
+/// half-pel grid), the skip decision, the coded levels, the chosen segment (1 =
+/// lossless: raw residual levels in 4x4 IDTX transforms) and the resulting error.
 #[derive(Clone)]
 struct InterSb {
     mv8: [i32; 2],
     skip: bool,
+    seg: u8,
     ly: Vec<i32>,
     lu: Vec<i32>,
     lv: Vec<i32>,
