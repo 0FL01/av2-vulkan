@@ -1027,9 +1027,12 @@ const Y_MODES: [YMode; 29] = [
 /// uv list, which uv_mode_index_of accounts for).
 const UV_MODES: [u8; 5] = [mode::DC, mode::SMOOTH, mode::SMOOTH_V, mode::SMOOTH_H, mode::PAETH];
 
-/// How many luma candidates are fully evaluated per block, after a cheap
-/// prediction-only pass ranks them.
+/// How many luma candidates are fully evaluated per block, after a cheap prediction-only
+/// pass ranks them. More when segmentation is off: at high qp the lossless segment competes
+/// with the quantized candidate, and a better quantized candidate makes lossless fire less
+/// often, which measured worse in PSNR-per-bit — keep the cheaper search there.
 const FULL_CANDIDATES: usize = 3;
+const FULL_CANDIDATES_LOSSY: usize = 5;
 
 /// The cost of a SPLIT partition, in squared-error units, so splits only happen when they
 /// really help.
@@ -1495,12 +1498,6 @@ impl<'a> Ctx<'a> {
                 kids.push(kid);
             }
             if err < best.error {
-                if std::env::var_os("AV2_DEBUG").is_some() {
-                    eprintln!(
-                        "split at r={} c={} size={:?}: {} < {}",
-                        pos.r, pos.c, pos.size, err, best.error
-                    );
-                }
                 best = Node { pos, split: true, leaf: None, kids, error: err };
             } else {
                 self.restore_sb_state(pos, saved);
@@ -1628,8 +1625,9 @@ impl<'a> Ctx<'a> {
         // Square blocks of 32x32 and up also try splitting the luma transform into four.
         let tx_options: &[bool] = if w == h && w >= 32 { &[false, true] } else { &[false] };
         let mut cands: Vec<(YMode, bool)> = Vec::new();
+        let full = if self.sh.segmentation_enabled { FULL_CANDIDATES } else { FULL_CANDIDATES_LOSSY };
         for &tx_split in tx_options {
-            for &(_, ym) in ranked.iter().take(FULL_CANDIDATES) {
+            for &(_, ym) in ranked.iter().take(full) {
                 cands.push((ym, tx_split));
             }
         }
