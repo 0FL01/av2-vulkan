@@ -50,8 +50,9 @@ stage. Keep all three exact; "bit-exact" is the bar, not approximate match.
 
 ## Commands
 
-- Rust 1.95+ is required and pinned by `rust-toolchain.toml`; plain `cargo` works
-  inside the repo. (Outside it, use `cargo +1.95-x86_64-pc-windows-msvc` on this PC.)
+- Rust 1.95+ is required (`rust-version` in `Cargo.toml`); Cargo refuses older
+  toolchains. (The default toolchain of this PC is older: run `rustup update stable`
+  once, or use `cargo +1.95-x86_64-pc-windows-msvc`.)
 - Full check (what CI runs, `.github/workflows/test.yml`):
   `cargo test --workspace` then `cargo clippy --workspace --all-targets -- -D warnings`
   (CI sets `AV2_VALIDATION=1`).

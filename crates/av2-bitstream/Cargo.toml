@@ -3,6 +3,7 @@ name = "av2-bitstream"
 description = "AV2 bitstream parsing (OBUs and headers)"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 

@@ -3,6 +3,7 @@ name = "av2-gpu"
 description = "Vulkan compute for AV2: reconstruction and the forward transform"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 

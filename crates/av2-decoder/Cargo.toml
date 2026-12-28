@@ -3,6 +3,7 @@ name = "av2-decoder"
 description = "AV2 decoder on the CPU, the model for the GPU decoder"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 

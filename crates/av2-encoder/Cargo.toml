@@ -3,6 +3,7 @@ name = "av2-encoder"
 description = "AV2 encoder: key frames only so far, built on the bitstream writer"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
