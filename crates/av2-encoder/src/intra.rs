@@ -425,7 +425,7 @@ pub fn inter_chooser_me(
     // they are chosen on the pool.
     let trees: Vec<InterNode> = par_map(count, |i| {
         let (r, c) = (i / sb_cols, i % sb_cols);
-        choose_inter_node(cur, reference, header, Some(results[i]), c * 64, r * 64, 64, 64)
+        choose_inter_node(cur, reference, header, Some(results[i]), [0, 0], c * 64, r * 64, 64, 64)
     });
     // Emit in raster order, tracking the MV of each mi for the reference base of later
     // blocks.
@@ -491,20 +491,31 @@ fn choose_inter_node(
     reference: &Frame,
     header: &FrameHeader,
     sb_me: Option<(i32, i32, i32)>,
+    parent_mv8: [i32; 2],
     bx: usize,
     by: usize,
     w: usize,
     h: usize,
 ) -> InterNode {
-    let leaf = eval_inter_leaf(cur, reference, header, sb_me, bx, by, w, h);
-    let mut best = InterNode { bx, by, w, h, kids: Vec::new(), leaf: Some(leaf), error: 0 };
+    let leaf = eval_inter_leaf(cur, reference, header, sb_me, parent_mv8, bx, by, w, h);
+    let mut best = InterNode { bx, by, w, h, kids: Vec::new(), leaf: Some(leaf.clone()), error: 0 };
     best.error = best.leaf.as_ref().unwrap().error;
     if w > 16 && h > 16 && w == h {
         let half = w / 2;
         let mut kids = Vec::with_capacity(4);
         let mut err = SPLIT_COST;
         for (dy, dx) in [(0, 0), (0, half), (half, 0), (half, half)] {
-            let kid = choose_inter_node(cur, reference, header, None, bx + dx, by + dy, half, half);
+            let kid = choose_inter_node(
+                cur,
+                reference,
+                header,
+                None,
+                best.leaf.as_ref().unwrap().mv8,
+                bx + dx,
+                by + dy,
+                half,
+                half,
+            );
             err += kid.error;
             kids.push(kid);
         }
@@ -523,6 +534,7 @@ fn eval_inter_leaf(
     reference: &Frame,
     header: &FrameHeader,
     sb_me: Option<(i32, i32, i32)>,
+    parent_mv8: [i32; 2],
     bx: usize,
     by: usize,
     w: usize,
@@ -531,17 +543,20 @@ fn eval_inter_leaf(
     let width = cur.width;
     let height = cur.height;
     let sad_ctx = SadCtx { cur: cur.y, reference: reference.y, width };
-    let (mr, mc, sad) = match sb_me {
-        Some(r) if w == 64 && h == 64 => r,
-        _ => {
-            let (mv, sad) = sad_ctx.search(bx, by, w, h, av2_gpu::RADIUS as i32);
-            (mv[0], mv[1], sad as i32)
+    // 64x64 blocks get the (GPU or pool) search result; smaller blocks start from the
+    // parent's MV. The MV is in 1/8 luma samples, on the half-pel grid (multiples of 4,
+    // the coded precision at mv_precision=4).
+    let mut mv8 = match sb_me {
+        Some((mr, mc, sad)) if w == 64 && h == 64 => {
+            let (_, zero_sad) = sad_ctx.search(bx, by, w, h, 0);
+            if sad < zero_sad as i32 {
+                [mr * 8, mc * 8]
+            } else {
+                [0, 0]
+            }
         }
+        _ => parent_mv8,
     };
-    let (_, zero_sad) = sad_ctx.search(bx, by, w, h, 0);
-    // The MV in 1/8 luma samples, on the half-pel grid (multiples of 4, the coded
-    // precision at mv_precision=4).
-    let mut mv8 = if sad < zero_sad as i32 { [mr * 8, mc * 8] } else { [0, 0] };
     // Half-pel refinement around the integer MV, with the exact subpel prediction.
     let ref_plane_y = plane_of(reference.y, width, height);
     let bounds = av2_dsp::inter::Bounds::of(&ref_plane_y);
@@ -562,8 +577,10 @@ fn eval_inter_leaf(
     };
     let mut pred_y = pred_at(mv8);
     let mut best_err = sse(cur.y, width, bx, by, w, h, &pred_y);
-    for d0 in [-8, -4, 0, 4, 8] {
-        for d1 in [-8, -4, 0, 4, 8] {
+    // Full +/-1 pel grid at 64x64, just the 3x3 half-pel cross for smaller blocks.
+    let grid: &[i32] = if w >= 64 { &[-8, -4, 0, 4, 8] } else { &[-4, 0, 4] };
+    for &d0 in grid {
+        for &d1 in grid {
             let cand = [mv8[0] + d0, mv8[1] + d1];
             let pred = pred_at(cand);
             let err = sse(cur.y, width, bx, by, w, h, &pred);
@@ -700,6 +717,7 @@ fn emit_inter_node(
 
 /// What one inter leaf contributes to the stream: the chosen MV (1/8 luma samples,
 /// half-pel grid), the skip decision, the coded levels and the resulting error.
+#[derive(Clone)]
 struct InterSb {
     mv8: [i32; 2],
     skip: bool,
