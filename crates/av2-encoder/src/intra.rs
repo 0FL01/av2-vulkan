@@ -359,6 +359,7 @@ pub fn inter_chooser_me(
     let sb_cols = width / 64;
     let sb_rows = height / 64;
     let count = sb_cols * sb_rows;
+    init_pool();
     // Motion estimation over all superblocks, on the GPU if available. The CPU search
     // runs on several threads; the stream is identical either way.
     let results: Vec<(i32, i32, i32)> = if let Some(me) = me {
@@ -720,35 +721,23 @@ fn enc_threads(max: usize) -> usize {
     n.clamp(1, max.max(1))
 }
 
-/// Runs `f` over `0..n` on up to [`enc_threads`]`(n)` scoped threads, returning the
-/// values in order. The result is identical to a sequential run.
+/// Runs `f` over `0..n` on the rayon pool, returning the values in order. The result is
+/// identical to a sequential run.
 fn par_map<T, F>(n: usize, f: F) -> Vec<T>
 where
     T: Send,
     F: Fn(usize) -> T + Send + Sync,
 {
-    let nthreads = enc_threads(n);
-    if nthreads <= 1 || n <= 1 {
-        return (0..n).map(f).collect();
-    }
-    let chunk = n.div_ceil(nthreads);
-    let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
-    std::thread::scope(|s| {
-        let f = &f;
-        let mut handles = Vec::new();
-        for (t, slice) in slots.chunks_mut(chunk).enumerate() {
-            let lo = t * chunk;
-            handles.push(s.spawn(move || {
-                for (i, slot) in slice.iter_mut().enumerate() {
-                    *slot = Some(f(lo + i));
-                }
-            }));
-        }
-        for h in handles {
-            h.join().expect("encoder thread panicked");
-        }
-    });
-    slots.into_iter().map(|t| t.expect("every slot filled")).collect()
+    use rayon::prelude::*;
+    (0..n).into_par_iter().map(f).collect()
+}
+
+/// Installs the rayon pool with AV2_ENC_THREADS threads (default: available
+/// parallelism). Returns immediately if a global pool already exists.
+fn init_pool() {
+    use rayon::ThreadPoolBuilder;
+    let n = enc_threads(usize::MAX).max(1);
+    let _ = ThreadPoolBuilder::new().num_threads(n).build_global();
 }
 
 /// Builds the chooser for one key frame of `frame`, on the CPU.
@@ -771,6 +760,7 @@ pub fn frame_chooser_with(
     assert_eq!(header.superblock_size, av2_bitstream::SuperblockSize::Sb64);
     let (w, h) = (frame.width, frame.height);
     assert!(w % 64 == 0 && h % 64 == 0, "frame size must be a multiple of 64");
+    init_pool();
     let mut out = Chooser { answers: VecDeque::new() };
     let mi_rows = h / 4;
     let mi_cols = w / 4;
@@ -1097,13 +1087,15 @@ impl BlockEncoder<'_> {
         pos: Pos,
     ) -> std::result::Result<Leaf, Box<dyn std::error::Error + Send + Sync>> {
         let (w, h) = (pos.size.width(), pos.size.height());
-        // Rank the luma modes by the error of the prediction alone (one shared scratch
-        // tile: predictions overwrite only the block's own region), then fully evaluate
-        // only the best few, in parallel — every candidate gets its own tile, so the
-        // results are identical to a sequential run.
-        let mut scratch = self.make_scratch(0, pos.c * 4, pos.r * 4, w, h);
-        let mut ranked: Vec<(i64, YMode)> =
-            Y_MODES.iter().map(|&ym| (self.pred_error(pos, 0, ym, &mut scratch), ym)).collect();
+        // Rank the luma modes by the error of the prediction alone, then fully evaluate
+        // only the best few. Both run on the rayon pool — every candidate gets its own
+        // scratch tile and only reads shared state, so results match a sequential run.
+        let (x, y) = (pos.c * 4, pos.r * 4);
+        let mut ranked: Vec<(i64, YMode)> = par_map(Y_MODES.len(), |i| {
+            let ym = Y_MODES[i];
+            let mut scratch = self.make_scratch(0, x, y, w, h);
+            (self.pred_error(pos, 0, ym, &mut scratch), ym)
+        });
         ranked.sort_by_key(|&(err, _)| err);
         // Square blocks of 32x32 and up also try splitting the luma transform into four.
         let tx_options: &[bool] = if w == h && w >= 32 { &[false, true] } else { &[false] };
@@ -1113,9 +1105,14 @@ impl BlockEncoder<'_> {
                 cands.push((ym, tx_split));
             }
         }
+        let results = par_map(cands.len(), |i| {
+            let (ym, tx_split) = cands[i];
+            self.full_candidate(pos, 0, ym, tx_split)
+        });
         let mut y: Option<Cand> = None;
-        for &(ym, tx_split) in &cands {
-            let cand = self.full_candidate(pos, 0, ym, tx_split)?;
+        for (i, result) in results.into_iter().enumerate() {
+            let cand = result?;
+            let (_, tx_split) = cands[i];
             // A split costs two extra symbols, so it must really help.
             let cost = if tx_split { TX_SPLIT_COST } else { 0 };
             let best_cost = y.as_ref().map_or(0, |b| if b.tx_split { TX_SPLIT_COST } else { 0 });
@@ -1125,14 +1122,19 @@ impl BlockEncoder<'_> {
         }
         let y = y.expect("at least one candidate");
         // The chroma mode is shared by U and V of this block.
-        let mut uv: Option<(u8, Cand, Cand)> = None;
-        for &uvmode in &UV_MODES {
+        let uv_results = par_map(UV_MODES.len(), |i| {
+            let uvmode = UV_MODES[i];
             let ym = YMode { mode: uvmode, angle: 0 };
             let u = self.full_candidate(pos, 1, ym, false)?;
             let v = self.full_candidate(pos, 2, ym, false)?;
+            Ok::<(Cand, Cand), Box<dyn std::error::Error + Send + Sync>>((u, v))
+        });
+        let mut uv: Option<(u8, Cand, Cand)> = None;
+        for (i, result) in uv_results.into_iter().enumerate() {
+            let (u, v) = result?;
             let err = u.error + v.error;
             if uv.as_ref().is_none_or(|(_, bu, bv)| err < bu.error + bv.error) {
-                uv = Some((uvmode, u, v));
+                uv = Some((UV_MODES[i], u, v));
             }
         }
         let (uvmode, u, v) = uv.expect("at least one uv candidate");
