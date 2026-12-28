@@ -382,9 +382,9 @@ pub fn inter_chooser_me(
     let sb_cols = width / 64;
     let sb_rows = height / 64;
     let count = sb_cols * sb_rows;
-    // Motion estimation over all superblocks, on the GPU if available.
-    let mut results = vec![(0i32, 0i32, 0i32); count];
-    if let Some(me) = me {
+    // Motion estimation over all superblocks, on the GPU if available. The CPU search
+    // runs on several threads; the stream is identical either way.
+    let results: Vec<(i32, i32, i32)> = if let Some(me) = me {
         let mut planes = Vec::with_capacity(width * height * 2);
         planes.extend(cur.y.iter().map(|&v| u16::from(v)));
         let ref_base = planes.len() as u32;
@@ -405,38 +405,27 @@ pub fn inter_chooser_me(
             .collect();
         let mut out = vec![0i32; count * 3];
         me.run(&planes, &blocks, &mut out)?;
-        for i in 0..count {
-            results[i] = (out[i * 3], out[i * 3 + 1], out[i * 3 + 2]);
-        }
+        (0..count).map(|i| (out[i * 3], out[i * 3 + 1], out[i * 3 + 2])).collect()
     } else {
-        for i in 0..count {
+        par_map(count, |i| {
             let (r, c) = (i / sb_cols, i % sb_cols);
             let (mv, sad) =
                 sad_search(cur.y, reference.y, width, c * 64, r * 64, av2_gpu::RADIUS as i32);
-            results[i] = (mv[0], mv[1], sad as i32);
-        }
-    }
+            (mv[0], mv[1], sad as i32)
+        })
+    };
     let bit_depth = 8;
     let y_quant = Quant::of(header, 0, 64, 64);
     let uv_quant = Quant::of(header, 1, 32, 32);
     let y_tx = tx_size(64, 64);
     let uv_tx = tx_size(32, 32);
-    // Emit per superblock, tracking the MVs for the reference base of later blocks.
-    let mut out = Chooser { answers: VecDeque::new() };
-    let mut mvs = vec![[0i32; 2]; count];
-    for i in 0..count {
+    // Per superblock: the chosen MV, the skip decision and the coded levels. All of it
+    // is independent of the other superblocks, so it is computed on several threads.
+    let sbs: Vec<InterSb> = par_map(count, |i| {
         let (r, c) = (i / sb_cols, i % sb_cols);
         let bx = c * 64;
         let by = r * 64;
-        // The reference MV base: the motion vector of the block above or left, else zero.
-        let refmv = if r > 0 {
-            mvs[(r - 1) * sb_cols + c]
-        } else if c > 0 {
-            mvs[r * sb_cols + c - 1]
-        } else {
-            [0, 0]
-        };
-        let (mr, mc, sad) = (results[i].0, results[i].1, results[i].2);
+        let (mr, mc, sad) = results[i];
         let (_, zero_sad) = sad_search(cur.y, reference.y, width, bx, by, 0);
         let mut mv = if sad < zero_sad as i32 { [mr, mc] } else { [0, 0] };
         // Half-pel refinement around the integer MV, with the exact subpel prediction.
@@ -465,9 +454,7 @@ pub fn inter_chooser_me(
                 mv = [cand[0] / 8, cand[1] / 8];
             }
         }
-        mvs[i] = mv;
-        let mvd = [(mv[0] - refmv[0]) * 8, (mv[1] - refmv[1]) * 8]; // in 1/8 sample units
-                                                                    // The inter prediction and its error, and the residual coding of it.
+        // The inter prediction and its error, and the residual coding of it.
         let pred_y = inter_pred(reference.y, width, bx, by, 64, 64, mv);
         let pred_u =
             inter_pred(reference.u, width / 2, bx / 2, by / 2, 32, 32, [mv[0] / 2, mv[1] / 2]);
@@ -489,9 +476,27 @@ pub fn inter_chooser_me(
         let nonzero = ly.iter().chain(&lu).chain(&lv).filter(|&&l| l != 0).count() as i64;
         let rate_cost = nonzero * 16384 * i64::from(header.quant.base_q_idx.max(1)) / 100;
         let skip = res_err + rate_cost >= skip_err;
+        InterSb { mv, skip, ly, lu, lv }
+    });
+    // Emit per superblock, tracking the MVs for the reference base of later blocks.
+    let mut out = Chooser { answers: VecDeque::new() };
+    let mut mvs = vec![[0i32; 2]; count];
+    for i in 0..count {
+        let (r, c) = (i / sb_cols, i % sb_cols);
+        // The reference MV base: the motion vector of the block above or left, else zero.
+        let refmv = if r > 0 {
+            mvs[(r - 1) * sb_cols + c]
+        } else if c > 0 {
+            mvs[r * sb_cols + c - 1]
+        } else {
+            [0, 0]
+        };
+        let sb = &sbs[i];
+        mvs[i] = sb.mv;
+        let mvd = [(sb.mv[0] - refmv[0]) * 8, (sb.mv[1] - refmv[1]) * 8]; // in 1/8 sample units
         out.sym(0); // do_split: no
         out.sym(1); // is_inter
-        out.sym(usize::from(skip)); // skip
+        out.sym(usize::from(sb.skip)); // skip
         if mvd == [0, 0] {
             out.sym(0); // single_mode: NEARMV
             out.sym(0); // drl: none
@@ -505,14 +510,24 @@ pub fn inter_chooser_me(
                 }
             }
         }
-        if !skip {
+        if !sb.skip {
             out.sym(0); // tx_do_partition: no
-            tx_answers(&mut out, 0, y_tx, &ly, bit_depth);
-            tx_answers(&mut out, 1, uv_tx, &lu, bit_depth);
-            tx_answers(&mut out, 2, uv_tx, &lv, bit_depth);
+            tx_answers(&mut out, 0, y_tx, &sb.ly, bit_depth);
+            tx_answers(&mut out, 1, uv_tx, &sb.lu, bit_depth);
+            tx_answers(&mut out, 2, uv_tx, &sb.lv, bit_depth);
         }
     }
     Ok(out)
+}
+
+/// What one inter superblock contributes to the stream: the chosen MV, the skip
+/// decision and the coded levels.
+struct InterSb {
+    mv: [i32; 2],
+    skip: bool,
+    ly: Vec<i32>,
+    lu: Vec<i32>,
+    lv: Vec<i32>,
 }
 
 /// The squared error of a prediction against the original block.
@@ -692,6 +707,47 @@ fn tx_blocks(w: usize, h: usize, tx_split: bool) -> Vec<(TxSize, usize, usize)> 
     }
 }
 
+/// How many threads to search superblocks with: AV2_ENC_THREADS, else the available
+/// parallelism, clamped to `max`.
+fn enc_threads(max: usize) -> usize {
+    let n = std::env::var("AV2_ENC_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+    n.clamp(1, max.max(1))
+}
+
+/// Runs `f` over `0..n` on up to [`enc_threads`]`(n)` scoped threads, returning the
+/// values in order. The result is identical to a sequential run.
+fn par_map<T, F>(n: usize, f: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Send + Sync,
+{
+    let nthreads = enc_threads(n);
+    if nthreads <= 1 || n <= 1 {
+        return (0..n).map(f).collect();
+    }
+    let chunk = n.div_ceil(nthreads);
+    let mut slots: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    std::thread::scope(|s| {
+        let f = &f;
+        let mut handles = Vec::new();
+        for (t, slice) in slots.chunks_mut(chunk).enumerate() {
+            let lo = t * chunk;
+            handles.push(s.spawn(move || {
+                for (i, slot) in slice.iter_mut().enumerate() {
+                    *slot = Some(f(lo + i));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("encoder thread panicked");
+        }
+    });
+    slots.into_iter().map(|t| t.expect("every slot filled")).collect()
+}
+
 /// Builds the chooser for one key frame of `frame`, on the CPU.
 pub fn frame_chooser(
     frame: &Frame,
@@ -731,11 +787,17 @@ pub fn frame_chooser_with(
     };
     for row in (0..mi_rows).step_by(16) {
         // Choose the whole superblock row first, so that the GPU forward pass runs in
-        // one dispatch per row instead of one per superblock.
-        let mut trees = Vec::with_capacity(mi_cols / 16);
-        for col in (0..mi_cols).step_by(16) {
-            let root = Pos { r: row, c: col, size: av2_bitstream::BlockSize::B64X64 };
-            trees.push(encoder.choose(root)?);
+        // one dispatch per row instead of one per superblock. The superblocks of a row
+        // are independent (choose only reads the reconstruction of earlier rows), so
+        // they are searched on several threads; the stream is identical either way.
+        let ncols = mi_cols / 16;
+        let chosen = par_map(ncols, |i| {
+            let root = Pos { r: row, c: i * 16, size: av2_bitstream::BlockSize::B64X64 };
+            encoder.choose(root)
+        });
+        let mut trees: Vec<Node> = Vec::with_capacity(ncols);
+        for tree in chosen {
+            trees.push(tree.map_err(|e| -> Box<dyn std::error::Error> { e })?);
         }
         if encoder.forward.is_some() {
             encoder.gpu_blocks.clear();
@@ -847,7 +909,10 @@ struct BlockEncoder<'a> {
 
 impl BlockEncoder<'_> {
     /// Chooses the partition of a node: NONE with the best modes, or SPLIT into four.
-    fn choose(&mut self, pos: Pos) -> std::result::Result<Node, Box<dyn std::error::Error>> {
+    fn choose(
+        &self,
+        pos: Pos,
+    ) -> std::result::Result<Node, Box<dyn std::error::Error + Send + Sync>> {
         let leaf = self.eval_leaf(pos)?;
         let error = leaf.y.error + leaf.u.error + leaf.v.error;
         let mut best = Node { pos, split: false, leaf: Some(leaf), kids: Vec::new(), error };
@@ -882,7 +947,10 @@ impl BlockEncoder<'_> {
 
     /// Evaluates one leaf block: the best luma mode and chroma mode, with their levels
     /// computed on the CPU (the GPU recomputes them after the tree is chosen).
-    fn eval_leaf(&mut self, pos: Pos) -> std::result::Result<Leaf, Box<dyn std::error::Error>> {
+    fn eval_leaf(
+        &self,
+        pos: Pos,
+    ) -> std::result::Result<Leaf, Box<dyn std::error::Error + Send + Sync>> {
         let (w, h) = (pos.size.width(), pos.size.height());
         let y_quant = Quant::of(self.header, 0, w, h);
         let tx = tx_size(w, h);
@@ -1106,7 +1174,7 @@ impl BlockEncoder<'_> {
     /// The luma transform may be split (`tx_split`); chroma never is.
     #[allow(clippy::too_many_arguments)]
     fn full_candidate(
-        &mut self,
+        &self,
         pos: Pos,
         plane: usize,
         ym: YMode,
@@ -1114,7 +1182,7 @@ impl BlockEncoder<'_> {
         tx: TxSize,
         scratch: &mut Plane,
         tx_split: bool,
-    ) -> std::result::Result<Cand, Box<dyn std::error::Error>> {
+    ) -> std::result::Result<Cand, Box<dyn std::error::Error + Send + Sync>> {
         let (w, h) = if plane == 0 {
             (pos.size.width(), pos.size.height())
         } else {

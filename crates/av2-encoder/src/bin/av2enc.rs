@@ -1,8 +1,10 @@
-//! Writes a stream of key frames from a raw YUV 4:2:0 file:
+//! Writes an AV2 stream from a raw YUV 4:2:0 file:
 //! `av2enc <input.yuv|-> <width> <height> <out.obu> [frames] [qp]`.
-//! With `-` a flat gray input is synthesized. Each frame is intra-coded with DC
-//! prediction and quantized DCT residuals. With `AV2_ENC_GPU=1` the forward
-//! transform and quantization run on the Vulkan device.
+//! With `-` a flat gray input is synthesized. The first frame is a key frame with
+//! mode/partition/transform search; the rest are inter frames with motion estimation
+//! against the previous frame. With `AV2_ENC_GPU=1` the forward transform and motion
+//! estimation run on the Vulkan device; `AV2_ENC_THREADS=<n>` sets how many threads
+//! search superblocks (the stream does not depend on either).
 use std::io::Write;
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {

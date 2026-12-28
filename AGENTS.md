@@ -17,11 +17,13 @@ bit-exactness with the AVM v1.0.0 reference decoder on the test streams. See
   (inverse transform, prediction, filters, grain) and for encoding (the forward
   transform and quantization, `forward_transform.comp` / `ForwardPass`). Shaders in
   `crates/av2-gpu/shaders/*.comp` with checked-in compiled `*.spv` next to them.
-- `crates/av2-encoder` — encoder, key frames only so far. The bitstream crate's tile parser
-  runs off encoder-chosen symbols (`encode_tile`, `TileEncoder`, `Symbols`); headers go
-  through `header_writer`. The forward transform and quantization run on the CPU, or on
-  the GPU with `AV2_ENC_GPU=1` (`ForwardPass` in av2-gpu); both produce identical streams.
-  Verify output with both `av2dec` and AVM's `avmdec`
+- `crates/av2-encoder` — encoder, key frames and simple inter frames. The bitstream crate's
+  tile parser runs off encoder-chosen symbols (`encode_tile`, `TileEncoder`, `Symbols`);
+  headers go through `header_writer`. The forward transform and quantization run on the
+  CPU, or on the GPU with `AV2_ENC_GPU=1` (`ForwardPass` in av2-gpu); both produce
+  identical streams. Superblocks of a row are searched on several threads
+  (`AV2_ENC_THREADS`, default: available parallelism); the stream does not depend on
+  the thread count. Verify output with both `av2dec` and AVM's `avmdec`
   (build AVM with `-DENABLE_EXAMPLES=1 -DAVM_TARGET_CPU=generic -DCONFIG_TENSORFLOW_LITE=0
   -DCONFIG_ML_PART_SPLIT=0 -DCONFIG_DIP_EXT_PRUNING=0`).
 - `crates/av2-ffi` — C API for the decoder (dav1d-style: `av2_decoder_open` /
@@ -76,6 +78,9 @@ If you add a new shader, also add its name to the `SHADERS` array in `build.rs`.
 ## Environment variables
 
 - `AV2_GPU=<text>` — pick the device whose name contains `<text>`.
+- `AV2_ENC_GPU=1` — run the encoder's forward transform and motion estimation on the GPU.
+- `AV2_ENC_THREADS=<n>` — threads the encoder searches superblocks with (default:
+  available parallelism; the encoded stream does not depend on it).
 - `AV2_VALIDATION=1` — enable the Khronos validation layer (any value except `0` enables it).
 - `AV2_WAIT=0|1` — force how prediction workgroups wait for neighbouring blocks
   (default: wait-in-one-dispatch on AMD/NVIDIA/Intel/CPU devices, else one dispatch per
