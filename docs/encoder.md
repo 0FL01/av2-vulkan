@@ -86,8 +86,8 @@ Every stream below is bit-identical under `av2dec` and `avmdec`:
 
 | Clip | qp | Size | PSNR (luma) | CPU | GPU (`AV2_ENC_GPU=1`) |
 | --- | --- | --- | --- | --- | --- |
-| 512x512, 1 key frame | 60 | 44.7 KB | 23.7 dB | 0.37 s | 0.56 s |
-| 512x512, 1 key frame | 100 | 7.9 KB | 23.0 dB | 0.35 s | — |
+| 512x512, 1 key frame | 60 | 45.2 KB | 26.0 dB | 0.38 s | 0.56 s |
+| 512x512, 1 key frame | 100 | 7.9 KB | 24.8 dB | 0.29 s | — |
 | 512x512, 10 frames | 60 | 52.9 KB | 27.8 dB | 1.4 s | — |
 | 512x512, 10 frames | 100 | 13.3 KB | 27.6 dB | 1.5 s | 1.4 s |
 | 1920x1024, 3 frames | 100 | 66.5 KB | 18.5 dB | 7.5 s | — |

@@ -871,7 +871,7 @@ const UV_MODES: [u8; 5] = [mode::DC, mode::SMOOTH, mode::SMOOTH_V, mode::SMOOTH_
 
 /// How many luma candidates are fully evaluated per block, after a cheap
 /// prediction-only pass ranks them.
-const FULL_CANDIDATES: usize = 5;
+const FULL_CANDIDATES: usize = 3;
 
 /// The cost of a SPLIT partition, in squared-error units, so splits only happen when they
 /// really help.
