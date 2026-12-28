@@ -1333,6 +1333,38 @@ impl Quant {
     }
 }
 
+thread_local! {
+    /// Scratch tiles for candidate prediction, reused across blocks on each worker thread.
+    static SCRATCH_POOL: std::cell::RefCell<Vec<Plane>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A scratch tile from [`SCRATCH_POOL`]; the plane returns to the pool when dropped.
+struct Scratch(Plane);
+
+impl std::ops::Deref for Scratch {
+    type Target = Plane;
+    fn deref(&self) -> &Plane {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut Plane {
+        &mut self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        SCRATCH_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < 8 {
+                pool.push(std::mem::take(&mut self.0));
+            }
+        });
+    }
+}
+
 /// One candidate mode of one block.
 #[derive(Clone)]
 struct Cand {
@@ -1464,8 +1496,8 @@ impl<'a> Ctx<'a> {
     /// A scratch tile for one candidate: the block at (`SCRATCH_OX`, `SCRATCH_OY`), with
     /// the prediction edges around it copied from `recon`, edge-replicated at the
     /// frame border like the decoder's plane. Sized to hold the widest edge read
-    /// (about `w + h` samples).
-    fn make_scratch(&self, plane: usize, x: usize, y: usize, w: usize, h: usize) -> Plane {
+    /// (about `w + h` samples). Taken from a thread-local pool, returned on drop.
+    fn make_scratch(&self, plane: usize, x: usize, y: usize, w: usize, h: usize) -> Scratch {
         let (fw, fh) = if plane == 0 {
             (self.sh.frame.width, self.sh.frame.height)
         } else {
@@ -1478,7 +1510,20 @@ impl<'a> Ctx<'a> {
             (self.lc.sb_x / 2, self.lc.sb_y / 2)
         };
         let (tw, th) = (w + h + 8, 2 * h + 4);
-        let mut p = Plane::new(tw, th);
+        let mut p = SCRATCH_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            let fits = |p: &Plane| p.stride >= tw && p.data.len() >= th * tw;
+            match pool.iter().position(fits) {
+                Some(i) => {
+                    let mut p = pool.swap_remove(i);
+                    p.width = tw;
+                    p.height = th;
+                    p.stride = tw;
+                    p
+                }
+                None => Plane::new(tw, th),
+            }
+        });
         let recon = &self.sh.recon[plane];
         let patch = &self.lc.recon[plane];
         for ty in 0..th {
@@ -1495,7 +1540,7 @@ impl<'a> Ctx<'a> {
                 p.data[ty * p.stride + cx] = v;
             }
         }
-        p
+        Scratch(p)
     }
 
     /// Chooses the partition of a node: NONE with the best modes, or SPLIT into four.
