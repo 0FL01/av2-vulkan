@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
 #[cfg(feature = "gpu")]
@@ -122,6 +122,9 @@ impl App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        // Poll, so about_to_wait runs continuously and frames are shown on time;
+        // the default Wait mode would sleep until an OS event (e.g. mouse movement).
+        event_loop.set_control_flow(ControlFlow::Poll);
         let window = event_loop
             .create_window(Window::default_attributes().with_title("av2play"))
             .expect("create window");
