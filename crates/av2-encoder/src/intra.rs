@@ -600,7 +600,7 @@ fn eval_inter_leaf(
         }
         _ => {
             // Smaller blocks get a small integer search around the parent's MV.
-            let (best, _) = sad_ctx.search(bx, by, w, h, 1);
+            let (best, _) = sad_ctx.search(bx, by, w, h, 2);
             let cand = [parent_mv8[0] + best[0] * 8, parent_mv8[1] + best[1] * 8];
             let zero = [parent_mv8[0], parent_mv8[1]];
             let e = |mv: [i32; 2]| {
