@@ -121,6 +121,7 @@ dependencies = [
  "av2-decoder",
  "av2-dsp",
  "av2-gpu",
+ "rayon",
 ]
 
 [[package]]
