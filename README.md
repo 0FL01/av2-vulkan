@@ -58,7 +58,9 @@ To decode a stream to raw planar video:
 - `AV2_VALIDATION=1` enables the Khronos validation layer.
 
 `glslangValidator` is used if installed; otherwise the build uses the checked-in
-SPIR-V. After a shader change, update those files too:
+SPIR-V. Prebuilt Windows binaries are on the glslang GitHub releases (`glslang.exe`
+in `bin`, which the build finds through `GLSLANG`). After a shader change, update
+those files too:
 
     cd crates/av2-gpu/shaders
     for s in *.comp; do glslangValidator -V --target-env vulkan1.3 $s -o ${s%.comp}.spv; done

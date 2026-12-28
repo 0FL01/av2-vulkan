@@ -28,25 +28,37 @@ To find the first difference in a stream, compare the samples after each stage,
 then the decoded symbols:
 
     AV2_DUMP_PLANES=ref AV2_TRACE=ref.trace $BUILD/avmdec --rawvideo -o ref.yuv stream.obu
-
-## Public AV2 sample streams
-
-<https://ewouth.github.io/AV2/samples/> has AV2 streams (IVF) of real clips with the MD5
-of the decoded output, for checking a decoder against AVM. Convert to the OBU stream
-format and run the GPU decoder tests on them:
-
-    cargo run --release -p av2-bitstream --example ivf2obu -- stream.ivf stream.obu
-    AV2_STREAMS=<dir with .obu files> cargo test --release -p av2-gpu --test frames
-
-    # reference MD5s and decode speed:
-    $BUILD/avmdec --md5 stream.obu
-    cargo run --release -p av2-gpu --example bench_decode -- stream.obu
     AV2_DUMP_PLANES=own cargo run --release --bin av2dec -- stream.obu own.yuv
     cmp ref.recon own.recon      # also .deblock, .cdef, .ccso
     cargo run -p av2-bitstream --example parse --features trace -- stream.obu > own.trace
 
 The first two columns of the traces are equal if all symbols are. AVM does not
 write the later stages if it skips these filters.
+
+## Public AV2 sample streams
+
+<https://ewouth.github.io/AV2/samples/> has AV2 streams (IVF) of real clips, for
+checking a decoder against AVM. Convert to the OBU stream format and run the GPU
+decoder tests on them:
+
+    cargo run --release -p av2-bitstream --example ivf2obu -- stream.ivf stream.obu
+    AV2_STREAMS=<dir with .obu files> cargo test --release -p av2-gpu --test frames
+
+    # decode speed:
+    cargo run --release -p av2-gpu --example bench_decode -- stream.obu
+
+The MD5 on that page is what `avmdec --md5 stream.ivf` prints, which is the MD5 of
+Y4M output (a `YUV4MPEG2` header and a `FRAME` line per picture around the samples).
+It is not the MD5 of the raw planes, so it does not match a hash of the output of
+`avmdec --rawvideo` or `av2dec`, even for a decoder that is bit-exact. To compare
+with raw output, use `avmdec --rawvideo --md5 stream.ivf`, or decode with both
+decoders and `cmp` the files. The streams of October 2026 decode bit-exact with
+AVM v1.0.0.
+
+`crates/av2-gpu/tests/data/intrabc_inter.obu` is the first 20 frames of
+`Wikipedia_1920x1080p30_screen_qp135_130f`, cut before a temporal delimiter. Its
+inter frames use intra block copy, which the other test streams only use in key
+frames.
 
 Inverse transform hashes (`crates/av2-dsp/tests/golden_txfm.txt`):
 
