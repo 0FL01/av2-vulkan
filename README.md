@@ -15,8 +15,9 @@ patch; speed is still to be worked on.**
 | Prediction, transforms and in-loop filters on the CPU | done, bit-exact with the reference decoder |
 | Prediction, transforms and in-loop filters on the GPU | done, bit-exact with the CPU decoder |
 | Film grain | bit-exact with AVM, on the CPU and the GPU |
-| Encoder | key frames only: `cargo run --release --bin av2enc -- <w> <h> out.obu` writes a
-  flat DC frame as a one-frame stream; decode-checked bit-exact against AVM |
+| Encoder | key frames with mode/partition/transform RDO, inter frames with motion
+  estimation; every stream decodes bit-exact under both `av2dec` and AVM's `avmdec`
+  (see docs/encoder.md) |
 
 "Bit-exact" means that every sample matches AVM v1.0.0 on the test streams.
 These cover 8 and 10 bit, 4:0:0 to 4:4:4, lossless, screen content, tiles,
@@ -33,8 +34,10 @@ scaled references, and all prediction tools for inter blocks.
 - `crates/av2-ffi`: C API for the decoder (dav1d-style), as `av2.dll` / `libav2.so` /
   `libav2.a`; header in `crates/av2-ffi/include/av2.h`.
 - `crates/av2-player`: `av2play`, a minimal windowed player (winit + Vulkan swapchain).
+- `crates/av2-encoder`: the encoder (`av2enc`), see docs/encoder.md.
 - `contrib/vlc-av2`: a VLC codec module patch, modeled on VLC's dav1d module.
 - `docs/architecture.md`: what runs where, and why.
+- `docs/encoder.md`: how the encoder drives the bitstream parser, and its benchmarks.
 - `tools`: generators for tables and reference test data.
 
 ## Build and test
@@ -66,6 +69,20 @@ To time the decoding of a stream, encode a large clip and run the benchmark:
     avmenc --obu --cpu-used=9 --end-usage=q --qp=120 clip.y4m -o clip.obu
     cargo run --release -p av2-gpu --example bench_decode -- clip.obu
 
+To encode a raw YUV 4:2:0 file (first frame key, the rest inter with motion
+estimation; sizes must be multiples of 64):
+
+    cargo run --release --bin av2enc -- input.yuv 1920 1024 out.obu 10 100
+
+Verify the output decodes identically everywhere:
+
+    cargo run --release --bin av2dec -- out.obu out.yuv
+    avmdec --rawvideo -o out-avm.yuv out.obu   # AVM v1.0.0, see docs/encoder.md
+
+`AV2_ENC_GPU=1` runs the forward transform and motion estimation on the GPU,
+`AV2_ENC_THREADS=<n>` sets the inter ME threads. Details and benchmarks:
+docs/encoder.md.
+
 ## Library API and player
 
 - `cargo build --release -p av2-ffi` builds a C library with a dav1d-style API
@@ -95,6 +112,21 @@ AMD Ryzen 5 5600X + Radeon RX 7900 XT, Windows, Vulkan 1.4.367 (shared PC at
 
 Reproduce with `cargo run --release -p av2-gpu --example bench_decode -- clip.obu`
 (see "Build and test" above for making clips).
+
+Encode speed of `av2enc`, median of 3 interleaved runs on the same machine, synthetic
+clips from `cargo run --release -p av2-encoder --example gen_clip`; every stream is
+bit-identical under `av2dec` and AVM's `avmdec` (full table in docs/encoder.md):
+
+| Clip | qp | Size | PSNR (luma) | CPU | GPU |
+| --- | --- | --- | --- | --- | --- |
+| 512x512, 1 key frame | 60 | 44.7 KB | 23.7 dB | 1.35 s | 1.41 s |
+| 512x512, 10 frames | 100 | 52.5 KB | 14.7 dB | 1.99 s | 2.02 s |
+| 1920x1024, 3 frames | 100 | 80.7 KB | 14.3 dB | 10.9 s | 8.6 s |
+| 256x256, 10 frames | 100 | 13.3 KB | 15.1 dB | 0.42 s | 0.54 s |
+
+AVM's `avmenc` (full RDO) is much stronger per bit — on the 256x256 textured frame
+it reaches ~27 dB at 59-73 B where we need 3.3 KB at 27.7 dB — but its qp scale
+differs and it is orders of magnitude slower at fine settings; see docs/encoder.md.
 
 ## FAQ
 

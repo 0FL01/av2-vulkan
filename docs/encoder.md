@@ -1,0 +1,98 @@
+# Encoder
+
+`av2enc` writes an AV2 v1.0.0 stream from a raw YUV 4:2:0 file:
+
+    cargo run --release --bin av2enc -- input.yuv <width> <height> out.obu [frames] [qp]
+
+The first frame is a key frame with full mode/partition/transform search; the rest
+are inter frames with integer + half-pel motion estimation against the previous
+*decoded* frame. Environment variables:
+
+- `AV2_ENC_GPU=1` — run the forward transform and motion estimation on the Vulkan
+  device (`ForwardPass` / `MotionPass` in `crates/av2-gpu`). Key-frame streams are
+  bit-identical either way; inter streams use the GPU's MVs, which may differ from
+  the CPU's — both decode identically under `av2dec` and AVM's `avmdec`.
+- `AV2_ENC_THREADS=<n>` — threads for inter motion estimation (default: available
+  parallelism). The encoded stream does not depend on it.
+
+Frame sizes must be multiples of 64 (the superblock size used).
+
+## How it works
+
+The encoder does not write symbols itself; it *drives the decoder's own parser*.
+`crates/av2-bitstream` exposes `encode_tile` / `TileEncoder`, which run the tile
+parser with a `Symbols` implementation that answers each symbol from a precomputed
+queue instead of reading it. The `Chooser` (in `crates/av2-encoder/src/intra.rs`)
+precomputes those answers by doing the RDO itself; headers go through
+`header_writer` (`write_key_frame` / `write_inter_frame`). Because the bitstream
+crate's parser is the same code the decoder uses, the emitted stream is valid by
+construction.
+
+Key frame, per superblock, in raster order:
+
+1. **Partition search** — NONE vs. a 4-way square split down to 16x16. AV2 has no
+   `PARTITION_SPLIT` below 128x128, so a 4-way split is coded as HORZ then VERT
+   (two symbols per level).
+2. **Mode search** — all 13 luma modes; the 8 directional ones at angle deltas
+   -1/0/+1. Candidates are ranked by prediction-only error, then the best few are
+   fully evaluated (prediction + residual + quantized reconstruction error).
+   Chroma uses the 5 non-directional UV modes, shared by U and V.
+3. **Transform search** — the max tx size, or four quarter-size txs at 64x64 and
+   32x32 (`tx_do_partition` + split). Only DCT_DCT is used.
+4. **Coefficient coding** — `tx_answers` emits txb_skip, eob (with the 1-bit
+   extension for 16x16), the intra tx type for <=16x16 luma with eob != 1, then base/
+   br/sign/high-range symbols exactly as `coefs.rs` reads them (eob capped at 1024,
+   levels capped so the high-range Golomb stays short).
+
+Prediction is done per transform block with the same site the decoder computes
+(transform origin, per-tx `have_above`/`have_left`, superblock-local
+`count_top_right/bottom_left_avail` corners, `superblock_boundary`, smooth-neighbor
+flags), and each chosen block is committed to the reconstruction before the next is
+predicted from it — so the coded residuals match the decoder's prediction exactly.
+That matters: predicting per whole block instead made decoded output overshoot on
+smooth content (a test clip went from 6.5 dB to 23.7 dB PSNR after the fix).
+
+Inter frames are 64x64 blocks, partition NONE, motion estimated against the
+previous frame *as the decoder will have it* — `av2enc` decodes its own stream with
+`av2-decoder` and uses the loop-filtered reconstruction as the reference — coded as
+NEARMV (zero MV) or NEWMV with the AVM-compatible `mv_answers`, plus half-pel
+refinement, and skip-vs-residual with a rough rate cost. Loop filters: deblocking is
+signaled on all edges with default levels, plus one qp-scaled CDEF strength.
+
+`disable_cdf_update` is set frame-wide (the chooser does not model CDF adaptation),
+and only reference slot 0 is refreshed.
+
+## Verification
+
+Every stream produced is checked by decoding it with both this repo's `av2dec` and
+AVM v1.0.0's `avmdec` and comparing SHA-256 of the raw output; they must match with
+no warnings. The av2-encoder test suite (`cargo test -p av2-encoder`) round-trips
+synthetic textured, moving and gradient frames through the CPU decoder, including
+a case that exercises splits, tx splits, 16x16 eob and the high-range path.
+
+## Performance
+
+Encode speed, median of 3 interleaved runs on the shared dev box (Ryzen 5 5600X +
+RX 7900 XT, Windows). Reproduce with the bundled clip generator:
+
+    cargo run --release -p av2-encoder --example gen_clip -- 512 512 10 clip.yuv
+    cargo run --release --bin av2enc -- clip.yuv 512 512 clip.obu 10 100
+
+Every stream below is bit-identical under `av2dec` and `avmdec`:
+
+| Clip | qp | Size | PSNR (luma) | CPU | GPU (`AV2_ENC_GPU=1`) |
+| --- | --- | --- | --- | --- | --- |
+| 512x512, 1 key frame | 60 | 44.7 KB | 23.7 dB | 1.35 s | 1.41 s |
+| 512x512, 1 key frame | 100 | 7.9 KB | 23.0 dB | 1.19 s | — |
+| 512x512, 10 frames | 100 | 52.5 KB | 14.7 dB | 1.99 s | 2.02 s |
+| 1920x1024, 3 frames | 100 | 80.7 KB | 14.3 dB | 10.9 s | 8.6 s |
+| 256x256, 10 frames | 100 | 13.3 KB | 15.1 dB | 0.42 s | 0.54 s (11.1 KB) |
+
+For reference, AVM's `avmenc` (full RDO, lossless signaling) on the 256x256
+textured frame at its qp 220-255: 59-73 B at ~26-27 dB in 0.5-1.7 s — much stronger
+per bit on noise-like content (it can code blocks losslessly), while this encoder is
+a deliberately simple RDO. AVM's `--qp` scale is not comparable to ours.
+
+Key frames are encoded superblock by superblock in raster order (the reconstruction
+dependency is strictly sequential), so the speed lever there is RDO breadth, not
+threads; inter motion estimation is multi-threaded via `AV2_ENC_THREADS`.
