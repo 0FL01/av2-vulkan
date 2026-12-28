@@ -14,8 +14,8 @@ are inter frames with integer + half-pel motion estimation against the previous
   the CPU's — both decode identically under `av2dec` and AVM's `avmdec`.
 - `AV2_ENC_THREADS=<n>` — threads for the RDO (default: available parallelism). The
   encoded stream does not depend on it.
-- `AV2_INTER_SPLIT=0` — disable the inter partition search; `=16` also splits to 16x16
-  (default: square leaves of 32x32).
+- `AV2_INTER_SPLIT=0` — disable the inter partition search; `=32` stops at 32x32 leaves
+  (default: square leaves down to 16x16).
 
 Frame sizes must be multiples of 64 (the superblock size used).
 
@@ -88,14 +88,15 @@ Every stream below is bit-identical under `av2dec` and `avmdec`:
 | --- | --- | --- | --- | --- | --- |
 | 512x512, 1 key frame | 60 | 45.2 KB | 26.0 dB | 0.38 s | 0.56 s |
 | 512x512, 1 key frame | 100 | 7.9 KB | 24.8 dB | 0.29 s | — |
-| 512x512, 10 frames | 60 | 52.9 KB | 27.8 dB | 1.4 s | — |
-| 512x512, 10 frames | 100 | 13.3 KB | 27.6 dB | 1.5 s | 1.4 s |
-| 1920x1024, 3 frames | 100 | 66.5 KB | 18.5 dB | 7.5 s | — |
-| 256x256, 10 frames | 100 | 7.3 KB | 18.9 dB | 0.40 s | 0.44 s |
+| 512x512, 10 frames | 60 | 52.1 KB | 28.5 dB | 1.2 s | — |
+| 512x512, 10 frames | 100 | 15.7 KB | 28.7 dB | 1.2 s | 1.2 s |
+| 1920x1024, 3 frames | 100 | 74.5 KB | 18.3 dB | 3.4 s | 3.7 s |
+| 256x256, 10 frames | 100 | 9.2 KB | 19.8 dB | 0.36 s | 0.43 s |
 
 (A 1920x1024 key frame alone encodes in ~2.2 s at 12 threads; it was ~28 s with the
-first sequential version of the search. `AV2_INTER_SPLIT=16` adds 16x16 inter leaves:
-18.5 -> 18.5 dB at 1080p for 2.7x the inter time.)
+first sequential version of the search. The inter reference planes are built once per
+frame, not per block — that alone took the 3-frame 1080p clip from ~19 s to ~3.4 s
+at `AV2_INTER_SPLIT=16`.)
 
 For reference, AVM's `avmenc` (full RDO, lossless signaling) on the 256x256
 textured frame at its qp 220-255: 59-73 B at ~26-27 dB in 0.5-1.7 s — much stronger

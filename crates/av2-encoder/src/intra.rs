@@ -420,12 +420,29 @@ pub fn inter_chooser_me(
         })
     };
     let bit_depth = 8;
+    // The reference planes for subpel prediction, built once per frame.
+    let ref_y = plane_of(reference.y, width, height);
+    let ref_u = plane_of(reference.u, width / 2, height / 2);
+    let ref_v = plane_of(reference.v, width / 2, height / 2);
     // Per superblock, choose a partition tree (square leaves down to 16x16). Superblocks
     // are independent — ME is against the reference frame, not the current one — so
     // they are chosen on the pool.
     let trees: Vec<InterNode> = par_map(count, |i| {
         let (r, c) = (i / sb_cols, i % sb_cols);
-        choose_inter_node(cur, reference, header, Some(results[i]), [0, 0], c * 64, r * 64, 64, 64)
+        choose_inter_node(
+            cur,
+            reference,
+            header,
+            Some(results[i]),
+            [0, 0],
+            c * 64,
+            r * 64,
+            64,
+            64,
+            &ref_y,
+            &ref_u,
+            &ref_v,
+        )
     });
     // Emit in raster order, tracking the MV of each mi for the reference base of later
     // blocks.
@@ -496,15 +513,20 @@ fn choose_inter_node(
     by: usize,
     w: usize,
     h: usize,
+    ref_y: &Plane,
+    ref_u: &Plane,
+    ref_v: &Plane,
 ) -> InterNode {
-    let leaf = eval_inter_leaf(cur, reference, header, sb_me, parent_mv8, bx, by, w, h);
+    let leaf = eval_inter_leaf(
+        cur, reference, header, sb_me, parent_mv8, bx, by, w, h, ref_y, ref_u, ref_v,
+    );
     let mut best = InterNode { bx, by, w, h, kids: Vec::new(), leaf: Some(leaf.clone()), error: 0 };
     best.error = best.leaf.as_ref().unwrap().error;
-    // AV2_INTER_SPLIT=0 disables the inter partition search; =16 also splits to 16x16
-    // (slower, marginally better). Default: square leaves of 32x32.
+    // AV2_INTER_SPLIT=0 disables the inter partition search; =32 stops at 32x32 leaves
+    // (marginally faster). Default: square leaves down to 16x16.
     let split_env = std::env::var_os("AV2_INTER_SPLIT");
     let splits = split_env.as_ref().is_none_or(|v| v != "0");
-    let min_leaf = if split_env.as_ref().is_some_and(|v| v == "16") { 16 } else { 32 };
+    let min_leaf = if split_env.as_ref().is_some_and(|v| v == "32") { 32 } else { 16 };
     if splits && w > min_leaf && h > min_leaf && w == h {
         let half = w / 2;
         let mut kids = Vec::with_capacity(4);
@@ -520,6 +542,9 @@ fn choose_inter_node(
                 by + dy,
                 half,
                 half,
+                ref_y,
+                ref_u,
+                ref_v,
             );
             err += kid.error;
             kids.push(kid);
@@ -544,9 +569,11 @@ fn eval_inter_leaf(
     by: usize,
     w: usize,
     h: usize,
+    ref_y: &Plane,
+    ref_u: &Plane,
+    ref_v: &Plane,
 ) -> InterSb {
     let width = cur.width;
-    let height = cur.height;
     let sad_ctx = SadCtx { cur: cur.y, reference: reference.y, width };
     // 64x64 blocks get the (GPU or pool) search result; smaller blocks start from the
     // parent's MV. The MV is in 1/8 luma samples, on the half-pel grid (multiples of 4,
@@ -563,8 +590,7 @@ fn eval_inter_leaf(
         _ => parent_mv8,
     };
     // Half-pel refinement around the integer MV, with the exact subpel prediction.
-    let ref_plane_y = plane_of(reference.y, width, height);
-    let bounds = av2_dsp::inter::Bounds::of(&ref_plane_y);
+    let bounds = av2_dsp::inter::Bounds::of(ref_y);
     let pred_at = |mv8: [i32; 2]| {
         let pos = av2_dsp::inter::Position::new(
             (bx, by),
@@ -572,7 +598,7 @@ fn eval_inter_leaf(
             [av2_bitstream::UNSCALED; 2],
         );
         av2_dsp::inter::translate(
-            &ref_plane_y,
+            ref_y,
             &bounds,
             &pos,
             (w, h),
@@ -614,13 +640,12 @@ fn eval_inter_leaf(
         }
     }
     // Chroma at half resolution: 1/16 chroma samples = 1/8 luma samples.
-    let pred_uv = |plane: &[u8]| {
-        let rp = plane_of(plane, width / 2, height / 2);
-        let b = av2_dsp::inter::Bounds::of(&rp);
+    let pred_uv = |rp: &Plane| {
+        let b = av2_dsp::inter::Bounds::of(rp);
         let pos =
             av2_dsp::inter::Position::new((bx / 2, by / 2), mv8, [av2_bitstream::UNSCALED; 2]);
         av2_dsp::inter::translate(
-            &rp,
+            rp,
             &b,
             &pos,
             (w / 2, h / 2),
@@ -628,8 +653,8 @@ fn eval_inter_leaf(
             av2_dsp::inter::Precision::Single,
         )
     };
-    let pred_u = pred_uv(reference.u);
-    let pred_v = pred_uv(reference.v);
+    let pred_u = pred_uv(ref_u);
+    let pred_v = pred_uv(ref_v);
     let y_tx = tx_size(w, h);
     let uv_tx = tx_size(w / 2, h / 2);
     let y_quant = Quant::of(header, 0, w, h);
