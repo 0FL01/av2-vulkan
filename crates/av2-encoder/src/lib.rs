@@ -72,7 +72,9 @@ pub fn key_header(
                 f
             },
         }),
-        segmentation_update_map: false,
+        // No primary reference is derived, so the parser implies update_map on (no
+        // flag in the bitstream); the in-memory header must match.
+        segmentation_update_map: base_q_idx >= 128,
         segmentation_temporal_update: false,
         qm: None,
         delta_q_present: false,
@@ -214,6 +216,7 @@ pub fn inter_header(
     // segment symbols.
     h.segmentation = None;
     h.lossless = [false; 16];
+    h.segmentation_update_map = false;
     let mut order_hints = [0; REFS_PER_FRAME];
     order_hints[0] = 0; // the key frame
     let mut frame_distance = [0; REFS_PER_FRAME];

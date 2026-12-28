@@ -1985,8 +1985,13 @@ fn tx_corners(
     let fx = (x / 4) & (units - 1);
     let fy = (y / 4) & (units - 1);
     let (w4, h4) = (w / 4, h / 4);
-    let right = if fy == 0 {
+    // At the superblock's top/left edge the neighbor row/column belongs to the previous
+    // superblock, which is fully decoded (the parser pre-fills those flag lines), so the
+    // whole corner region is available — unless it is the frame edge.
+    let right = if y == 0 {
         0
+    } else if fy == 0 {
+        w4
     } else {
         (0..w4)
             .take_while(|&i| {
@@ -1994,8 +1999,10 @@ fn tx_corners(
             })
             .count()
     };
-    let below = if fx == 0 {
+    let below = if x == 0 {
         0
+    } else if fx == 0 {
+        h4
     } else {
         (0..h4)
             .take_while(|&i| {
