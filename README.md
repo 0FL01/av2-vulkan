@@ -39,7 +39,8 @@ scaled references, and all prediction tools for inter blocks.
 
 ## Build and test
 
-Needs Rust and, for the GPU tests, a Vulkan 1.3 driver. A software driver such as
+Needs Rust 1.95+ (pinned by `rust-toolchain.toml`, so plain `cargo` works inside the
+repo) and, for the GPU tests, a Vulkan 1.3 driver. A software driver such as
 lavapipe (`mesa-vulkan-drivers`) is enough to check correctness.
 
     cargo test --workspace

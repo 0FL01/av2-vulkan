@@ -1,0 +1,4 @@
+# The workspace uses workspace inheritance (version.workspace = true), which needs
+# a recent Cargo. Pin the toolchain so plain `cargo` works inside the repo.
+[toolchain]
+channel = "1.95"
