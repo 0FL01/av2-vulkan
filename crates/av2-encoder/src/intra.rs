@@ -293,8 +293,8 @@ fn sad_search(
             for j in 0..64 {
                 for i in 0..64 {
                     let c = i32::from(cur[(by + j as usize) * width + bx + i as usize]);
-                    let rx = bx as i32 + i as i32 + dc;
-                    let ry = by as i32 + j as i32 + dr;
+                    let rx = bx as i32 + i + dc;
+                    let ry = by as i32 + j + dr;
                     if rx < 0 || ry < 0 || rx >= width as i32 || ry >= height as i32 {
                         sad += 255 * 255;
                         continue;
@@ -547,6 +547,7 @@ fn quantize_levels(residual: &[i32], quant: Quant, tx: TxSize) -> Vec<i32> {
 }
 
 /// The squared error of the reconstruction (prediction plus dequantized residual).
+#[allow(clippy::too_many_arguments)]
 fn recon_error(
     orig: &[u8],
     stride: usize,
@@ -794,6 +795,7 @@ struct Leaf {
 
 /// A node of the partition tree chosen for one superblock.
 struct Node {
+    #[allow(dead_code)] // Set on construction, not read yet.
     pos: Pos,
     split: bool,
     leaf: Option<Leaf>,
@@ -1073,6 +1075,7 @@ impl BlockEncoder<'_> {
 
     /// One fully evaluated candidate: prediction, residual, levels, reconstruction error.
     /// The luma transform may be split (`tx_split`); chroma never is.
+    #[allow(clippy::too_many_arguments)]
     fn full_candidate(
         &mut self,
         pos: Pos,
@@ -1114,7 +1117,7 @@ impl BlockEncoder<'_> {
         w: usize,
         h: usize,
         ym: YMode,
-        mut scratch: &mut Plane,
+        scratch: &mut Plane,
     ) -> Vec<i32> {
         let (x, y) = sample_origin(pos, plane);
         let smooth = |m: u8| matches!(m, mode::SMOOTH | mode::SMOOTH_V | mode::SMOOTH_H);
@@ -1133,7 +1136,7 @@ impl BlockEncoder<'_> {
                 luma: plane == 0,
                 mrl_index: 0,
                 mrl_sec: false,
-                superblock_boundary: plane == 0 && pos.r % 16 == 0,
+                superblock_boundary: plane == 0 && pos.r.is_multiple_of(16),
                 ibp: false,
                 edge_filter: false,
                 smooth_above,
@@ -1153,7 +1156,7 @@ impl BlockEncoder<'_> {
             below_left: h,
             bit_depth: 8,
         };
-        intra::predict(&mut scratch, &site, &prediction);
+        intra::predict(scratch, &site, &prediction);
         let mut pred = vec![0i32; w * h];
         for j in 0..h {
             for i in 0..w {
@@ -1166,12 +1169,13 @@ impl BlockEncoder<'_> {
     /// The residual of one transform block of a block, in coded order. A 64x64 transform
     /// codes 32x32 coefficients, one per 2x2 group of samples; smaller transforms code
     /// their samples directly.
+    #[allow(clippy::too_many_arguments)]
     fn residual_of_tx(
         &self,
         pos: Pos,
         plane: usize,
         w: usize,
-        h: usize,
+        _h: usize,
         pred: &[i32],
         tx: TxSize,
         dx: usize,
@@ -1198,6 +1202,7 @@ impl BlockEncoder<'_> {
     }
 
     /// The quantized levels of a residual on the CPU: forward DCT, then quantization.
+    #[allow(dead_code)] // Not called yet.
     fn quantize(&self, residual: &[i32], quant: Quant, tx: TxSize) -> Vec<i32> {
         let (cw, ch) = tx.coded_dims();
         let coefs = forward_dct(cw, ch, residual);
@@ -1212,12 +1217,13 @@ impl BlockEncoder<'_> {
     }
 
     /// The squared error of one transform block's reconstruction against the original.
+    #[allow(clippy::too_many_arguments)]
     fn error_tx(
         &self,
         pos: Pos,
         plane: usize,
         w: usize,
-        h: usize,
+        _h: usize,
         tx: TxSize,
         dx: usize,
         dy: usize,

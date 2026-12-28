@@ -48,8 +48,7 @@ fn gpu_matches_scalar_model() {
     let mut residuals = Vec::new();
     let mut blocks = Vec::new();
     let mut expected = Vec::new();
-    let mut i = 0;
-    for &log2_n in &[5u32, 4, 3, 5, 4] {
+    for (i, &log2_n) in [5u32, 4, 3, 5, 4].iter().enumerate() {
         let n = coded(log2_n);
         let src = residuals.len();
         residuals.extend((0..n).map(|_| (rng.next_u32() % 511) as i32 - 255));
@@ -65,7 +64,6 @@ fn gpu_matches_scalar_model() {
         reference_levels(&residuals[src..src + n], &b, &mut levels);
         expected.extend_from_slice(&levels);
         blocks.push(b);
-        i += 1;
     }
 
     let mut actual = vec![0i32; expected.len()];
