@@ -344,29 +344,6 @@ fn plane_of(data: &[u8], width: usize, height: usize) -> Plane {
     plane
 }
 
-/// The prediction of an inter block: the reference block moved by `mv` (even, in samples),
-/// with the coordinates clamped to the plane.
-fn inter_pred(
-    ref_plane: &[u8],
-    stride: usize,
-    bx: usize,
-    by: usize,
-    w: usize,
-    h: usize,
-    mv: [i32; 2],
-) -> Vec<i32> {
-    let mut pred = vec![0i32; w * h];
-    for j in 0..h {
-        for i in 0..w {
-            let rx = (bx as i32 + i as i32 + mv[1]).clamp(0, stride as i32 - 1) as usize;
-            let ry = (by as i32 + j as i32 + mv[0]).clamp(0, (ref_plane.len() / stride) as i32 - 1)
-                as usize;
-            pred[j * w + i] = i32::from(ref_plane[ry * stride + rx]);
-        }
-    }
-    pred
-}
-
 /// The chooser of an inter frame with motion estimation: per superblock, partition
 /// NONE, the best MV against the previous frame (NEWMV with the coded difference, or
 /// NEARMV when it is zero), and either skip or coded residuals, whichever reconstructs
@@ -427,39 +404,51 @@ pub fn inter_chooser_me(
         let by = r * 64;
         let (mr, mc, sad) = results[i];
         let (_, zero_sad) = sad_search(cur.y, reference.y, width, bx, by, 0);
-        let mut mv = if sad < zero_sad as i32 { [mr, mc] } else { [0, 0] };
+        // The MV in 1/8 luma samples, on the half-pel grid (multiples of 4, the coded
+        // precision at mv_precision=4).
+        let mut mv8 = if sad < zero_sad as i32 { [mr * 8, mc * 8] } else { [0, 0] };
         // Half-pel refinement around the integer MV, with the exact subpel prediction.
         let ref_plane_y = plane_of(reference.y, width, height);
         let bounds = av2_dsp::inter::Bounds::of(&ref_plane_y);
-        let mut best_err =
-            sse(cur.y, width, bx, by, 64, 64, &inter_pred(reference.y, width, bx, by, 64, 64, mv));
-        for d in [[0, 0], [4, 0], [-4, 0], [0, 4], [0, -4], [4, 4], [4, -4], [-4, 4], [-4, -4]] {
-            let cand = [mv[0] * 8 + d[0], mv[1] * 8 + d[1]]; // in 1/8 luma samples
+        let pred_at = |mv8: [i32; 2]| {
             let pos = av2_dsp::inter::Position::new(
                 (bx, by),
-                [cand[0] * 2, cand[1] * 2],
+                [mv8[0] * 2, mv8[1] * 2], // Position mvs are in 1/16 luma samples
                 [av2_bitstream::UNSCALED; 2],
             );
-            let pred = av2_dsp::inter::translate(
+            av2_dsp::inter::translate(
                 &ref_plane_y,
                 &bounds,
                 &pos,
                 (64, 64),
                 0, // EIGHTTAP
                 av2_dsp::inter::Precision::Single,
-            );
-            let err = sse(cur.y, width, bx, by, 64, 64, &pred);
-            if err < best_err {
-                best_err = err;
-                mv = [cand[0] / 8, cand[1] / 8];
+            )
+        };
+        let mut pred_y = pred_at(mv8);
+        let mut best_err = sse(cur.y, width, bx, by, 64, 64, &pred_y);
+        for d0 in [-8, -4, 0, 4, 8] {
+            for d1 in [-8, -4, 0, 4, 8] {
+                let cand = [mv8[0] + d0, mv8[1] + d1];
+                let pred = pred_at(cand);
+                let err = sse(cur.y, width, bx, by, 64, 64, &pred);
+                if err < best_err {
+                    best_err = err;
+                    pred_y = pred;
+                    mv8 = cand;
+                }
             }
         }
-        // The inter prediction and its error, and the residual coding of it.
-        let pred_y = inter_pred(reference.y, width, bx, by, 64, 64, mv);
-        let pred_u =
-            inter_pred(reference.u, width / 2, bx / 2, by / 2, 32, 32, [mv[0] / 2, mv[1] / 2]);
-        let pred_v =
-            inter_pred(reference.v, width / 2, bx / 2, by / 2, 32, 32, [mv[0] / 2, mv[1] / 2]);
+        // Chroma at half resolution: 1/16 chroma samples = 1/8 luma samples.
+        let pred_uv = |plane: &[u8]| {
+            let rp = plane_of(plane, width / 2, height / 2);
+            let b = av2_dsp::inter::Bounds::of(&rp);
+            let pos =
+                av2_dsp::inter::Position::new((bx / 2, by / 2), mv8, [av2_bitstream::UNSCALED; 2]);
+            av2_dsp::inter::translate(&rp, &b, &pos, (32, 32), 0, av2_dsp::inter::Precision::Single)
+        };
+        let pred_u = pred_uv(reference.u);
+        let pred_v = pred_uv(reference.v);
         let skip_err = sse(cur.y, width, bx, by, 64, 64, &pred_y)
             + sse(cur.u, width / 2, bx / 2, by / 2, 32, 32, &pred_u)
             + sse(cur.v, width / 2, bx / 2, by / 2, 32, 32, &pred_v);
@@ -476,7 +465,7 @@ pub fn inter_chooser_me(
         let nonzero = ly.iter().chain(&lu).chain(&lv).filter(|&&l| l != 0).count() as i64;
         let rate_cost = nonzero * 16384 * i64::from(header.quant.base_q_idx.max(1)) / 100;
         let skip = res_err + rate_cost >= skip_err;
-        InterSb { mv, skip, ly, lu, lv }
+        InterSb { mv8, skip, ly, lu, lv }
     });
     // Emit per superblock, tracking the MVs for the reference base of later blocks.
     let mut out = Chooser { answers: VecDeque::new() };
@@ -492,8 +481,8 @@ pub fn inter_chooser_me(
             [0, 0]
         };
         let sb = &sbs[i];
-        mvs[i] = sb.mv;
-        let mvd = [(sb.mv[0] - refmv[0]) * 8, (sb.mv[1] - refmv[1]) * 8]; // in 1/8 sample units
+        mvs[i] = sb.mv8;
+        let mvd = [sb.mv8[0] - refmv[0], sb.mv8[1] - refmv[1]]; // in 1/8 sample units
         out.sym(0); // do_split: no
         out.sym(1); // is_inter
         out.sym(usize::from(sb.skip)); // skip
@@ -520,10 +509,10 @@ pub fn inter_chooser_me(
     Ok(out)
 }
 
-/// What one inter superblock contributes to the stream: the chosen MV, the skip
-/// decision and the coded levels.
+/// What one inter superblock contributes to the stream: the chosen MV (1/8 luma
+/// samples, half-pel grid), the skip decision and the coded levels.
 struct InterSb {
-    mv: [i32; 2],
+    mv8: [i32; 2],
     skip: bool,
     ly: Vec<i32>,
     lu: Vec<i32>,
