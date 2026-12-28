@@ -116,13 +116,14 @@ fn forward_dct_with(w: usize, h: usize, samples: &[i32], shift: u32) -> Vec<i32>
 /// high-range Golomb, so this only bounds its length (MAX_GOLOMB_LENGTH is 20).
 const MAX_CODED_LEVEL: i32 = 4096;
 
-/// Appends the answers for one transform block: skip flag, eob, coefficients.
+/// Appends the answers for one transform block: skip flag, eob, tx type, coefficients.
 fn tx_answers(
     out: &mut Chooser,
     plane: usize,
     size: TxSize,
     levels: &[i32], // quantized levels in coded order, row by row
     bit_depth: u32,
+    is_inter: bool,
 ) {
     let (tw, th) = size.coded_dims();
     let scan = scan(tw.ilog2(), th.ilog2(), TxClass::TwoD);
@@ -160,8 +161,29 @@ fn tx_answers(
     }
     // Luma transforms of 16x16 and smaller read the tx type when eob != 1; DCT_DCT is
     // index 0 in every row of MD_IDX_TO_TYPE. Chroma derives its type, no symbol.
-    if plane == 0 && eob != 1 && av2_bitstream::tables::lookup::TX_SIZE_SQR[size.index()] < 3 {
+    if plane == 0
+        && !is_inter
+        && eob != 1
+        && av2_bitstream::tables::lookup::TX_SIZE_SQR[size.index()] < 3
+    {
         out.sym(0);
+    }
+    // Inter luma transforms always read the tx type (inter_tx_type()); only DCT_DCT is
+    // used: no symbol at 64x64 (DCTONLY), a flag at 32x32 (DCT_IDTX set, 1 = DCT_DCT),
+    // flag + index at 16x16 (INTER_2 set, index 3 = DCT_DCT).
+    if plane == 0 && is_inter {
+        match av2_bitstream::tables::lookup::TX_SIZE_SQR[size.index()] {
+            4.. => {}
+            3 => out.sym(1),
+            2 => {
+                out.sym(0); // not the high set
+                out.sym(3); // INTER_TX_TYPES_16X16[3] == DCT_DCT
+            }
+            _ => {
+                out.sym(0);
+                out.sym(7); // INTER_TX_TYPES[7] == DCT_DCT
+            }
+        }
     }
     // First pass: base and br symbols, in reverse scan order. Each non-zero
     // coefficient remembers its high range for the second pass.
@@ -297,40 +319,45 @@ pub fn inter_chooser(width: usize, height: usize) -> Chooser {
 }
 
 /// Integer-pel motion estimation on the CPU: the MV in [-R, R]^2 with the smallest SAD
-/// against `ref` for the block at (`bx`, `by`).
-fn sad_search(
-    cur: &[u8],
-    reference: &[u8],
+/// against `ref` for the `w` x `h` block at (`bx`, `by`).
+struct SadCtx<'a> {
+    cur: &'a [u8],
+    reference: &'a [u8],
     width: usize,
-    bx: usize,
-    by: usize,
-    r: i32,
-) -> ([i32; 2], u32) {
-    let height = cur.len() / width;
-    let mut best = (u32::MAX, [0, 0]);
-    // Even MVs only, so that the chroma MV (half of it) stays on integer samples.
-    for dr in (-r..=r).step_by(2) {
-        for dc in (-r..=r).step_by(2) {
-            let mut sad = 0u32;
-            for j in 0..64 {
-                for i in 0..64 {
-                    let c = i32::from(cur[(by + j as usize) * width + bx + i as usize]);
-                    let rx = bx as i32 + i + dc;
-                    let ry = by as i32 + j + dr;
-                    if rx < 0 || ry < 0 || rx >= width as i32 || ry >= height as i32 {
-                        sad += 255 * 255;
-                        continue;
+}
+
+impl SadCtx<'_> {
+    fn search(&self, bx: usize, by: usize, w: usize, h: usize, r: i32) -> ([i32; 2], u32) {
+        let mut best = (u32::MAX, [0, 0]);
+        // Even MVs only, so that the chroma MV (half of it) stays on integer samples.
+        for dr in (-r..=r).step_by(2) {
+            for dc in (-r..=r).step_by(2) {
+                let mut sad = 0u32;
+                for j in 0..h {
+                    for i in 0..w {
+                        let c = i32::from(self.cur[(by + j) * self.width + bx + i]);
+                        let rx = bx as i32 + i as i32 + dc;
+                        let ry = by as i32 + j as i32 + dr;
+                        if rx < 0 || ry < 0 || rx >= self.width as i32 || ry >= self.height() as i32
+                        {
+                            sad += 255 * 255;
+                            continue;
+                        }
+                        let v = i32::from(self.reference[ry as usize * self.width + rx as usize]);
+                        sad += (c - v).unsigned_abs();
                     }
-                    let v = i32::from(reference[ry as usize * width + rx as usize]);
-                    sad += (c - v).unsigned_abs();
+                }
+                if sad < best.0 {
+                    best = (sad, [dr, dc]);
                 }
             }
-            if sad < best.0 {
-                best = (sad, [dr, dc]);
-            }
         }
+        (best.1, best.0)
     }
-    (best.1, best.0)
+
+    fn height(&self) -> usize {
+        self.cur.len() / self.width
+    }
 }
 
 /// A plane view of a u8 plane.
@@ -385,139 +412,301 @@ pub fn inter_chooser_me(
         me.run(&planes, &blocks, &mut out)?;
         (0..count).map(|i| (out[i * 3], out[i * 3 + 1], out[i * 3 + 2])).collect()
     } else {
+        let sad = SadCtx { cur: cur.y, reference: reference.y, width };
         par_map(count, |i| {
             let (r, c) = (i / sb_cols, i % sb_cols);
-            let (mv, sad) =
-                sad_search(cur.y, reference.y, width, c * 64, r * 64, av2_gpu::RADIUS as i32);
+            let (mv, sad) = sad.search(c * 64, r * 64, 64, 64, av2_gpu::RADIUS as i32);
             (mv[0], mv[1], sad as i32)
         })
     };
     let bit_depth = 8;
-    let y_quant = Quant::of(header, 0, 64, 64);
-    let uv_quant = Quant::of(header, 1, 32, 32);
-    let y_tx = tx_size(64, 64);
-    let uv_tx = tx_size(32, 32);
-    // Per superblock: the chosen MV, the skip decision and the coded levels. All of it
-    // is independent of the other superblocks, so it is computed on several threads.
-    let sbs: Vec<InterSb> = par_map(count, |i| {
+    // Per superblock, choose a partition tree (square leaves down to 16x16). Superblocks
+    // are independent — ME is against the reference frame, not the current one — so
+    // they are chosen on the pool.
+    let trees: Vec<InterNode> = par_map(count, |i| {
         let (r, c) = (i / sb_cols, i % sb_cols);
-        let bx = c * 64;
-        let by = r * 64;
-        let (mr, mc, sad) = results[i];
-        let (_, zero_sad) = sad_search(cur.y, reference.y, width, bx, by, 0);
-        // The MV in 1/8 luma samples, on the half-pel grid (multiples of 4, the coded
-        // precision at mv_precision=4).
-        let mut mv8 = if sad < zero_sad as i32 { [mr * 8, mc * 8] } else { [0, 0] };
-        // Half-pel refinement around the integer MV, with the exact subpel prediction.
-        let ref_plane_y = plane_of(reference.y, width, height);
-        let bounds = av2_dsp::inter::Bounds::of(&ref_plane_y);
-        let pred_at = |mv8: [i32; 2]| {
-            let pos = av2_dsp::inter::Position::new(
-                (bx, by),
-                [mv8[0] * 2, mv8[1] * 2], // Position mvs are in 1/16 luma samples
-                [av2_bitstream::UNSCALED; 2],
-            );
-            av2_dsp::inter::translate(
-                &ref_plane_y,
-                &bounds,
-                &pos,
-                (64, 64),
-                0, // EIGHTTAP
-                av2_dsp::inter::Precision::Single,
-            )
-        };
-        let mut pred_y = pred_at(mv8);
-        let mut best_err = sse(cur.y, width, bx, by, 64, 64, &pred_y);
-        for d0 in [-8, -4, 0, 4, 8] {
-            for d1 in [-8, -4, 0, 4, 8] {
-                let cand = [mv8[0] + d0, mv8[1] + d1];
-                let pred = pred_at(cand);
-                let err = sse(cur.y, width, bx, by, 64, 64, &pred);
-                if err < best_err {
-                    best_err = err;
-                    pred_y = pred;
-                    mv8 = cand;
-                }
-            }
-        }
-        // Chroma at half resolution: 1/16 chroma samples = 1/8 luma samples.
-        let pred_uv = |plane: &[u8]| {
-            let rp = plane_of(plane, width / 2, height / 2);
-            let b = av2_dsp::inter::Bounds::of(&rp);
-            let pos =
-                av2_dsp::inter::Position::new((bx / 2, by / 2), mv8, [av2_bitstream::UNSCALED; 2]);
-            av2_dsp::inter::translate(&rp, &b, &pos, (32, 32), 0, av2_dsp::inter::Precision::Single)
-        };
-        let pred_u = pred_uv(reference.u);
-        let pred_v = pred_uv(reference.v);
-        let skip_err = sse(cur.y, width, bx, by, 64, 64, &pred_y)
-            + sse(cur.u, width / 2, bx / 2, by / 2, 32, 32, &pred_u)
-            + sse(cur.v, width / 2, bx / 2, by / 2, 32, 32, &pred_v);
-        let ry = residual_of_block(cur.y, width, bx, by, 64, 64, &pred_y);
-        let ru = residual_of_block(cur.u, width / 2, bx / 2, by / 2, 32, 32, &pred_u);
-        let rv = residual_of_block(cur.v, width / 2, bx / 2, by / 2, 32, 32, &pred_v);
-        let ly = quantize_levels(&ry, y_quant, y_tx);
-        let lu = quantize_levels(&ru, uv_quant, uv_tx);
-        let lv = quantize_levels(&rv, uv_quant, uv_tx);
-        let res_err = recon_error(cur.y, width, bx, by, 64, 64, y_tx, &pred_y, &ly, header, 0)
-            + recon_error(cur.u, width / 2, bx / 2, by / 2, 32, 32, uv_tx, &pred_u, &lu, header, 1)
-            + recon_error(cur.v, width / 2, bx / 2, by / 2, 32, 32, uv_tx, &pred_v, &lv, header, 2);
-        // Skip unless the residuals improve the error by more than their rough bit cost.
-        let nonzero = ly.iter().chain(&lu).chain(&lv).filter(|&&l| l != 0).count() as i64;
-        let rate_cost = nonzero * 16384 * i64::from(header.quant.base_q_idx.max(1)) / 100;
-        let skip = res_err + rate_cost >= skip_err;
-        InterSb { mv8, skip, ly, lu, lv }
+        choose_inter_node(cur, reference, header, Some(results[i]), c * 64, r * 64, 64, 64)
     });
-    // Emit per superblock, tracking the MVs for the reference base of later blocks.
+    // Emit in raster order, tracking the MV of each mi for the reference base of later
+    // blocks.
     let mut out = Chooser { answers: VecDeque::new() };
-    let mut mvs = vec![[0i32; 2]; count];
-    for i in 0..count {
-        let (r, c) = (i / sb_cols, i % sb_cols);
-        // The reference MV base: the motion vector of the block above or left, else zero.
-        let refmv = if r > 0 {
-            mvs[(r - 1) * sb_cols + c]
-        } else if c > 0 {
-            mvs[r * sb_cols + c - 1]
-        } else {
-            [0, 0]
-        };
-        let sb = &sbs[i];
-        mvs[i] = sb.mv8;
-        let mvd = [sb.mv8[0] - refmv[0], sb.mv8[1] - refmv[1]]; // in 1/8 sample units
-        out.sym(0); // do_split: no
-        out.sym(1); // is_inter
-        out.sym(usize::from(sb.skip)); // skip
-        if mvd == [0, 0] {
-            out.sym(0); // single_mode: NEARMV
-            out.sym(0); // drl: none
-        } else {
-            out.sym(2); // single_mode: NEWMV (NEARMV + 2)
-            out.sym(0); // drl: none
-            for answer in av2_bitstream::mv_answers(mvd, 4) {
-                match answer {
-                    av2_bitstream::MvAnswer::Sym(s) => out.sym(s),
-                    av2_bitstream::MvAnswer::Bit(b) => out.bit(b),
-                }
-            }
-        }
-        if !sb.skip {
-            out.sym(0); // tx_do_partition: no
-            tx_answers(&mut out, 0, y_tx, &sb.ly, bit_depth);
-            tx_answers(&mut out, 1, uv_tx, &sb.lu, bit_depth);
-            tx_answers(&mut out, 2, uv_tx, &sb.lv, bit_depth);
-        }
+    let mi_cols = width / 4;
+    let mi_rows = height / 4;
+    let mut mi_mvs = vec![[0i32; 2]; mi_rows * mi_cols];
+    for tree in &trees {
+        emit_inter_node(&mut out, tree, &mut mi_mvs, mi_cols, mi_rows, bit_depth);
     }
     Ok(out)
 }
 
-/// What one inter superblock contributes to the stream: the chosen MV (1/8 luma
-/// samples, half-pel grid), the skip decision and the coded levels.
+/// The MV a block is predicted from with drl=0: the first neighbor block in the
+/// find-mv-stack scan order (section 7.12.2.1) that exists, else zero. `mi_mvs` holds the
+/// MV of every already-emitted 4x4 unit.
+fn inter_refmv(
+    mi_mvs: &[[i32; 2]],
+    mi_cols: usize,
+    mi_rows: usize,
+    mr: usize,
+    mc: usize,
+    h4: usize,
+    w4: usize,
+) -> [i32; 2] {
+    let border = mr.is_multiple_of(16);
+    let b4 = usize::from(border);
+    let (mr, mc) = (mr as isize, mc as isize);
+    let (h4, w4) = (h4 as isize, w4 as isize);
+    let cells = [
+        Some((mr + h4 - 1, mc - 1)),
+        Some((mr - 1, mc + w4 - 1 - b4 as isize)),
+        (h4 >= 2).then_some((mr, mc - 1)),
+        (w4 >= if border { 4 } else { 2 }).then_some((mr - 1, mc)),
+        // (mr + h4, mc - 1) is below the block: not decoded yet, so never a candidate.
+        (w4 <= 16).then_some((mr - 1, mc + if border { w4.max(2) } else { w4 })),
+        Some((mr - 1, mc - 1 - b4 as isize)),
+    ];
+    for (r, c) in cells.into_iter().flatten() {
+        if r >= 0 && c >= 0 && (r as usize) < mi_rows && (c as usize) < mi_cols {
+            return mi_mvs[r as usize * mi_cols + c as usize];
+        }
+    }
+    [0, 0]
+}
+
+/// One node of an inter frame's partition tree: a leaf block, or a 4-way square split
+/// (coded as HORZ then VERT, like intra blocks).
+struct InterNode {
+    bx: usize,
+    by: usize,
+    w: usize,
+    h: usize,
+    kids: Vec<InterNode>,
+    leaf: Option<InterSb>,
+    error: i64,
+}
+
+/// Chooses one inter node: the leaf alone, or split into four squares.
+#[allow(clippy::too_many_arguments)]
+fn choose_inter_node(
+    cur: &Frame,
+    reference: &Frame,
+    header: &FrameHeader,
+    sb_me: Option<(i32, i32, i32)>,
+    bx: usize,
+    by: usize,
+    w: usize,
+    h: usize,
+) -> InterNode {
+    let leaf = eval_inter_leaf(cur, reference, header, sb_me, bx, by, w, h);
+    let mut best = InterNode { bx, by, w, h, kids: Vec::new(), leaf: Some(leaf), error: 0 };
+    best.error = best.leaf.as_ref().unwrap().error;
+    if w > 16 && h > 16 && w == h {
+        let half = w / 2;
+        let mut kids = Vec::with_capacity(4);
+        let mut err = SPLIT_COST;
+        for (dy, dx) in [(0, 0), (0, half), (half, 0), (half, half)] {
+            let kid = choose_inter_node(cur, reference, header, None, bx + dx, by + dy, half, half);
+            err += kid.error;
+            kids.push(kid);
+        }
+        if err < best.error {
+            best = InterNode { bx, by, w, h, kids, leaf: None, error: err };
+        }
+    }
+    best
+}
+
+/// Evaluates one inter leaf: integer ME (the superblock's GPU/CPU result at 64x64),
+/// half-pel refinement, the skip decision and the coded levels.
+#[allow(clippy::too_many_arguments)]
+fn eval_inter_leaf(
+    cur: &Frame,
+    reference: &Frame,
+    header: &FrameHeader,
+    sb_me: Option<(i32, i32, i32)>,
+    bx: usize,
+    by: usize,
+    w: usize,
+    h: usize,
+) -> InterSb {
+    let width = cur.width;
+    let height = cur.height;
+    let sad_ctx = SadCtx { cur: cur.y, reference: reference.y, width };
+    let (mr, mc, sad) = match sb_me {
+        Some(r) if w == 64 && h == 64 => r,
+        _ => {
+            let (mv, sad) = sad_ctx.search(bx, by, w, h, av2_gpu::RADIUS as i32);
+            (mv[0], mv[1], sad as i32)
+        }
+    };
+    let (_, zero_sad) = sad_ctx.search(bx, by, w, h, 0);
+    // The MV in 1/8 luma samples, on the half-pel grid (multiples of 4, the coded
+    // precision at mv_precision=4).
+    let mut mv8 = if sad < zero_sad as i32 { [mr * 8, mc * 8] } else { [0, 0] };
+    // Half-pel refinement around the integer MV, with the exact subpel prediction.
+    let ref_plane_y = plane_of(reference.y, width, height);
+    let bounds = av2_dsp::inter::Bounds::of(&ref_plane_y);
+    let pred_at = |mv8: [i32; 2]| {
+        let pos = av2_dsp::inter::Position::new(
+            (bx, by),
+            [mv8[0] * 2, mv8[1] * 2], // Position mvs are in 1/16 luma samples
+            [av2_bitstream::UNSCALED; 2],
+        );
+        av2_dsp::inter::translate(
+            &ref_plane_y,
+            &bounds,
+            &pos,
+            (w, h),
+            0, // EIGHTTAP
+            av2_dsp::inter::Precision::Single,
+        )
+    };
+    let mut pred_y = pred_at(mv8);
+    let mut best_err = sse(cur.y, width, bx, by, w, h, &pred_y);
+    for d0 in [-8, -4, 0, 4, 8] {
+        for d1 in [-8, -4, 0, 4, 8] {
+            let cand = [mv8[0] + d0, mv8[1] + d1];
+            let pred = pred_at(cand);
+            let err = sse(cur.y, width, bx, by, w, h, &pred);
+            if err < best_err {
+                best_err = err;
+                pred_y = pred;
+                mv8 = cand;
+            }
+        }
+    }
+    // Chroma at half resolution: 1/16 chroma samples = 1/8 luma samples.
+    let pred_uv = |plane: &[u8]| {
+        let rp = plane_of(plane, width / 2, height / 2);
+        let b = av2_dsp::inter::Bounds::of(&rp);
+        let pos =
+            av2_dsp::inter::Position::new((bx / 2, by / 2), mv8, [av2_bitstream::UNSCALED; 2]);
+        av2_dsp::inter::translate(
+            &rp,
+            &b,
+            &pos,
+            (w / 2, h / 2),
+            0,
+            av2_dsp::inter::Precision::Single,
+        )
+    };
+    let pred_u = pred_uv(reference.u);
+    let pred_v = pred_uv(reference.v);
+    let y_tx = tx_size(w, h);
+    let uv_tx = tx_size(w / 2, h / 2);
+    let y_quant = Quant::of(header, 0, w, h);
+    let uv_quant = Quant::of(header, 1, w / 2, h / 2);
+    let skip_err = sse(cur.y, width, bx, by, w, h, &pred_y)
+        + sse(cur.u, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_u)
+        + sse(cur.v, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_v);
+    let ry = residual_of_block(cur.y, width, bx, by, w, h, &pred_y);
+    let ru = residual_of_block(cur.u, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_u);
+    let rv = residual_of_block(cur.v, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_v);
+    let ly = quantize_levels(&ry, y_quant, y_tx);
+    let lu = quantize_levels(&ru, uv_quant, uv_tx);
+    let lv = quantize_levels(&rv, uv_quant, uv_tx);
+    let res_err = recon_error(cur.y, width, bx, by, w, h, y_tx, &pred_y, &ly, header, 0)
+        + recon_error(
+            cur.u,
+            width / 2,
+            bx / 2,
+            by / 2,
+            w / 2,
+            h / 2,
+            uv_tx,
+            &pred_u,
+            &lu,
+            header,
+            1,
+        )
+        + recon_error(
+            cur.v,
+            width / 2,
+            bx / 2,
+            by / 2,
+            w / 2,
+            h / 2,
+            uv_tx,
+            &pred_v,
+            &lv,
+            header,
+            2,
+        );
+    // Skip unless the residuals improve the error by more than their rough bit cost.
+    let nonzero = ly.iter().chain(&lu).chain(&lv).filter(|&&l| l != 0).count() as i64;
+    let rate_cost = nonzero * 16384 * i64::from(header.quant.base_q_idx.max(1)) / 100;
+    let skip = res_err + rate_cost >= skip_err;
+    let error = if skip { skip_err } else { res_err };
+    InterSb { mv8, skip, ly, lu, lv, error }
+}
+
+/// Emits one inter node: partition symbols, then per leaf the mode, MV and coefficients.
+fn emit_inter_node(
+    out: &mut Chooser,
+    node: &InterNode,
+    mi_mvs: &mut [[i32; 2]],
+    mi_cols: usize,
+    mi_rows: usize,
+    bit_depth: u32,
+) {
+    if !node.kids.is_empty() {
+        // A 4-way square split: HORZ (two halves), then VERT inside each half.
+        out.sym(1); // do_split
+        out.sym(0); // rect_type: 0 -> HORZ
+        for half in 0..2 {
+            out.sym(1); // do_split
+            out.sym(1); // rect_type: 1 -> VERT
+            for k in 0..2 {
+                emit_inter_node(out, &node.kids[half * 2 + k], mi_mvs, mi_cols, mi_rows, bit_depth);
+            }
+        }
+        return;
+    }
+    let sb = node.leaf.as_ref().expect("a leaf");
+    let (bx, by, w, h) = (node.bx, node.by, node.w, node.h);
+    // The reference MV base: the first neighbor in the find-mv-stack scan order
+    // (section 7.12.2.1) that exists, else zero. The cells are all above or left of the
+    // block, so their MVs are already emitted.
+    let (mr, mc) = (by / 4, bx / 4);
+    let refmv = inter_refmv(mi_mvs, mi_cols, mi_rows, mr, mc, h / 4, w / 4);
+    for j in 0..h / 4 {
+        for i in 0..w / 4 {
+            mi_mvs[(mr + j) * mi_cols + mc + i] = sb.mv8;
+        }
+    }
+    let mvd = [sb.mv8[0] - refmv[0], sb.mv8[1] - refmv[1]]; // in 1/8 sample units
+    out.sym(0); // do_split: no
+    out.sym(1); // is_inter
+    out.sym(usize::from(sb.skip)); // skip
+    if mvd == [0, 0] {
+        out.sym(0); // single_mode: NEARMV
+        out.sym(0); // drl: none
+    } else {
+        out.sym(2); // single_mode: NEWMV (NEARMV + 2)
+        out.sym(0); // drl: none
+        for answer in av2_bitstream::mv_answers(mvd, 4) {
+            match answer {
+                av2_bitstream::MvAnswer::Sym(s) => out.sym(s),
+                av2_bitstream::MvAnswer::Bit(b) => out.bit(b),
+            }
+        }
+    }
+    if !sb.skip {
+        out.sym(0); // tx_do_partition: no
+        tx_answers(out, 0, tx_size(w, h), &sb.ly, bit_depth, true);
+        tx_answers(out, 1, tx_size(w / 2, h / 2), &sb.lu, bit_depth, false);
+        tx_answers(out, 2, tx_size(w / 2, h / 2), &sb.lv, bit_depth, false);
+    }
+}
+
+/// What one inter leaf contributes to the stream: the chosen MV (1/8 luma samples,
+/// half-pel grid), the skip decision, the coded levels and the resulting error.
 struct InterSb {
     mv8: [i32; 2],
     skip: bool,
     ly: Vec<i32>,
     lu: Vec<i32>,
     lv: Vec<i32>,
+    error: i64,
 }
 
 /// The squared error of a prediction against the original block.
@@ -532,7 +721,8 @@ fn sse(orig: &[u8], stride: usize, bx: usize, by: usize, w: usize, h: usize, pre
     err
 }
 
-/// The residual of a block in coded order, 2x2-averaged for 64x64 blocks.
+/// The residual of a block in coded order, averaged per coded coefficient for
+/// transforms larger than 32 (2x2 for 64x64).
 fn residual_of_block(
     orig: &[u8],
     stride: usize,
@@ -542,21 +732,7 @@ fn residual_of_block(
     h: usize,
     pred: &[i32],
 ) -> Vec<i32> {
-    let sample = |x: usize, y: usize| i32::from(orig[y * stride + x]);
-    if (w, h) == (64, 64) {
-        let mut residual = vec![0i32; 32 * 32];
-        for j in 0..32 {
-            for i in 0..32 {
-                let r = |dx: usize, dy: usize| {
-                    sample(bx + 2 * i + dx, by + 2 * j + dy) - pred[(2 * j + dy) * w + 2 * i + dx]
-                };
-                residual[j * 32 + i] = (r(0, 0) + r(1, 0) + r(0, 1) + r(1, 1) + 2) / 4;
-            }
-        }
-        residual
-    } else {
-        (0..h * w).map(|k| sample(bx + k % w, by + k / w) - pred[k]).collect()
-    }
+    residual_of_tx_at(orig, stride, bx, by, tx_size(w, h), pred)
 }
 
 /// The quantized levels of a residual: forward DCT, then quantization.
@@ -1380,11 +1556,11 @@ impl<'a> Ctx<'a> {
         let mut at = 0;
         for &(ttx, _, _) in &txs {
             let n = ttx.coded_dims().0 * ttx.coded_dims().1;
-            tx_answers(out, 0, ttx, &leaf.y.levels[at..at + n], bit_depth);
+            tx_answers(out, 0, ttx, &leaf.y.levels[at..at + n], bit_depth, false);
             at += n;
         }
-        tx_answers(out, 1, tx_size(w / 2, h / 2), &leaf.u.levels, bit_depth);
-        tx_answers(out, 2, tx_size(w / 2, h / 2), &leaf.v.levels, bit_depth);
+        tx_answers(out, 1, tx_size(w / 2, h / 2), &leaf.u.levels, bit_depth, false);
+        tx_answers(out, 2, tx_size(w / 2, h / 2), &leaf.v.levels, bit_depth, false);
         Ok(())
     }
 
