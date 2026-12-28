@@ -384,8 +384,10 @@ struct Submitter<'a, 'd> {
     references: &'a UsedReferences,
     picture: &'a Picture,
     submission: &'a mut Submission,
-    /// The ends of the submissions for refined motion vectors
-    points: Vec<Point>,
+    /// The ends of the submissions for refined motion vectors, with the slices they cover.
+    /// A band only waits for those whose slices it shares: the refined buffer is written per
+    /// 8x8 position, so disjoint row ranges never race.
+    points: Vec<(Point, std::ops::Range<usize>)>,
     /// That of the bands
     queue: Option<usize>,
     /// The number of inter passes in use
@@ -435,7 +437,7 @@ impl Submitter<'_, '_> {
             let is_ready = |_: &usize, (input, _): &mut InterPart| {
                 self.references.are_submitted(&input.needed)
             };
-            let ready: Vec<_> = refined.extract_if(.., is_ready).map(|(_, part)| part).collect();
+            let ready: Vec<_> = refined.extract_if(.., is_ready).collect();
             if !ready.is_empty() {
                 self.submit_refined(ready)?;
                 continue;
@@ -474,13 +476,18 @@ impl Submitter<'_, '_> {
         Ok(first..self.passes)
     }
 
-    fn submit_refined(&mut self, mut parts: Vec<InterPart>) -> Result<()> {
+    fn submit_refined(&mut self, mut parts: Vec<(usize, InterPart)>) -> Result<()> {
         while !parts.is_empty() {
-            let chunk: Vec<InterPart> =
+            let chunk: Vec<(usize, InterPart)> =
                 parts.drain(..self.refined_group.min(parts.len())).collect();
-            let passes = self.prepare(&chunk)?;
+            // The slices this chunk covers, in order.
+            let first = chunk.first().map(|(s, _)| *s).unwrap_or(0);
+            let last = chunk.last().map(|(s, _)| *s).unwrap_or(0);
+            let range = first..last + 1;
+            let chunk_parts: Vec<InterPart> = chunk.into_iter().map(|(_, part)| part).collect();
+            let passes = self.prepare(&chunk_parts)?;
             let mut needed = NeededRows::default();
-            chunk.iter().for_each(|(input, _)| needed.merge(&input.needed));
+            chunk_parts.iter().for_each(|(input, _)| needed.merge(&input.needed));
             let after = self.references.wait(&needed)?;
             let (context, inter, samples) = (self.context, &self.inter[passes], self.shared[0]);
             let point = self.submission.submit(Context::URGENT_QUEUE, after, |commands| {
@@ -488,8 +495,8 @@ impl Submitter<'_, '_> {
                 inter.iter().for_each(|pass| pass.record(commands, samples));
                 barrier(&context.device, commands, SHADER_ACCESS, HOST_READ);
             })?;
-            self.points.push(point);
-            self.save(chunk, point);
+            self.points.push((point, range));
+            self.save(chunk_parts, point);
         }
         Ok(())
     }
@@ -516,7 +523,15 @@ impl Submitter<'_, '_> {
         let mut after = self.references.wait(&needed)?;
         self.waited += start.elapsed();
         let queue = *self.queue.get_or_insert_with(|| context.choose_queue(after.iter().copied()));
-        after.extend(&self.points);
+        // Only the refined submissions of this band's slices can race with its writes to the
+        // refined buffer; other slices' writes are in disjoint rows.
+        let band_set: std::collections::BTreeSet<usize> = self.bands.slices(band).collect();
+        after.extend(
+            self.points
+                .iter()
+                .filter(|(_, range)| (range.start..range.end).any(|s| band_set.contains(&s)))
+                .map(|(point, _)| *point),
+        );
         let inter = &self.inter[inter];
         let (samples, transforms, last) = (self.shared[0], self.transforms, self.last);
         let is_whole = bands.count() == 1;

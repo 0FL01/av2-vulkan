@@ -132,7 +132,9 @@ detected at run time and must have a fallback.
 
 A frame that stores refined motion vectors is submitted in two parts. The first is inter
 prediction, which only needs the reference pictures. The CPU can then read the vectors
-and prepare the next frame while the GPU does the rest.
+and prepare the next frame while the GPU does the rest. Each band of the second part waits
+only for the refined submissions of its own slices: the refined buffer is written per 8x8
+position, so submissions for disjoint row ranges never race.
 
 ## Filter stage
 
