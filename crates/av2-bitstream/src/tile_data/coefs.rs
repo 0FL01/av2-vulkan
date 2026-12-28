@@ -2,7 +2,7 @@
 //! dequantization, section 7.14.4.
 use super::*;
 use crate::tables::lookup::*;
-use av2_dsp::scan::{scan, TxClass};
+use av2_dsp::scan::{TxClass, scan};
 use av2_dsp::tables::quant::{QM_OFFSET, QUANTIZER_MATRIX};
 use av2_dsp::transform::TxSize;
 
@@ -102,10 +102,10 @@ impl Levels {
         self.0[row * Self::STRIDE + col] = level;
     }
 
-    fn clear(&mut self, w: usize, h: usize) {
-        for row in self.0.chunks_mut(Self::STRIDE).take(h) {
-            row[..w].fill(0);
-        }
+    /// Clears the first `h` rows with one fill: the columns beyond the coefficients were
+    /// never written, and the rows are stored one after the other.
+    fn clear(&mut self, h: usize) {
+        self.0[..h * Self::STRIDE].fill(0);
     }
 }
 
@@ -246,15 +246,17 @@ impl<S: Symbols> TileParser<'_, S> {
         let quant = self.dequantizer(b, plane, size, tx_type, use_tcq);
 
         let ((cul_level, dc_category), (columns, rows)) = if use_fsc {
-            self.out.coefs.resize(start + tw * th, 0);
             let bob = scan.len() - eob;
             let result = self.fsc_coefs(size_ctx.min(2), scan, bob, tw, start)?;
-            for (pos, value) in self.out.coefs[start..].iter_mut().enumerate() {
+            // Dequantize the coefficients where they are stored. There is no quantizer
+            // matrix for an identity transform, so only the first one needs its position.
+            let coefs = &mut self.out.coefs[start..];
+            for (i, value) in coefs.iter_mut().enumerate() {
                 if *value != 0 {
-                    *value = quant.apply(pos, value.unsigned_abs(), *value < 0);
+                    *value = quant.apply_plain(i == 0, value.unsigned_abs(), *value < 0);
                 }
             }
-            (result, (tw, th))
+            result
         } else {
             let count = |values: &[u8], n| values.iter().filter(|&&v| v == n).count();
             let edges = [&self.above[plane].dc[above], &self.left[plane].dc[left]];
@@ -274,7 +276,7 @@ impl<S: Symbols> TileParser<'_, S> {
         self.above[plane].dc[above_all].fill(dc_category);
         self.left[plane].level[left_all.clone()].fill(cul_level);
         self.left[plane].dc[left_all].fill(dc_category);
-        self.level.clear(columns, rows);
+        self.level.clear(rows);
         let (columns, rows) = (columns as u8, rows as u8);
         residual.coefs = Some(CoefRange { start: to_index(start)?, columns, rows });
         Ok(residual)
@@ -286,11 +288,7 @@ impl<S: Symbols> TileParser<'_, S> {
         let (sym, cdf) = (&mut self.sym, &mut self.coef_cdf);
         // The last symbol of the large sizes covers several classes.
         let extended = |sym: &mut S, symbol: usize, bits: u32| {
-            if symbol == 7 {
-                8 + sym.literal(bits) as usize
-            } else {
-                symbol + 1
-            }
+            if symbol == 7 { 8 + sym.literal(bits) as usize } else { symbol + 1 }
         };
         let class = match (w * h).ilog2() {
             4 => sym.symbol(&mut cdf.eob_pt_16[ctx]) + 1,
@@ -468,14 +466,12 @@ impl<S: Symbols> TileParser<'_, S> {
             .map_or(b.uv_mode, |angle| mode::wide_angle(b.uv_mode, size.dims(), angle).0);
         let tx_type = MODE_TO_TXFM[usize::from(dir)];
         let allowed = TX_TYPES_IN_SET[tx_set(size, false, 0)] >> tx_type & 1 != 0;
-        if allowed {
-            tx_type
-        } else {
-            DCT_DCT
-        }
+        if allowed { tx_type } else { DCT_DCT }
     }
 
-    /// The part of coeffs() for useFsc. Returns culLevel and dcCategory.
+    /// The part of coeffs() for useFsc. Returns culLevel and dcCategory, then the number
+    /// of columns and rows of the smallest rectangle around the coefficients, which is
+    /// what is stored, as for the other blocks.
     fn fsc_coefs(
         &mut self,
         size_ctx: usize,
@@ -483,10 +479,11 @@ impl<S: Symbols> TileParser<'_, S> {
         bob: usize,
         tw: usize,
         start: usize,
-    ) -> Result<(u8, u8)> {
+    ) -> Result<RegularResult> {
         let (sym, cdf, level) = (&mut self.sym, &mut self.coef_cdf, &mut self.level);
-        let quants = &mut self.out.coefs[start..];
-        let split = |pos: u16| (usize::from(pos) / tw, usize::from(pos) % tw);
+        let w_log2 = tw.ilog2();
+        let split = |pos: u16| (usize::from(pos >> w_log2), usize::from(pos) & (tw - 1));
+        let (mut rows, mut columns) = (0, 0);
         for (i, &pos) in scan[bob..].iter().enumerate() {
             let (row, col) = split(pos);
             let mut value = if i == 0 {
@@ -501,26 +498,31 @@ impl<S: Symbols> TileParser<'_, S> {
                 value += sym.symbol(&mut cdf.coeff_br_idtx[size_ctx][ctx]) as u8;
             }
             level.set(row, col, value);
+            if value != 0 {
+                rows = rows.max(row + 1);
+                columns = columns.max(col + 1);
+            }
         }
+        self.out.coefs.resize(start + rows * columns, 0);
+        let quants = &mut self.out.coefs[start..];
         let mut average = 0;
         let mut cul_level = 0;
         let mut dc_category = 0;
-        for &pos in scan {
+        // Only the positions from bob on have a level.
+        for &pos in &scan[bob..] {
             let (row, col) = split(pos);
             let value = level.get(row, col);
             if value == 0 {
                 continue;
             }
             let pos = usize::from(pos);
+            let at = row * columns + col;
             let sign_at = |available: bool, back: usize| {
-                if available {
-                    quants[pos - back].signum()
-                } else {
-                    0
-                }
+                if available { quants[at - back].signum() } else { 0 }
             };
-            let sum =
-                sign_at(col > 0, 1) + sign_at(row > 0, tw) + sign_at(row > 0 && col > 0, tw + 1);
+            let sum = sign_at(col > 0, 1)
+                + sign_at(row > 0, columns)
+                + sign_at(row > 0 && col > 0, columns + 1);
             let mut ctx = match sum {
                 3 => 5,
                 -3 => 6,
@@ -542,9 +544,9 @@ impl<S: Symbols> TileParser<'_, S> {
                 dc_category = if sign { 1 } else { 2 };
             }
             cul_level = (cul_level + quant).min(4);
-            quants[pos] = if sign { -(quant as i32) } else { quant as i32 };
+            quants[at] = if sign { -(quant as i32) } else { quant as i32 };
         }
-        Ok((cul_level as u8, dc_category))
+        Ok(((cul_level as u8, dc_category), (columns, rows)))
     }
 
     /// The part of coeffs() without useFsc.
@@ -777,13 +779,21 @@ impl Dequantizer {
         if let Some(matrix) = self.matrix {
             q = (q * u32::from(matrix[pos]) + 16) >> 5;
         }
+        self.scale(q, value, negative)
+    }
+
+    /// The same without a quantizer matrix, for the coefficient at the top left or another.
+    #[inline]
+    fn apply_plain(&self, dc: bool, value: u32, negative: bool) -> i32 {
+        debug_assert!(self.matrix.is_none());
+        self.scale(if dc { self.dc } else { self.ac }, value, negative)
+    }
+
+    #[inline]
+    fn scale(&self, q: u32, value: u32, negative: bool) -> i32 {
         let product = value.wrapping_mul(q) & 0xff_ffff;
         let magnitude = ((product + 4) >> self.shift) as i32;
-        if negative {
-            (-magnitude).max(-self.max)
-        } else {
-            magnitude.min(self.max - 1)
-        }
+        if negative { (-magnitude).max(-self.max) } else { magnitude.min(self.max - 1) }
     }
 }
 

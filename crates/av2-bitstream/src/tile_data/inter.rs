@@ -3,9 +3,9 @@
 //! None of these symbols depends on the value of a motion vector, so vectors are
 //! derived later from the values collected here.
 use super::*;
-use crate::inter_header::{interp_filter, motion_mode, InterHeader, TipFrameMode};
-use crate::tables::lookup::SIZE_GROUP;
 use crate::OpflRefine;
+use crate::inter_header::{InterHeader, TipFrameMode, interp_filter, motion_mode};
+use crate::tables::lookup::SIZE_GROUP;
 use inter_mode::*;
 use ref_frame::{INTRA, NONE, TIP};
 
@@ -16,24 +16,65 @@ const MV_PRECISION_EIGHTH_PEL: u8 = 6;
 
 const AMVD_INDEX_TO_MVD: [i32; 8] = [2, 4, 6, 8, 16, 32, 64, 128];
 
-/// A decoded neighbor, or `None` outside of the tile.
+/// A decoded neighbor, or `None` outside of the tile. Only what the mode information of
+/// the next blocks reads: copying the whole block for each of them took a measurable
+/// part of the parsing time.
 #[derive(Clone, Copy)]
 pub(super) struct Near {
     pub is_inter: bool,
     pub skip: bool,
-    pub inter: InterBlock,
+    /// RefFrame
+    pub ref_frame: [i8; 2],
+    pub skip_mode: bool,
+    pub most_probable_precision: bool,
+    pub mv_precision: u8,
+    pub interp_filter: u8,
+    pub motion_mode: u8,
+    pub use_amvd: bool,
+    /// Whether the prediction is masked, that is, not an average.
+    pub masked_compound: bool,
+    pub intrabc: Option<IntraBc>,
+}
+
+impl Near {
+    fn of_block(b: &Block) -> Self {
+        let inter = &b.inter;
+        Self {
+            is_inter: b.is_inter,
+            skip: b.skip,
+            ref_frame: inter.ref_frame,
+            skip_mode: inter.skip_mode,
+            most_probable_precision: inter.most_probable_precision,
+            mv_precision: inter.mv_precision,
+            interp_filter: inter.interp_filter,
+            motion_mode: inter.motion_mode,
+            use_amvd: inter.use_amvd,
+            masked_compound: inter.masked_compound(),
+            intrabc: inter.intrabc,
+        }
+    }
+
+    /// NSingle
+    fn single(&self) -> bool {
+        !is_reference(self.ref_frame[1])
+    }
 }
 
 impl Default for Near {
     fn default() -> Self {
-        Self { is_inter: false, skip: false, inter: InterBlock::intra(0) }
-    }
-}
-
-impl Near {
-    /// NSingle
-    fn single(&self) -> bool {
-        !is_reference(self.inter.ref_frame[1])
+        Self {
+            is_inter: false,
+            skip: false,
+            ref_frame: [ref_frame::INTRA, ref_frame::NONE],
+            skip_mode: false,
+            most_probable_precision: false,
+            mv_precision: 0,
+            interp_filter: 0,
+            motion_mode: 0,
+            use_amvd: false,
+            masked_compound: false,
+            intrabc: None,
+        }
     }
 }
 
@@ -128,7 +169,7 @@ impl<S: Symbols> TileParser<'_, S> {
         let mut near = NearBlocks::default();
         for (row, col) in [(r + h4 - 1, c - 1), (r - 1, c + w4 - 1), (r, c - 1), (r - 1, c)] {
             if let Some(n) = self.neighbor(row, col) {
-                let n = Near { is_inter: n.is_inter, skip: n.skip, inter: n.inter };
+                let n = Near::of_block(n);
                 if near.all.len() < 2 {
                     near.all.push(n);
                 }
@@ -218,7 +259,7 @@ impl<S: Symbols> TileParser<'_, S> {
             && self.inter_header()?.skip_mode.is_some()
             && Self::compound_allowed(b.size)
         {
-            let ctx = near.all.iter().filter(|n| n.inter.skip_mode).count();
+            let ctx = near.all.iter().filter(|n| n.skip_mode).count();
             b.inter.skip_mode = self.sym.flag(&mut self.cdf.skip_mode[ctx]);
         }
         b.is_inter = b.inter.skip_mode
@@ -347,11 +388,11 @@ impl<S: Symbols> TileParser<'_, S> {
         m.mv_precision = header.mv_precision;
         m.most_probable_precision = true;
         if !m.use_amvd && header.per_block_mv_precision && has_newmv(mode) {
-            let ctx = near.same_row.iter().filter(|n| n.inter.most_probable_precision).count();
+            let ctx = near.same_row.iter().filter(|n| n.most_probable_precision).count();
             m.most_probable_precision =
                 self.sym.flag(&mut self.cdf.use_most_probable_precision[ctx]);
             if !m.most_probable_precision {
-                let lower = |n: &Near| n.inter.mv_precision < header.mv_precision;
+                let lower = |n: &Near| n.mv_precision < header.mv_precision;
                 let ctx = usize::from(near.same_row.iter().any(lower));
                 let kind = usize::from(header.mv_precision - MV_PRECISION_HALF_PEL);
                 let index = self.sym.symbol(&mut self.cdf.pb_mv_precision[ctx][kind]) as u8;
@@ -432,8 +473,8 @@ impl<S: Symbols> TileParser<'_, S> {
                 interp_filter::EIGHTTAP
             } else {
                 let of = |i: usize| {
-                    let n = near.same_row.get(i).filter(|n| n.inter.ref_frame.contains(&refs[0]));
-                    n.map_or(3, |n| usize::from(n.inter.interp_filter))
+                    let n = near.same_row.get(i).filter(|n| n.ref_frame.contains(&refs[0]));
+                    n.map_or(3, |n| usize::from(n.interp_filter))
                 };
                 let ctx = match (of(0), of(1)) {
                     (left, above) if left == above => left,
@@ -463,7 +504,7 @@ impl<S: Symbols> TileParser<'_, S> {
             && size.w4().min(size.h4()) >= 2
             && size == self.chroma_size
         {
-            let ctx = near.all.iter().filter(|n| n.inter.ref_frame[0] == TIP).count();
+            let ctx = near.all.iter().filter(|n| n.ref_frame[0] == TIP).count();
             if self.sym.flag(&mut self.cdf.tip_mode[ctx]) {
                 b.inter.ref_frame = [TIP, NONE];
                 return Ok(());
@@ -482,7 +523,7 @@ impl<S: Symbols> TileParser<'_, S> {
         // count_refs() of a reference, compared to that of all later ones.
         let mut counts = [0u8; 8];
         for n in near.all.iter() {
-            for frame in n.inter.ref_frame {
+            for frame in n.ref_frame {
                 if (0..num_refs as i8).contains(&frame) {
                     counts[frame as usize] += 1;
                 }
@@ -592,7 +633,7 @@ impl<S: Symbols> TileParser<'_, S> {
             NEW_NEWMV => 7 + optflow,
             _ => return false,
         };
-        let same = |n: &&Near| n.inter.ref_frame[0] == m.ref_frame[0] && n.inter.use_amvd;
+        let same = |n: &&Near| n.ref_frame[0] == m.ref_frame[0] && n.use_amvd;
         let ctx = near.all.iter().filter(same).count();
         self.seq.enable_adaptive_mvd && self.sym.flag(&mut self.cdf.use_amvd[index][ctx])
     }
@@ -609,9 +650,9 @@ impl<S: Symbols> TileParser<'_, S> {
     ) {
         let mode = b.y_mode;
         let enabled = |mode: u8| header.motion_modes >> mode & 1 != 0;
-        let warps = near.same_row.iter().filter(|n| n.inter.motion_mode >= motion_mode::LOCALWARP);
+        let warps = near.same_row.iter().filter(|n| n.motion_mode >= motion_mode::LOCALWARP);
         let warps = warps.count();
-        let local = near.same_row.iter().filter(|n| n.inter.motion_mode == motion_mode::LOCALWARP);
+        let local = near.same_row.iter().filter(|n| n.motion_mode == motion_mode::LOCALWARP);
         let local_ctx = local.count() + usize::from(warps > 0);
         if mode == WARPMV {
             m.motion_mode = motion_mode::DELTAWARP;
@@ -718,8 +759,8 @@ impl<S: Symbols> TileParser<'_, S> {
             return false;
         }
         let of = |i: usize| match near.all.get(i) {
-            Some(n) if !n.single() => usize::from(n.inter.masked_compound()),
-            Some(n) if header.furthest_future.map(|f| f as i8) == Some(n.inter.ref_frame[0]) => 2,
+            Some(n) if !n.single() => usize::from(n.masked_compound),
+            Some(n) if header.furthest_future.map(|f| f as i8) == Some(n.ref_frame[0]) => 2,
             _ => 0,
         };
         let ctxs = [of(0), of(1)];
@@ -922,7 +963,7 @@ fn has_wedges(size: BlockSize) -> bool {
 /// skip_mode_frames()
 fn skip_mode_frames(header: &InterHeader, near: &NearBlocks) -> Result<[i8; 2]> {
     for n in near.all.iter() {
-        let frames = n.inter.ref_frame;
+        let frames = n.ref_frame;
         if frames[0] == TIP {
             let [Some(a), Some(b)] = header.closest else {
                 return Err(Error::Invalid("TIP references"));
@@ -944,7 +985,7 @@ fn skip_mode_frames(header: &InterHeader, near: &NearBlocks) -> Result<[i8; 2]> 
 fn comp_mode_context(header: &InterHeader, near: &[Near]) -> usize {
     // check_backward()
     let backward = |n: &Near| {
-        let frame = n.inter.ref_frame[0];
+        let frame = n.ref_frame[0];
         frame == TIP || is_reference(frame) && header.frame_distance[frame as usize] < 0
     };
     match near {

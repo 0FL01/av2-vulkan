@@ -13,7 +13,7 @@ mod tx_size;
 pub use modes::{uv_mode_index_of, y_mode_index_of};
 
 use crate::block::*;
-use crate::frame::{WienerNs, WIENER_NS_TAPS_K, WIENER_NS_TAPS_MIN};
+use crate::frame::{WIENER_NS_TAPS_K, WIENER_NS_TAPS_MIN, WienerNs};
 use crate::symbol::Symbols;
 use crate::tables::cdf::{CoefCdfs, ModeCdfs, MvCdfs};
 use crate::{Cdfs, ChromaFormat, Error, FrameHeader, Result, SequenceHeader};
@@ -41,31 +41,45 @@ struct WienerBank {
     size: usize,
 }
 
-/// BlockDecoded: which 4x4 units around a superblock are available.
+/// BlockDecoded: which 4x4 units around a superblock are available. One bit per unit:
+/// filling a rectangle takes a few word operations instead of a call to memset for each
+/// of its rows.
 struct DecodedFlags {
-    flags: Vec<bool>,
+    /// Words per row of units: three hold the 131 units that can be asked for.
+    words: Box<[u64; 3 * 66]>,
 }
 
 impl DecodedFlags {
-    /// Superblocks are up to 64 units wide; one unit left and one more superblock
-    /// to the right can be asked for.
-    const STRIDE: usize = 2 * 64 + 2;
+    const WORDS: usize = 3;
 
     fn new() -> Self {
-        Self { flags: vec![false; Self::STRIDE * 66] }
-    }
-
-    fn index(row: isize, col: isize) -> usize {
-        (row + 1) as usize * Self::STRIDE + (col + 1) as usize
+        Self { words: Box::new([0; Self::WORDS * 66]) }
     }
 
     fn get(&self, row: isize, col: isize) -> bool {
-        self.flags[Self::index(row, col)]
+        let bit = (col + 1) as usize;
+        self.words[(row + 1) as usize * Self::WORDS + bit / 64] >> (bit % 64) & 1 != 0
     }
 
     fn fill(&mut self, rows: Range<isize>, cols: Range<isize>, value: bool) {
+        // The bits of the columns, counted from one unit left of the superblock.
+        let (first_bit, end_bit) = ((cols.start + 1) as usize, (cols.end + 1) as usize);
+        if first_bit >= end_bit {
+            return;
+        }
+        let ones = |n: usize| if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+        let (first, last) = (first_bit / 64, (end_bit - 1) / 64);
         for row in rows {
-            self.flags[Self::index(row, cols.start)..Self::index(row, cols.end)].fill(value);
+            let words = &mut self.words[(row + 1) as usize * Self::WORDS..][..Self::WORDS];
+            for (i, word) in words.iter_mut().enumerate().take(last + 1).skip(first) {
+                let mask =
+                    ones(end_bit.saturating_sub(64 * i)) & !ones(first_bit.saturating_sub(64 * i));
+                if value {
+                    *word |= mask;
+                } else {
+                    *word &= !mask;
+                }
+            }
         }
     }
 }
@@ -295,11 +309,7 @@ impl<S: Symbols> TileParser<'_, S> {
     }
 
     fn subsampling(&self, plane: usize) -> (u32, u32) {
-        if plane > 0 {
-            self.ss
-        } else {
-            (0, 0)
-        }
+        if plane > 0 { self.ss } else { (0, 0) }
     }
 
     fn is_inside(&self, row: isize, col: isize) -> bool {

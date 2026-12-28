@@ -1,7 +1,7 @@
 //! Intra block copy, which predicts a block from an earlier part of the same frame.
 //!
 //! Such a block counts as an inter block with an intra reference frame.
-use super::inter::{NearBlocks, MV_PRECISION_ONE_PEL, MV_PRECISION_QUARTER_PEL};
+use super::inter::{MV_PRECISION_ONE_PEL, MV_PRECISION_QUARTER_PEL, NearBlocks};
 use super::*;
 use crate::inter_header::interp_filter;
 
@@ -12,7 +12,7 @@ impl<S: Symbols> TileParser<'_, S> {
         if self.h.intrabc.is_none() || !b.has_luma || !small || b.size == BlockSize::B64X64 {
             return;
         }
-        let ctx = near.same_row.iter().filter(|n| n.inter.intrabc.is_some()).count();
+        let ctx = near.same_row.iter().filter(|n| n.intrabc.is_some()).count();
         if self.sym.flag(&mut self.cdf.intrabc[ctx]) {
             b.is_inter = true;
             b.inter.intrabc = Some(IntraBc { has_mvd: false, precision: 0, morph: false });
@@ -41,7 +41,7 @@ impl<S: Symbols> TileParser<'_, S> {
         }
         let allowed =
             !self.is_inter_frame() && self.h.allow_screen_content_tools && self.seq.enable_bawp;
-        let ctx = near.same_row.iter().filter(|n| n.inter.intrabc.is_some_and(|i| i.morph));
+        let ctx = near.same_row.iter().filter(|n| n.intrabc.is_some_and(|i| i.morph));
         let morph = allowed && self.sym.flag(&mut self.cdf.morph_pred[ctx.count()]);
         b.inter.intrabc = Some(IntraBc { has_mvd, precision, morph });
         b.inter.interp_filter = interp_filter::BILINEAR;

@@ -35,11 +35,7 @@ pub trait Symbols {
         let w = n.ilog2() + 1;
         let m = (1 << w) - n;
         let v = self.literal(w - 1);
-        if v < m {
-            v
-        } else {
-            (v << 1) - m + self.literal(1)
-        }
+        if v < m { v } else { (v << 1) - m + self.literal(1) }
     }
 }
 
@@ -105,37 +101,28 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// Like the other code in [`SymbolDecoder::symbol`], but without branches that depend
-    /// on the symbol. The compiler turns the operations on eight lanes into single
-    /// instructions.
+    /// on the symbol: every lane is computed the same way in plain loops, so that the
+    /// compiler can use SIMD instructions for them.
     #[inline]
     fn symbol_in_lanes<const LEN: usize>(&mut self, cdf: &mut [u16; LEN]) -> usize {
-        type Lanes = [u16; 8];
-        #[inline(always)]
-        fn lanes(f: impl Fn(usize) -> u16) -> Lanes {
-            let mut lanes = [0; 8];
-            for i in 0..8 {
-                lanes[i] = f(i);
-            }
-            lanes
-        }
         let n = LEN - 1;
         let value = (self.window >> 48) as u16;
         let range = (self.range & 0xff00) as u16;
-        // The first n - 1 lanes are probabilities. The others do not matter.
+        // The lanes are the probabilities of the symbols; lanes beyond the alphabet stay zero.
         let count = LEN.min(8);
         let mut p = [0u16; 8];
         p[..count].copy_from_slice(&cdf[..count]);
         let increments = &INCREMENTS[n - 2];
         let used = &USED[n - 1];
-        let rest = lanes(|i| 32768u16.wrapping_sub(p[i]));
-        // Where the range of each symbol starts, zero for the last one:
-        // ((range >> 8) * scaled >> 7) << 3
-        let scaled = lanes(|i| (((rest[i] >> 7) << 4) + increments[i]) << 1);
-        let start = lanes(|i| ((u32::from(range) * u32::from(scaled[i])) >> 16) as u16);
-        let start = lanes(|i| (start[i] << 3) & used[i]);
-        // All bits are set for the symbol and those after it.
-        let after = lanes(|i| if start[i] <= value { u16::MAX } else { 0 });
-        let symbol = lanes(|i| !after[i] & 1).iter().sum::<u16>() as usize & 7;
+        let mut rest = [0u16; 8];
+        let mut start = [0u16; 8];
+        for i in 0..8 {
+            rest[i] = 32768u16.wrapping_sub(p[i]);
+            // ((32768 - p) >> 7 << 4 + increment) << 1
+            let scaled = ((rest[i] >> 7) << 5).wrapping_add(increments[i] << 1);
+            start[i] = ((((u32::from(range) * u32::from(scaled)) >> 16) as u16) << 3) & used[i];
+        }
+        let symbol = start.iter().filter(|&&s| s > value).count();
         if self.update_cdfs {
             let uses = cdf[n];
             let interval = usize::from(uses > 15) + usize::from(uses > 31);
@@ -143,10 +130,12 @@ impl<'a> SymbolDecoder<'a> {
             debug_assert!(usize::from(cdf[n - 1]) < PARA_ADJUSTMENT_LIST.len());
             let adjustment = PARA_ADJUSTMENT_LIST[usize::from(cdf[n - 1])][interval];
             let rate = (3 + interval as i32 + n.ilog2().min(2) as i32 + i32::from(adjustment)) & 15;
-            let less = lanes(|i| p[i] >> rate);
-            let more = lanes(|i| rest[i] >> rate);
-            let change = lanes(|i| (more[i] & after[i]).wrapping_sub(less[i] & !after[i]));
-            let p = lanes(|i| p[i].wrapping_add(change[i] & used[i]));
+            for i in 0..8 {
+                let less = p[i] >> rate;
+                let more = rest[i] >> rate;
+                let change = if start[i] <= value { more } else { less.wrapping_neg() };
+                p[i] = p[i].wrapping_add(change & used[i]);
+            }
             cdf[..count].copy_from_slice(&p[..count]);
             cdf[n] = uses + u16::from(uses < 32);
         }
