@@ -44,14 +44,22 @@ impl Symbols for Chooser {
     fn symbol<const LEN: usize>(&mut self, _cdf: &mut [u16; LEN]) -> usize {
         match self.answers.pop_front() {
             Some(Answer::Sym(s)) => s,
-            other => panic!("expected a symbol, got {other:?}"),
+            other => panic!(
+                "expected a symbol, got {other:?}; {} left, next: {:?}",
+                self.answers.len(),
+                self.answers.iter().take(10).collect::<Vec<_>>()
+            ),
         }
     }
 
     fn bit(&mut self) -> bool {
         match self.answers.pop_front() {
             Some(Answer::Bit(b)) => b,
-            other => panic!("expected a bit, got {other:?}"),
+            other => panic!(
+                "expected a bit, got {other:?}; {} left, next: {:?}",
+                self.answers.len(),
+                self.answers.iter().take(10).collect::<Vec<_>>()
+            ),
         }
     }
 
@@ -118,8 +126,16 @@ fn tx_answers(
 ) {
     let (tw, th) = size.coded_dims();
     let scan = scan(tw.ilog2(), th.ilog2(), TxClass::TwoD);
-    let eob = scan.iter().rposition(|&pos| levels[usize::from(pos)] != 0).map_or(0, |i| i + 1);
-    let _ = (tw, th);
+    let area = tw * th;
+    // read_eob() extends the last eob_pt symbol with 1 bit for 16x16 and 2 bits for
+    // larger transforms; its largest class caps eob at 1024, so bigger transforms
+    // cannot code more than the first 1024 coefficients.
+    let eob_cap = if area > 1024 { 1024 } else { area };
+    let eob = scan
+        .iter()
+        .rposition(|&pos| levels[usize::from(pos)] != 0)
+        .map_or(0, |i| i + 1)
+        .min(eob_cap);
     // txb_skip: flag true means all coefficients are zero.
     out.sym(usize::from(eob == 0));
     if eob == 0 {
@@ -132,7 +148,8 @@ fn tx_answers(
         out.sym(class - 1);
     } else {
         out.sym(7);
-        out.literal(2, (class - 8) as u32);
+        let bits = if area == 256 { 1 } else { 2 };
+        out.literal(bits, (class - 8) as u32);
     }
     if class >= 3 {
         let base = (1usize << (class - 2)) + 1;
@@ -140,6 +157,11 @@ fn tx_answers(
         let extra = rem >> (class - 3);
         out.sym(extra);
         out.literal((class - 3) as u32, (rem & ((1 << (class - 3)) - 1)) as u32);
+    }
+    // Luma transforms of 16x16 and smaller read the tx type when eob != 1; DCT_DCT is
+    // index 0 in every row of MD_IDX_TO_TYPE. Chroma derives its type, no symbol.
+    if plane == 0 && eob != 1 && av2_bitstream::tables::lookup::TX_SIZE_SQR[size.index()] < 3 {
+        out.sym(0);
     }
     // First pass: base and br symbols, in reverse scan order. Each non-zero
     // coefficient remembers its high range for the second pass.
@@ -914,10 +936,17 @@ impl BlockEncoder<'_> {
         node: &Node,
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         if node.split {
+            // AV2 has no PARTITION_SPLIT below 128x128: a 4-way square split is coded as
+            // HORZ (two halves), then VERT inside each half. Two symbols per level.
+            // Kids are in Z order (TL, TR, BL, BR), matching HORZ-then-VERT.
             out.sym(1); // do_split
-            out.sym(1); // do_square_split
-            for kid in &node.kids {
-                self.emit(out, kid)?;
+            out.sym(0); // rect_type: 0 -> HORZ
+            for half in 0..2 {
+                out.sym(1); // do_split
+                out.sym(1); // rect_type: 1 -> VERT
+                for k in 0..2 {
+                    self.emit(out, &node.kids[half * 2 + k])?;
+                }
             }
         } else {
             out.sym(0); // do_split: no

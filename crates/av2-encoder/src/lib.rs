@@ -72,8 +72,9 @@ pub fn key_header(
         // Deblock all edges with the default levels derived from the quantizer.
         deblock: [true; 4],
         deblock_delta_q: [0; 4],
+        // CDEF with one strength, chosen from the quantizer.
+        cdef: Some(cdef_params(base_q_idx)),
         gdf: None,
-        cdef: None,
         lr: std::array::from_fn(|_| LrPlane::default()),
         num_filter_classes: 0,
         subclass_lookup: None,
@@ -163,6 +164,17 @@ fn encode_intra_frame_with(
     let mut out = write_obu(ObuType::SequenceHeader, &seq.write()?);
     out.extend(write_obu(ObuType::ClosedLoopKey, &payload));
     Ok(out)
+}
+
+/// CDEF parameters for a quantizer index: one strength, stronger at coarser quantizers.
+fn cdef_params(base_q_idx: i32) -> av2_bitstream::CdefParams {
+    use av2_bitstream::CdefStrength;
+    let y_pri = ((base_q_idx / 12) + 2).clamp(2, 12) as u8;
+    av2_bitstream::CdefParams {
+        damping: 4,
+        on_skip_txfm: true,
+        strengths: vec![CdefStrength { y_pri, y_sec: 0, uv_pri: (y_pri / 2).max(1), uv_sec: 0 }],
+    }
 }
 
 /// The frame header of an inter frame whose blocks copy the closest reference with zero
@@ -303,6 +315,42 @@ mod tests {
             }
         }
         assert_eq!(count, 3);
+    }
+
+    /// Textured (noisy) content exercises the partition, tx-split, 16x16 eob and
+    /// high-range coefficient paths; the stream must round-trip through the decoder.
+    #[test]
+    fn textured_frame_round_trips() {
+        let (w, h) = (128, 128);
+        let mut state = 987654321u32;
+        let mut next = || {
+            state = state.wrapping_mul(1103515245).wrapping_add(12345);
+            (state >> 16) as u8
+        };
+        let y: Vec<u8> = (0..w * h)
+            .map(|i| {
+                let x = i % w;
+                let yy = i / w;
+                ((x / 16) * 40 + (yy / 16) * 30 + (next() % 64) as usize) as u8
+            })
+            .collect();
+        let c = vec![128u8; w * h / 4];
+        let frame = intra::Frame { y: &y, u: &c, v: &c, width: w, height: h };
+        let seq = SequenceHeader::simple((w as u32, h as u32), 8, ChromaFormat::Yuv420);
+        let header = key_header(&seq, w as u32, h as u32, 100, 0);
+        let chooser = intra::frame_chooser(&frame, &seq, &header).unwrap();
+        let payload = encode_frame(&seq, &header, chooser).unwrap();
+        // Decode it back with the CPU decoder.
+        let mut stream = write_obu(ObuType::SequenceHeader, &seq.write().unwrap());
+        stream.extend(write_obu(ObuType::ClosedLoopKey, &payload));
+        let mut decoder = av2_decoder::Decoder::default();
+        let mut count = 0;
+        for obu in ObuIter::new(&stream) {
+            for _frame in decoder.decode(&obu.unwrap()).unwrap() {
+                count += 1;
+            }
+        }
+        assert_eq!(count, 1);
     }
 
     /// The GPU forward transform must produce the same stream as the CPU one.

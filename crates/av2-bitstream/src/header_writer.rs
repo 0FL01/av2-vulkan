@@ -203,7 +203,7 @@ impl SequenceHeader {
             uv_dc_delta_q_enabled: false,
             uv_ac_delta_q_enabled: false,
             disable_loopfilters_across_tiles: false,
-            enable_cdef: false,
+            enable_cdef: true,
             enable_gdf: false,
             gdf_unit_matches_sb_size: false,
             enable_restoration: false,
