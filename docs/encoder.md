@@ -86,17 +86,18 @@ Every stream below is bit-identical under `av2dec` and `avmdec`:
 
 | Clip | qp | Size | PSNR (luma) | CPU | GPU (`AV2_ENC_GPU=1`) |
 | --- | --- | --- | --- | --- | --- |
-| 512x512, 1 key frame | 60 | 45.2 KB | 26.0 dB | 0.38 s | 0.56 s |
-| 512x512, 1 key frame | 100 | 7.9 KB | 24.8 dB | 0.29 s | — |
-| 512x512, 10 frames | 60 | 52.1 KB | 28.5 dB | 1.2 s | — |
-| 512x512, 10 frames | 100 | 15.7 KB | 28.7 dB | 1.2 s | 1.2 s |
-| 1920x1024, 3 frames | 100 | 74.5 KB | 18.3 dB | 3.4 s | 3.7 s |
-| 256x256, 10 frames | 100 | 9.2 KB | 19.8 dB | 0.36 s | 0.43 s |
+| 512x512, 1 key frame | 60 | 37.7 KB | 21.6 dB | 0.68 s | 0.86 s |
+| 512x512, 1 key frame | 100 | 6.2 KB | 24.1 dB | 0.60 s | — |
+| 512x512, 10 frames | 60 | 45.5 KB | 25.7 dB | 2.2 s | — |
+| 512x512, 10 frames | 100 | 12.6 KB | 28.2 dB | 2.2 s | 2.0 s |
+| 1920x1024, 3 frames | 100 | 44.7 KB | 23.6 dB | 6.5 s | 6.9 s |
+| 256x256, 10 frames | 100 | 5.1 KB | 26.0 dB | 0.64 s | 0.75 s |
 
-(A 1920x1024 key frame alone encodes in ~2.2 s at 12 threads; it was ~28 s with the
-first sequential version of the search. The inter reference planes are built once per
-frame, not per block — that alone took the 3-frame 1080p clip from ~19 s to ~3.4 s
-at `AV2_INTER_SPLIT=16`.)
+(Times are medians on a shared 12-thread PC and swing with its load. A 1920x1024 key
+frame alone encodes in ~4.6 s at 12 threads; it was ~28 s with the first sequential
+version of the search. The inter reference planes are built once per frame, not per
+block — that alone took the 3-frame 1080p clip from ~19 s to ~3.4 s at
+`AV2_INTER_SPLIT=16`.)
 
 For reference, AVM's `avmenc` (full RDO, lossless signaling) on the 256x256
 textured frame at its qp 220-255: 59-73 B at ~26-27 dB in 0.5-1.7 s — much stronger
