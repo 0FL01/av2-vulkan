@@ -27,7 +27,8 @@ impl Symbols for Flat {
     }
 }
 
-/// The frame header of a key frame with one tile, no filters and no segmentation.
+/// The frame header of a key frame with one tile, no filters, and segmentation only
+/// at high qp (for per-block lossless).
 pub fn key_header(
     seq: &SequenceHeader,
     width: u32,
@@ -59,14 +60,31 @@ pub fn key_header(
         context_update_tile_id: 0,
         tile_size_bytes: 4,
         quant: QuantParams { base_q_idx, dc_delta: [0; 3], ac_delta: [0; 3], max_q: 255 },
-        segmentation: None,
+        // Two segments at high qp: 0 at the frame's qp, 1 at qp 0 (lossless) — the
+        // chooser moves blocks to segment 1 when lossless coding beats the quantized
+        // residual. At low qp lossless can never win, and the per-block segment symbol
+        // would only cost bits, so segmentation stays off there.
+        segmentation: (base_q_idx >= 128).then(|| av2_bitstream::SegmentationParams {
+            allow_change: false,
+            features: {
+                let mut f = vec![[None; 3]; 8];
+                f[1][0] = Some(-base_q_idx);
+                f
+            },
+        }),
         segmentation_update_map: false,
         segmentation_temporal_update: false,
         qm: None,
         delta_q_present: false,
         delta_q_res: 0,
         coded_lossless: false,
-        lossless: [false; 16],
+        lossless: {
+            let mut l = [false; 16];
+            if base_q_idx >= 128 {
+                l[1] = true;
+            }
+            l
+        },
         allow_tcq: false,
         allow_parity_hiding: false,
         // Deblock all edges with the default levels derived from the quantizer.
@@ -192,6 +210,10 @@ pub fn inter_header(
     let mut h = key_header(seq, width, height, base_q_idx, order_hint);
     h.frame_type = FrameType::Inter;
     h.refresh_frame_flags = refresh_frame_flags;
+    // Segmentation (per-block lossless) is key-frame only; inter frames read no
+    // segment symbols.
+    h.segmentation = None;
+    h.lossless = [false; 16];
     let mut order_hints = [0; REFS_PER_FRAME];
     order_hints[0] = 0; // the key frame
     let mut frame_distance = [0; REFS_PER_FRAME];

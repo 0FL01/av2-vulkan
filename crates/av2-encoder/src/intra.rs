@@ -124,6 +124,7 @@ fn tx_answers(
     levels: &[i32], // quantized levels in coded order, row by row
     bit_depth: u32,
     is_inter: bool,
+    lossless: bool,
 ) {
     let (tw, th) = size.coded_dims();
     let scan = scan(tw.ilog2(), th.ilog2(), TxClass::TwoD);
@@ -159,10 +160,12 @@ fn tx_answers(
         out.sym(extra);
         out.literal((class - 3) as u32, (rem & ((1 << (class - 3)) - 1)) as u32);
     }
-    // Luma transforms of 16x16 and smaller read the tx type when eob != 1; DCT_DCT is
-    // index 0 in every row of MD_IDX_TO_TYPE. Chroma derives its type, no symbol.
+    // Luma transforms of 16x16 and smaller read the tx type when eob != 1 and the block
+    // is not lossless (lossless always uses DCT_DCT, no symbol); DCT_DCT is index 0 in
+    // every row of MD_IDX_TO_TYPE. Chroma derives its type, no symbol.
     if plane == 0
         && !is_inter
+        && !lossless
         && eob != 1
         && av2_bitstream::tables::lookup::TX_SIZE_SQR[size.index()] < 3
     {
@@ -756,9 +759,9 @@ fn emit_inter_node(
     }
     if !sb.skip {
         out.sym(0); // tx_do_partition: no
-        tx_answers(out, 0, tx_size(w, h), &sb.ly, bit_depth, true);
-        tx_answers(out, 1, tx_size(w / 2, h / 2), &sb.lu, bit_depth, false);
-        tx_answers(out, 2, tx_size(w / 2, h / 2), &sb.lv, bit_depth, false);
+        tx_answers(out, 0, tx_size(w, h), &sb.ly, bit_depth, true, false);
+        tx_answers(out, 1, tx_size(w / 2, h / 2), &sb.lu, bit_depth, false, false);
+        tx_answers(out, 2, tx_size(w / 2, h / 2), &sb.lv, bit_depth, false, false);
     }
 }
 
@@ -1015,7 +1018,9 @@ pub fn frame_chooser_with(
         mi_joints: vec![0; mi_rows * mi_cols],
         mi_ymodes: vec![0; mi_rows * mi_cols],
         mi_uvmodes: vec![0; mi_rows * mi_cols],
+        mi_segs: vec![0; mi_rows * mi_cols],
         mi_cols,
+        segmentation_enabled: header.segmentation.is_some(),
     };
     // Choose superblocks in wavefront diagonals: the superblocks of diagonal d = r + c
     // only depend on earlier diagonals (above and left), so they run in parallel, each
@@ -1091,10 +1096,11 @@ fn merge_sb(sh: &mut Shared, r: usize, c: usize, lc: SbLocal) {
             }
         }
     }
-    for (at, &(joint, ymode, uvmode)) in &lc.mi {
+    for (at, &(joint, ymode, uvmode, seg)) in &lc.mi {
         sh.mi_joints[*at] = joint;
         sh.mi_ymodes[*at] = ymode;
         sh.mi_uvmodes[*at] = uvmode;
+        sh.mi_segs[*at] = seg;
     }
 }
 
@@ -1122,6 +1128,9 @@ fn collect_gpu_blocks(
         return;
     }
     let leaf = node.leaf.as_ref().expect("a leaf");
+    if leaf.seg == 1 {
+        return; // lossless levels are final; the GPU pass must not requantize them
+    }
     let (w, h) = (leaf.pos.size.width(), leaf.pos.size.height());
     for (plane, cand, bw, bh) in
         [(0usize, &leaf.y, w, h), (1, &leaf.u, w / 2, h / 2), (2, &leaf.v, w / 2, h / 2)]
@@ -1210,8 +1219,8 @@ const SCRATCH_OY: usize = 2;
 struct SavedSbState {
     recon: [Vec<u16>; 3],
     flags: [SbFlags; 3],
-    /// (joint, y_mode, uv_mode) of the block's mi units, plus its mi origin and size.
-    mi: Vec<(u8, u8, u8)>,
+    /// (joint, y_mode, uv_mode, segment) of the block's mi units, plus its mi origin and size.
+    mi: Vec<(u8, u8, u8, u8)>,
     mi_at0: (usize, usize, usize, usize),
 }
 
@@ -1222,6 +1231,9 @@ struct Leaf {
     uvmode: u8,
     u: Cand,
     v: Cand,
+    /// Chosen segment: 1 means lossless (qindex 0), coded as 4x4 WHT transforms
+    /// with the raw residual as levels.
+    seg: u8,
 }
 
 /// A node of the partition tree chosen for one superblock.
@@ -1246,7 +1258,11 @@ struct Shared<'a> {
     mi_joints: Vec<u8>,
     mi_ymodes: Vec<u8>,
     mi_uvmodes: Vec<u8>,
+    /// Chosen segment per mi, for the segment-id prediction.
+    mi_segs: Vec<u8>,
     mi_cols: usize,
+    /// Whether the frame header enables segmentation (per-block lossless).
+    segmentation_enabled: bool,
 }
 
 /// The superblock-local state of one worker: its own reconstruction patch (the SB's
@@ -1259,8 +1275,8 @@ struct SbLocal {
     /// The SB's region of each plane, row-major (64x64 luma, 32x32 chroma).
     recon: [Vec<u16>; 3],
     flags: [SbFlags; 3],
-    /// (joint, y_mode, uv_mode) per mi of the SB, keyed by `r * mi_cols + c`.
-    mi: std::collections::HashMap<usize, (u8, u8, u8)>,
+    /// (joint, y_mode, uv_mode, segment) per mi of the SB, keyed by `r * mi_cols + c`.
+    mi: std::collections::HashMap<usize, (u8, u8, u8, u8)>,
 }
 
 impl SbLocal {
@@ -1274,11 +1290,12 @@ impl SbLocal {
         }
     }
 
-    fn mi_at(&self, sh: &Shared, idx: usize) -> (u8, u8, u8) {
+    fn mi_at(&self, sh: &Shared, idx: usize) -> (u8, u8, u8, u8) {
         self.mi.get(&idx).copied().unwrap_or((
             sh.mi_joints[idx],
             sh.mi_ymodes[idx],
             sh.mi_uvmodes[idx],
+            sh.mi_segs[idx],
         ))
     }
 }
@@ -1405,7 +1422,7 @@ impl<'a> Ctx<'a> {
                         self.lc.mi_at(self.sh, at)
                     })
                 })
-                .collect::<Vec<(u8, u8, u8)>>()
+                .collect::<Vec<(u8, u8, u8, u8)>>()
         };
         SavedSbState {
             recon: [save_recon(0, w, h), save_recon(1, w / 2, h / 2), save_recon(2, w / 2, h / 2)],
@@ -1460,7 +1477,7 @@ impl<'a> Ctx<'a> {
         for r in pos.r..pos.r + h4 {
             for c in pos.c..pos.c + w4 {
                 let at = r * self.sh.mi_cols + c;
-                self.lc.mi.insert(at, (joint, leaf.y.ymode.mode, leaf.uvmode));
+                self.lc.mi.insert(at, (joint, leaf.y.ymode.mode, leaf.uvmode, leaf.seg));
             }
         }
         for (plane, cand, pw, ph) in
@@ -1518,7 +1535,7 @@ impl<'a> Ctx<'a> {
                 y = Some(cand);
             }
         }
-        let y = y.expect("at least one candidate");
+        let mut y = y.expect("at least one candidate");
         // The chroma mode is shared by U and V of this block.
         let uv_results = par_map(UV_MODES.len(), |i| {
             let uvmode = UV_MODES[i];
@@ -1535,8 +1552,100 @@ impl<'a> Ctx<'a> {
                 uv = Some((UV_MODES[i], u, v));
             }
         }
-        let (uvmode, u, v) = uv.expect("at least one uv candidate");
-        Ok(Leaf { pos, y, uvmode, u, v })
+        let (uvmode, mut u, mut v) = uv.expect("at least one uv candidate");
+        // Lossless candidate (segment 1, qindex 0): the residual of the chosen
+        // prediction, forward-WHT coded per 4x4 transform, with zero reconstruction
+        // error but a bit cost. It wins when the quantized candidate's error exceeds
+        // that cost, in the same error units the split/tx-symbol costs use.
+        let normal_error = y.error + u.error + v.error;
+        let mut seg = 0u8;
+        let mut lossless_levels = [Vec::new(), Vec::new(), Vec::new()];
+        {
+            let mut nonzero = 0i64;
+            for plane in 0..3 {
+                let (pw, ph) = if plane == 0 { (w, h) } else { (w / 2, h / 2) };
+                let orig = [self.sh.frame.y, self.sh.frame.u, self.sh.frame.v][plane];
+                let stride = if plane == 0 { self.sh.frame.width } else { self.sh.frame.width / 2 };
+                let (x, y0) = sample_origin(pos, plane);
+                // Lossless blocks are predicted per 4x4 transform, like the decoder does:
+                // each 4x4 gets its own prediction site, and the next one sees this one's
+                // (exact) reconstruction.
+                let ym = if plane == 0 { y.ymode } else { YMode { mode: uvmode, angle: 0 } };
+                let mut scratch = self.make_scratch(plane, x, y0, pw, ph);
+                let mut flags = self.lc.flags[plane];
+                let mut lv = vec![0i32; pw * ph];
+                for ty in 0..ph / 4 {
+                    for tx in 0..pw / 4 {
+                        let (dx, dy) = (tx * 4, ty * 4);
+                        let pred = self.predict_tx(
+                            pos,
+                            plane,
+                            x,
+                            y0,
+                            4,
+                            4,
+                            dx,
+                            dy,
+                            ym,
+                            &mut scratch,
+                            &flags,
+                        );
+                        let mut blk = [0i32; 16];
+                        let sstride = scratch.stride;
+                        {
+                            let s = scratch.block_mut(SCRATCH_OX + dx, SCRATCH_OY + dy);
+                            for j in 0..4 {
+                                for i in 0..4 {
+                                    let o = i32::from(orig[(y0 + dy + j) * stride + x + dx + i]);
+                                    let d = o - pred[j * 4 + i];
+                                    blk[j * 4 + i] = d;
+                                    if d != 0 {
+                                        nonzero += 1;
+                                    }
+                                    // The lossless reconstruction is the original sample.
+                                    s[j * sstride + i] = o as u16;
+                                }
+                            }
+                        }
+                        mark_decoded(&mut flags, plane, x + dx, y0 + dy, 4, 4);
+                        // Lossless intra/chroma blocks are 4x4 DCT_DCT, which the decoder
+                        // inverts with the 4x4 WHT: code the forward WHT of the residual.
+                        let fwd = av2_dsp::transform::lossless_forward(&blk);
+                        for j in 0..4 {
+                            for i in 0..4 {
+                                lv[(ty * 4 + j) * pw + tx * 4 + i] = fwd[j * 4 + i];
+                            }
+                        }
+                    }
+                }
+                lossless_levels[plane] = lv;
+            }
+            let txs = (w / 4 * h / 4) + 2 * (w / 8 * h / 8);
+            // ~2 bits per non-zero coefficient plus one eob symbol per transform, at the
+            // ~2k error units per symbol the split costs above use. It fires when the
+            // quantized candidate degenerates to prediction-only (high qp on detailed
+            // blocks), where its error exceeds this cost.
+            let lossless_cost = nonzero * 2 * 2048 + txs as i64 * 2048;
+            if self.sh.segmentation_enabled && lossless_cost < normal_error {
+                seg = 1;
+                for (plane, cand) in [(0usize, &mut y), (1, &mut u), (2, &mut v)] {
+                    let (pw, ph) = if plane == 0 { (w, h) } else { (w / 2, h / 2) };
+                    cand.levels = std::mem::take(&mut lossless_levels[plane]);
+                    // Lossless reconstructs the original exactly.
+                    let orig = [self.sh.frame.y, self.sh.frame.u, self.sh.frame.v][plane];
+                    let stride =
+                        if plane == 0 { self.sh.frame.width } else { self.sh.frame.width / 2 };
+                    let (x, y0) = sample_origin(pos, plane);
+                    for j in 0..ph {
+                        for i in 0..pw {
+                            cand.recon[j * pw + i] = orig[(y0 + j) * stride + x + i] as u16;
+                        }
+                    }
+                    cand.error = lossless_cost / 3;
+                }
+            }
+        }
+        Ok(Leaf { pos, y, uvmode, u, v, seg })
     }
 
     /// Emits a node in the order the parser reads: partition symbols, then either the
@@ -1578,6 +1687,37 @@ impl<'a> Ctx<'a> {
         let (w, h) = (pos.size.width(), pos.size.height());
         let h4 = pos.size.h4();
         let w4 = pos.size.w4();
+        // The segment id, read right after the partition symbol: the difference to the
+        // predicted segment (from the above/left/above-left blocks), 2 segments.
+        if sh.segmentation_enabled {
+            let at = |r: isize, c: isize| -> Option<u8> {
+                (r >= 0 && c >= 0).then(|| sh.mi_segs[r as usize * sh.mi_cols + c as usize])
+            };
+            let (up, left) =
+                (at(pos.r as isize - 1, pos.c as isize), at(pos.r as isize, pos.c as isize - 1));
+            let up_left = if up.is_some() && left.is_some() {
+                at(pos.r as isize - 1, pos.c as isize - 1)
+            } else {
+                None
+            };
+            let predicted = match (up, left) {
+                (None, l) => l.unwrap_or(0),
+                (Some(u), None) => u,
+                (Some(u), Some(l)) => {
+                    if up_left == Some(u) {
+                        u
+                    } else {
+                        l
+                    }
+                }
+            };
+            let diff = if predicted == 0 { leaf.seg } else { 1 - leaf.seg };
+            out.sym(usize::from(diff));
+        }
+        // Lossless blocks read a use_dpcm flag before the modes; we never use DPCM.
+        if leaf.seg == 1 {
+            out.sym(0); // use_dpcm_y: no
+        }
         // The luma mode symbols, with the neighbor joint modes as contexts.
         let joint = joint_of(leaf.y.ymode);
         // joint_modes(): the blocks at (r + h4 - 1, c - 1) and (r - 1, c + w4 - 1).
@@ -1600,6 +1740,9 @@ impl<'a> Ctx<'a> {
             out.literal(4, ((index - 13) % 16) as u32);
         }
         // The uv mode symbol; a directional luma mode comes first in its list.
+        if leaf.seg == 1 {
+            out.sym(0); // use_dpcm_uv: no
+        }
         let uvi = av2_bitstream::uv_mode_index_of(leaf.uvmode, leaf.y.ymode.mode)
             .expect("in the uv list");
         if uvi <= 6 {
@@ -1608,6 +1751,43 @@ impl<'a> Ctx<'a> {
             out.sym(7);
             out.literal(3, (uvi - 7) as u32);
         }
+        // The coefficients: per luma transform block in Z order, then U, then V.
+        // A lossless block reads no tx partition symbol and is coded as 4x4 DCT_DCT
+        // (inverted as the 4x4 WHT by the decoder) transforms.
+        let bit_depth = if sh.seq.bit_depth == 8 { 8 } else { 10 };
+        if leaf.seg == 1 {
+            // Lossless: 4x4 transforms; the levels are stored row-major over the
+            // block, gathered per 4x4 transform here.
+            let mut tx_levels = vec![0i32; 16];
+            for ty in 0..h / 4 {
+                for tx in 0..w / 4 {
+                    for j in 0..4 {
+                        for i in 0..4 {
+                            tx_levels[j * 4 + i] = leaf.y.levels[(ty * 4 + j) * w + tx * 4 + i];
+                        }
+                    }
+                    tx_answers(out, 0, TxSize::TX_4X4, &tx_levels, bit_depth, false, true);
+                }
+            }
+            // Chroma is coded plane by plane (no cctx), each as 4x4 transforms.
+            for plane in 1..=2 {
+                let cw = w / 8;
+                let ch = h / 8;
+                let pw = w / 2;
+                let levels = if plane == 1 { &leaf.u.levels } else { &leaf.v.levels };
+                for ty in 0..ch {
+                    for tx in 0..cw {
+                        for j in 0..4 {
+                            for i in 0..4 {
+                                tx_levels[j * 4 + i] = levels[(ty * 4 + j) * pw + tx * 4 + i];
+                            }
+                        }
+                        tx_answers(out, plane, TxSize::TX_4X4, &tx_levels, bit_depth, false, true);
+                    }
+                }
+            }
+            return Ok(());
+        }
         // The transform partition of the luma block: no split, or four at 64x64/32x32.
         if leaf.y.tx_split {
             out.sym(1); // tx_do_partition
@@ -1615,17 +1795,15 @@ impl<'a> Ctx<'a> {
         } else {
             out.sym(0); // tx_do_partition: no
         }
-        // The coefficients: per luma transform block in Z order, then U, then V.
-        let bit_depth = if sh.seq.bit_depth == 8 { 8 } else { 10 };
         let txs = tx_blocks(w, h, leaf.y.tx_split);
         let mut at = 0;
         for &(ttx, _, _) in &txs {
             let n = ttx.coded_dims().0 * ttx.coded_dims().1;
-            tx_answers(out, 0, ttx, &leaf.y.levels[at..at + n], bit_depth, false);
+            tx_answers(out, 0, ttx, &leaf.y.levels[at..at + n], bit_depth, false, false);
             at += n;
         }
-        tx_answers(out, 1, tx_size(w / 2, h / 2), &leaf.u.levels, bit_depth, false);
-        tx_answers(out, 2, tx_size(w / 2, h / 2), &leaf.v.levels, bit_depth, false);
+        tx_answers(out, 1, tx_size(w / 2, h / 2), &leaf.u.levels, bit_depth, false, false);
+        tx_answers(out, 2, tx_size(w / 2, h / 2), &leaf.v.levels, bit_depth, false, false);
         Ok(())
     }
 
@@ -1638,6 +1816,9 @@ impl<'a> Ctx<'a> {
             return;
         }
         let leaf = node.leaf.as_mut().expect("a leaf");
+        if leaf.seg == 1 {
+            return; // lossless levels are final; the GPU pass must not requantize them
+        }
         for cand in [&mut leaf.y, &mut leaf.u, &mut leaf.v] {
             let n = cand.levels.len();
             cand.levels.copy_from_slice(&levels[*at..*at + n]);

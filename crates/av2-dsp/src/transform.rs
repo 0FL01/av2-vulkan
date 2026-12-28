@@ -256,6 +256,31 @@ pub fn lossless_identity(size: TxSize, coefs: &[i32]) -> Vec<i32> {
     coefs.iter().map(|v| v >> shift).collect()
 }
 
+/// The forward transform of a lossless 4x4 block (DCT_DCT at qindex 0, which the
+/// decoder inverts with the 4x4 WHT): the exact integer inverse of the `Wht`
+/// branch of [`inverse_2d`], applied per column and then per row, so that decoding
+/// the returned levels reproduces `src` bit-exactly. The 1D butterfly `B` is a
+/// bijection on Z^4; its inverse is, for output `o` with `e = (o0+o1+o2-o3)>>1`,
+/// `s = [o0+o1+o2-e, e-o2, o3+e-o1-o2, e-o1]`.
+pub fn lossless_forward(src: &[i32; 16]) -> [i32; 16] {
+    fn inv1d(o: [i32; 4]) -> [i32; 4] {
+        let e = (o[0] + o[1] + o[2] - o[3]) >> 1;
+        [o[0] + o[1] + o[2] - e, e - o[2], o[3] + e - o[1] - o[2], e - o[1]]
+    }
+    let mut buf = *src;
+    for x in 0..4 {
+        let col = inv1d([buf[x], buf[x + 4], buf[x + 8], buf[x + 12]]);
+        for (y, v) in col.into_iter().enumerate() {
+            buf[y * 4 + x] = v;
+        }
+    }
+    for y in 0..4 {
+        let row = inv1d([buf[y * 4], buf[y * 4 + 1], buf[y * 4 + 2], buf[y * 4 + 3]]);
+        buf[y * 4..y * 4 + 4].copy_from_slice(&row);
+    }
+    buf
+}
+
 /// Undoes DPCM: each residual is the difference to the one before it.
 pub fn accumulate(residual: &mut [i32], w: usize, vertical: bool) {
     for i in 0..residual.len() {

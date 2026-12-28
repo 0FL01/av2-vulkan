@@ -531,8 +531,7 @@ impl FrameHeader {
         }
 
         self.write_quant(w, seq)?;
-        require(self.segmentation.is_none(), "segmentation")?;
-        w.flag(false);
+        self.write_segmentation(w, seq)?;
         require(self.qm.is_none(), "quantizer matrices")?;
         w.flag(false);
         if self.quant.base_q_idx > 0 {
@@ -560,6 +559,32 @@ impl FrameHeader {
         // The tile group starts on a byte boundary.
         w.byte_alignment();
         Ok(std::mem::take(w).into_data())
+    }
+
+    /// seg_info() of the frame header: the segment features, when segmentation is on.
+    /// `segmentation_update_map` is implied on (no primary reference is derived), and
+    /// `segmentation_temporal_update` off, so no flags follow the features.
+    fn write_segmentation(&self, w: &mut BitWriter, seq: &SequenceHeader) -> Result<()> {
+        let Some(seg) = &self.segmentation else {
+            w.flag(false);
+            return Ok(());
+        };
+        w.flag(true);
+        let max_segments = if seq.enable_ext_seg { 16 } else { 8 };
+        require(seg.features.len() == max_segments, "segment count")?;
+        for segment in &seg.features {
+            for (level, feature) in segment.iter().enumerate() {
+                if let Some(value) = feature {
+                    w.flag(true);
+                    if level == 0 {
+                        w.su(10, *value);
+                    }
+                } else {
+                    w.flag(false);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The start of a tile group OBU of an inter frame, up to the first tile. Fails for
@@ -620,8 +645,7 @@ impl FrameHeader {
         }
 
         self.write_quant(w, seq)?;
-        require(self.segmentation.is_none(), "segmentation")?;
-        w.flag(false);
+        self.write_segmentation(w, seq)?;
         require(self.qm.is_none(), "quantizer matrices")?;
         w.flag(false);
         if self.quant.base_q_idx > 0 {
