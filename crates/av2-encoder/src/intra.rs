@@ -500,9 +500,12 @@ fn choose_inter_node(
     let leaf = eval_inter_leaf(cur, reference, header, sb_me, parent_mv8, bx, by, w, h);
     let mut best = InterNode { bx, by, w, h, kids: Vec::new(), leaf: Some(leaf.clone()), error: 0 };
     best.error = best.leaf.as_ref().unwrap().error;
-    // AV2_INTER_SPLIT=0 disables the inter partition search (faster, coarser).
-    let splits = std::env::var_os("AV2_INTER_SPLIT").is_none_or(|v| v != "0");
-    if splits && w > 16 && h > 16 && w == h {
+    // AV2_INTER_SPLIT=0 disables the inter partition search; =16 also splits to 16x16
+    // (slower, marginally better). Default: square leaves of 32x32.
+    let split_env = std::env::var_os("AV2_INTER_SPLIT");
+    let splits = split_env.as_ref().is_none_or(|v| v != "0");
+    let min_leaf = if split_env.as_ref().is_some_and(|v| v == "16") { 16 } else { 32 };
+    if splits && w > min_leaf && h > min_leaf && w == h {
         let half = w / 2;
         let mut kids = Vec::with_capacity(4);
         let mut err = SPLIT_COST;

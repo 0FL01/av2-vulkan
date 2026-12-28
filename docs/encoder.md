@@ -14,7 +14,8 @@ are inter frames with integer + half-pel motion estimation against the previous
   the CPU's — both decode identically under `av2dec` and AVM's `avmdec`.
 - `AV2_ENC_THREADS=<n>` — threads for the RDO (default: available parallelism). The
   encoded stream does not depend on it.
-- `AV2_INTER_SPLIT=0` — disable the inter partition search (faster, coarser).
+- `AV2_INTER_SPLIT=0` — disable the inter partition search; `=16` also splits to 16x16
+  (default: square leaves of 32x32).
 
 Frame sizes must be multiples of 64 (the superblock size used).
 

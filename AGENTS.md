@@ -84,7 +84,8 @@ If you add a new shader, also add its name to the `SHADERS` array in `build.rs`.
 - `AV2_ENC_GPU=1` — run the encoder's forward transform and motion estimation on the GPU.
 - `AV2_ENC_THREADS=<n>` — threads the encoder's RDO runs on (default: available
   parallelism; the encoded stream does not depend on it).
-- `AV2_INTER_SPLIT=0` — disable the inter partition search (faster, coarser).
+- `AV2_INTER_SPLIT=0` — disable the inter partition search; `=16` also splits to 16x16
+  (default: square leaves of 32x32).
 - `AV2_VALIDATION=1` — enable the Khronos validation layer (any value except `0` enables it).
 - `AV2_WAIT=0|1` — force how prediction workgroups wait for neighbouring blocks
   (default: wait-in-one-dispatch on AMD/NVIDIA/Intel/CPU devices, else one dispatch per
