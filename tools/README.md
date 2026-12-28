@@ -28,6 +28,19 @@ To find the first difference in a stream, compare the samples after each stage,
 then the decoded symbols:
 
     AV2_DUMP_PLANES=ref AV2_TRACE=ref.trace $BUILD/avmdec --rawvideo -o ref.yuv stream.obu
+
+## Public AV2 sample streams
+
+<https://ewouth.github.io/AV2/samples/> has AV2 streams (IVF) of real clips with the MD5
+of the decoded output, for checking a decoder against AVM. Convert to the OBU stream
+format and run the GPU decoder tests on them:
+
+    cargo run --release -p av2-bitstream --example ivf2obu -- stream.ivf stream.obu
+    AV2_STREAMS=<dir with .obu files> cargo test --release -p av2-gpu --test frames
+
+    # reference MD5s and decode speed:
+    $BUILD/avmdec --md5 stream.obu
+    cargo run --release -p av2-gpu --example bench_decode -- stream.obu
     AV2_DUMP_PLANES=own cargo run --release --bin av2dec -- stream.obu own.yuv
     cmp ref.recon own.recon      # also .deblock, .cdef, .ccso
     cargo run -p av2-bitstream --example parse --features trace -- stream.obu > own.trace
