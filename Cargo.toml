@@ -14,7 +14,7 @@ members = [
 version = "0.1.0"
 # The minimum Rust version: Cargo refuses older toolchains. Each crate inherits it.
 rust-version = "1.95"
-edition = "2021"
+edition = "2024"
 publish = false
 license = "BSD-2-Clause"
 

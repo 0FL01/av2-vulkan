@@ -28,11 +28,11 @@
 //! }
 //! ```
 
-use av2_bitstream::{leb128, ChromaFormat, Error as StreamError, Obu};
+use av2_bitstream::{ChromaFormat, Error as StreamError, Obu, leb128};
 use av2_decoder::{Decoder as CpuDecoder, Frame};
 use std::{
     collections::VecDeque,
-    ffi::{c_char, c_int, c_void, CStr, CString},
+    ffi::{CStr, CString, c_char, c_int, c_void},
     marker::PhantomData,
     ptr,
     sync::Arc,
@@ -185,7 +185,7 @@ fn set_error(decoder: &mut Av2Decoder, message: String) {
 /// # Safety
 /// `out` must be valid for writes and `settings`, if not NULL, must point to a
 /// valid `Av2Settings` whose `gpu_name` is a valid C string or NULL.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn av2_decoder_open(
     out: *mut *mut Av2Decoder,
     settings: *const Av2Settings,
@@ -226,7 +226,7 @@ pub unsafe extern "C" fn av2_decoder_open(
 /// # Safety
 /// `dec` must come from [`av2_decoder_open`], and `data` must be readable for
 /// `size` bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn av2_send_data(
     dec: *mut Av2Decoder,
     data: *const u8,
@@ -280,7 +280,7 @@ pub unsafe extern "C" fn av2_send_data(
 ///
 /// # Safety
 /// `dec` must come from [`av2_decoder_open`] and `out` must be valid for writes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn av2_get_picture(dec: *mut Av2Decoder, out: *mut Av2Picture) -> c_int {
     let Some(decoder) = (unsafe { dec.as_mut() }) else { return AV2_ERROR };
     let Some(out) = (unsafe { out.as_mut() }) else { return AV2_ERROR };
@@ -326,13 +326,13 @@ fn fill_picture(out: &mut Av2Picture, frame: &Frame) {
 ///
 /// # Safety
 /// `pic` must come from a successful [`av2_get_picture`] and not be unref'd twice.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn av2_picture_unref(pic: *mut Av2Picture) {
-    if let Some(pic) = unsafe { pic.as_mut() } {
-        if !pic.internal.is_null() {
-            drop(unsafe { Box::from_raw(pic.internal as *mut Arc<Frame>) });
-            pic.internal = ptr::null_mut();
-        }
+    if let Some(pic) = unsafe { pic.as_mut() }
+        && !pic.internal.is_null()
+    {
+        drop(unsafe { Box::from_raw(pic.internal as *mut Arc<Frame>) });
+        pic.internal = ptr::null_mut();
     }
 }
 
@@ -341,7 +341,7 @@ pub unsafe extern "C" fn av2_picture_unref(pic: *mut Av2Picture) {
 ///
 /// # Safety
 /// `dec` must come from [`av2_decoder_open`] and must not be used afterwards.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn av2_decoder_close(dec: *mut Av2Decoder) {
     if !dec.is_null() {
         drop(unsafe { Box::from_raw(dec) });
@@ -353,13 +353,13 @@ pub unsafe extern "C" fn av2_decoder_close(dec: *mut Av2Decoder) {
 ///
 /// # Safety
 /// `dec` must come from [`av2_decoder_open`].
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn av2_last_error(dec: *mut Av2Decoder) -> *const c_char {
     unsafe { dec.as_ref() }.and_then(|d| d.error.as_ref()).map_or(ptr::null(), |e| e.as_ptr())
 }
 
 /// The library version string.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn av2_version() -> *const c_char {
     // A string literal is 'static, so the pointer stays valid.
     concat!("av2-vulkan ", env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *const c_char

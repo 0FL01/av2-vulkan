@@ -1,31 +1,31 @@
 //! Decoding of whole frames.
 use crate::{
+    Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
     bands::{Bands, Progress},
-    context::{barrier, Point, Submission, ANY_ACCESS, HOST_READ, SHADER_ACCESS},
-    filters::{final_rows, result_index, FilterInput, FilterPass},
+    context::{ANY_ACCESS, HOST_READ, Point, SHADER_ACCESS, Submission, barrier},
+    filters::{FilterInput, FilterPass, final_rows, result_index},
     inter::{InterInput, InterPass, NeededRows, Reference, RefinedMotion, UsedReferences},
     predict::{PredictInput, PredictPass, PreparedBlocks, SharedBuffers},
     team::{Handle, Team},
     trace::Trace,
     transform::{TransformBatch, TransformPass},
-    Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
 };
 use av2_bitstream::{
-    derive_copies, BlockDeriver, ChromaFormat, CodedFrame, FrameMotion, MotionDeriver,
-    UnrefinedMotion, REFS_PER_FRAME,
+    BlockDeriver, ChromaFormat, CodedFrame, FrameMotion, MotionDeriver, REFS_PER_FRAME,
+    UnrefinedMotion, derive_copies,
 };
 use av2_decoder::{
+    Stage,
     plan::{self, BlendStep, InterPlan},
     recon::Reconstruction,
-    Stage,
 };
 use av2_dsp::plane::Plane;
 use std::{
     collections::BTreeMap,
     ops::Range,
     sync::{
-        mpsc::{channel, Receiver, Sender},
         Arc, Mutex, OnceLock,
+        mpsc::{Receiver, Sender, channel},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -440,13 +440,13 @@ impl Submitter<'_, '_> {
                 self.submit_refined(ready)?;
                 continue;
             }
-            if let Some((_, (input, _))) = refined.first_key_value() {
-                if !is_known || refined.keys().any(|slice| slices.contains(slice)) {
-                    let start = Instant::now();
-                    self.references.wait(&input.needed)?;
-                    self.waited += start.elapsed();
-                    continue;
-                }
+            if let Some((_, (input, _))) = refined.first_key_value()
+                && (!is_known || refined.keys().any(|slice| slices.contains(slice)))
+            {
+                let start = Instant::now();
+                self.references.wait(&input.needed)?;
+                self.waited += start.elapsed();
+                continue;
             }
             if let Some(uploads) = uploads.take() {
                 passes = Some(uploads.join()??);

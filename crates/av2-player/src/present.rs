@@ -7,7 +7,7 @@
 use ash::{khr, vk};
 use av2_bitstream::ChromaFormat;
 use av2_decoder::Frame;
-use std::ffi::{c_void, CStr};
+use std::ffi::{CStr, c_void};
 use std::ptr;
 use winit::raw_window_handle::{
     HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,

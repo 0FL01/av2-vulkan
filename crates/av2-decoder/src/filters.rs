@@ -22,11 +22,7 @@ impl Filters<'_> {
     }
 
     fn subsampling(&self, plane: usize) -> (u32, u32) {
-        if plane > 0 {
-            self.seq.chroma_format.subsampling()
-        } else {
-            (0, 0)
-        }
+        if plane > 0 { self.seq.chroma_format.subsampling() } else { (0, 0) }
     }
 
     /// The block that covers a position, in the partition tree of a plane.
@@ -93,13 +89,13 @@ impl Filters<'_> {
     }
 
     pub fn deblock(&self, planes: &mut [Plane]) {
-        if let Some(tip) = self.h.inter.as_ref().map(|i| &i.tip) {
-            if tip.mode == TipFrameMode::AsOutput {
-                if tip.deblock {
-                    self.deblock_tip(planes, tip);
-                }
-                return;
+        if let Some(tip) = self.h.inter.as_ref().map(|i| &i.tip)
+            && tip.mode == TipFrameMode::AsOutput
+        {
+            if tip.deblock {
+                self.deblock_tip(planes, tip);
             }
+            return;
         }
         if !self.h.deblock[0] && !self.h.deblock[1] {
             return;

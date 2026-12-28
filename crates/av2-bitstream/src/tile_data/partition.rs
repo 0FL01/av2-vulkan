@@ -415,10 +415,10 @@ impl<S: Symbols> TileParser<'_, S> {
     ) -> Result<Partition> {
         let allowed = self.allowed_partitions((r, c), size, chroma_offset, has_chroma);
         let allows = |p: Partition| allowed >> p as u32 & 1 != 0;
-        if let Some(implied) = self.implied_partition(r, c, size) {
-            if allows(implied) {
-                return Ok(implied);
-            }
+        if let Some(implied) = self.implied_partition(r, c, size)
+            && allows(implied)
+        {
+            return Ok(implied);
         }
         if allowed.is_power_of_two() {
             return PARTITIONS.into_iter().find(|&p| allows(p)).ok_or(Error::Invalid("partition"));

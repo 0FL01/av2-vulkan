@@ -8,7 +8,7 @@
 
 mod present;
 
-use av2_bitstream::{leb128, Obu};
+use av2_bitstream::{Obu, leb128};
 use av2_decoder::{Decoder as CpuDecoder, Frame};
 use present::Presenter;
 use std::collections::VecDeque;
@@ -31,12 +31,11 @@ enum Dec {
 impl Dec {
     fn open(use_gpu: bool) -> Result<(Self, &'static str), String> {
         #[cfg(feature = "gpu")]
-        if use_gpu {
-            if let Ok(context) = Context::with_device_filter(None) {
-                if let Ok(decoder) = GpuDecoder::new(&context) {
-                    return Ok((Self::Gpu(Some(Box::new(decoder))), "GPU"));
-                }
-            }
+        if use_gpu
+            && let Ok(context) = Context::with_device_filter(None)
+            && let Ok(decoder) = GpuDecoder::new(&context)
+        {
+            return Ok((Self::Gpu(Some(Box::new(decoder))), "GPU"));
         }
         Ok((Self::Cpu(Box::default()), "CPU"))
     }
@@ -129,7 +128,9 @@ impl ApplicationHandler for App {
             .create_window(Window::default_attributes().with_title("av2play"))
             .expect("create window");
         let window = Arc::new(window);
-        match Presenter::new(&window) {
+        // A local, so that what it holds is dropped before the window in every edition.
+        let presenter = Presenter::new(&window);
+        match presenter {
             Ok(presenter) => {
                 self.presenter = Some(presenter);
                 self.window = Some(window);
@@ -168,11 +169,11 @@ impl ApplicationHandler for App {
                     .request_inner_size(winit::dpi::PhysicalSize::new(frame.width, frame.height));
             }
         }
-        if let (Some(presenter), Some(window)) = (&mut self.presenter, &self.window) {
-            if let Err(e) = presenter.show(&frame, window) {
-                eprintln!("av2play: present: {e}");
-                event_loop.exit();
-            }
+        if let (Some(presenter), Some(window)) = (&mut self.presenter, &self.window)
+            && let Err(e) = presenter.show(&frame, window)
+        {
+            eprintln!("av2play: present: {e}");
+            event_loop.exit();
         }
         self.next_frame = now + self.frame_duration;
     }

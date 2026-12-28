@@ -1,7 +1,7 @@
 //! The parts of the frame header that only inter frames have, and the choice of
 //! their reference frames, sections 5.18, 7.7 and 7.8.
 use crate::film_grain::GrainModels;
-use crate::frame::{signed_subexp_with_ref, FrameHeader, FrameType};
+use crate::frame::{FrameHeader, FrameType, signed_subexp_with_ref};
 use crate::multi_frame::MultiFrameHeaders;
 use crate::sequence::ceil_log2;
 use crate::{
@@ -355,11 +355,7 @@ impl InterHeader {
     /// than FrameDistance for restricted references.
     pub fn signed_distance(&self, reference: usize) -> i32 {
         let distance = self.frame_distance[reference];
-        if self.is_restricted(reference) {
-            -distance
-        } else {
-            distance
-        }
+        if self.is_restricted(reference) { -distance } else { distance }
     }
 }
 
@@ -611,27 +607,25 @@ impl FrameHeader {
             let slot = slot.and_then(|slot| refs[usize::from(slot)].as_ref());
             slot.ok_or(Error::Invalid("primary_ref_frame"))
         };
-        if let Some(inter) = &self.inter {
-            if let Some(primary) = inter.primary_ref_frame {
-                if !inter.disable_cross_frame_cdf_init {
-                    let mut cdfs = load(inter, primary)?.symbols()?.cdfs.clone();
-                    let blended = if Some(primary) == inter.derived_primary_ref_frame {
-                        inter.secondary_ref_frame
-                    } else {
-                        inter.derived_primary_ref_frame
-                    };
-                    if inter.tip.mode != TipFrameMode::AsOutput
-                        && !inter.is_copy
-                        && seq.enable_avg_cdf
-                        && !seq.avg_cdf_type
-                    {
-                        if let Some(other) = blended {
-                            cdfs.blend(&load(inter, other)?.symbols()?.cdfs);
-                        }
-                    }
-                    return Ok(cdfs);
-                }
+        if let Some(inter) = &self.inter
+            && let Some(primary) = inter.primary_ref_frame
+            && !inter.disable_cross_frame_cdf_init
+        {
+            let mut cdfs = load(inter, primary)?.symbols()?.cdfs.clone();
+            let blended = if Some(primary) == inter.derived_primary_ref_frame {
+                inter.secondary_ref_frame
+            } else {
+                inter.derived_primary_ref_frame
+            };
+            if inter.tip.mode != TipFrameMode::AsOutput
+                && !inter.is_copy
+                && seq.enable_avg_cdf
+                && !seq.avg_cdf_type
+                && let Some(other) = blended
+            {
+                cdfs.blend(&load(inter, other)?.symbols()?.cdfs);
             }
+            return Ok(cdfs);
         }
         Ok(Cdfs::new(seq, self.quant.base_q_idx))
     }

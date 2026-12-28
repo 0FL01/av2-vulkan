@@ -450,11 +450,7 @@ impl InterPredictor<'_> {
     /// The largest width and height of the parts of a block.
     fn part_size(&self, unit: &Unit) -> usize {
         let b = &self.frame.parsed.blocks[unit.block];
-        if unit.tip && !tip_uses_16x16(&self.frame.sequence, b.size) {
-            8
-        } else {
-            PART
-        }
+        if unit.tip && !tip_uses_16x16(&self.frame.sequence, b.size) { 8 } else { PART }
     }
 
     fn plan_warp(&self, b: &Block, params: &WarpParams) -> WarpPlan {

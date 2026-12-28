@@ -1,8 +1,8 @@
 //! The motion field: motion vectors projected from the reference frames, sections
 //! 7.9 and 7.10.
-use super::{Mv, SavedRows, MV_LIMIT, SLICE_ROWS, SLICE_ROWS8};
+use super::{MV_LIMIT, Mv, SLICE_ROWS, SLICE_ROWS8, SavedRows};
 use crate::inter_header::RESTRICTED;
-use crate::{relative_dist, CodedFrame, FrameType, InterHeader, TipFrameMode, REFS_PER_FRAME};
+use crate::{CodedFrame, FrameType, InterHeader, REFS_PER_FRAME, TipFrameMode, relative_dist};
 use av2_dsp::math::round2_signed;
 use std::{cell::RefCell, ops::Range, sync::OnceLock};
 
@@ -106,15 +106,15 @@ pub(super) fn start(frame: &CodedFrame) -> (MotionField, Trajectories<'_>) {
     let projections = projections.into_iter().map(|p| estimator.prepare(p)).collect();
     let slice_count = rows.div_ceil(SLICE_ROWS8);
     let mut tip_offsets = [0; 3];
-    if header.tip.mode != TipFrameMode::Disabled {
-        if let [Some(past), Some(future)] = header.closest {
-            let hint = |i: u8| header.order_hints[usize::from(i)];
-            let distance = relative_dist(hint(future), hint(past));
-            let both = header.num_future_refs > 0 && header.num_past_refs > 0;
-            let distance = if both { distance } else { -distance }.min(MAX_FRAME_DISTANCE);
-            let to = |i: u8| relative_dist(frame.header.order_hint, hint(i));
-            tip_offsets = [distance, to(past), to(future)];
-        }
+    if header.tip.mode != TipFrameMode::Disabled
+        && let [Some(past), Some(future)] = header.closest
+    {
+        let hint = |i: u8| header.order_hints[usize::from(i)];
+        let distance = relative_dist(hint(future), hint(past));
+        let both = header.num_future_refs > 0 && header.num_past_refs > 0;
+        let distance = if both { distance } else { -distance }.min(MAX_FRAME_DISTANCE);
+        let to = |i: u8| relative_dist(frame.header.order_hint, hint(i));
+        tip_offsets = [distance, to(past), to(future)];
     }
     let trajectories = Trajectories {
         projections,

@@ -4,8 +4,8 @@ pub mod plan;
 
 use crate::Frame;
 use av2_bitstream::{inter_mode::*, ref_frame::*, *};
-use av2_dsp::inter::{self, BawpSite, Bounds, FlowDelta, Position, Precision, Warp, COMPOUND_BITS};
-use av2_dsp::intra::{self, mode, Directional, Prediction, Site};
+use av2_dsp::inter::{self, BawpSite, Bounds, COMPOUND_BITS, FlowDelta, Position, Precision, Warp};
+use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
 use av2_dsp::math::{round2, round2_signed};
 use av2_dsp::plane::Plane;
 use std::sync::Arc;
@@ -201,11 +201,7 @@ impl<'a> InterPredictor<'a> {
     }
 
     fn subsampling(&self, plane: usize) -> (u32, u32) {
-        if plane > 0 {
-            self.ss
-        } else {
-            (0, 0)
-        }
+        if plane > 0 { self.ss } else { (0, 0) }
     }
 
     fn reference(&self, reference: i8, plane: usize) -> &'a Plane {
@@ -393,10 +389,10 @@ impl<'a> InterPredictor<'a> {
             unit.compound = false;
         }
         self.predict_unit(planes, unit, r);
-        if let Some(bawp) = b.inter.bawp {
-            if r.plane == 0 || bawp.chroma {
-                self.adapt_weights(planes, unit, &r, bawp);
-            }
+        if let Some(bawp) = b.inter.bawp
+            && (r.plane == 0 || bawp.chroma)
+        {
+            self.adapt_weights(planes, unit, &r, bawp);
         }
         let (Some(intra), Some(interintra_mode)) = (intra, b.inter.interintra_mode) else { return };
         let wedge = match b.inter.compound_type {
@@ -425,11 +421,7 @@ impl<'a> InterPredictor<'a> {
         let (have_above, have_left) = available(&self.frame.header, row.into(), col.into());
         let corners = b.inter.intra_corners[usize::from(chroma)];
         let corner = |units: u8, size: usize| {
-            if chroma && size > 32 {
-                0
-            } else {
-                4 * usize::from(units)
-            }
+            if chroma && size > 32 { 0 } else { 4 * usize::from(units) }
         };
         let site = Site {
             x: r.x,
@@ -874,11 +866,7 @@ impl<'a> InterPredictor<'a> {
     fn tip_part_size(&self) -> usize {
         let fine = self.frame.sequence.enable_tip_refinemv
             && self.header.tip.interp_filter == interp_filter::SHARP;
-        if fine {
-            8
-        } else {
-            16
-        }
+        if fine { 8 } else { 16 }
     }
 
     /// How to predict such a part.

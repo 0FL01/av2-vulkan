@@ -1,5 +1,5 @@
 //! The motion vector and warp candidates of a block, section 7.12.2.
-use super::{is_reference, project, warp, BlockDeriver, Mv, MV_LIMIT};
+use super::{BlockDeriver, MV_LIMIT, Mv, is_reference, project, warp};
 use crate::{inter_mode::*, ref_frame::*, *};
 
 /// MAX_REF_MV_STACK_SIZE
@@ -167,11 +167,7 @@ impl BlockDeriver<'_, '_> {
         let [y, x] = area.center();
         let mv = warp::mv_at(params, y, x, u32::from(precision != 6));
         let mv = self.clamp_mv(area, mv);
-        if precision < 4 {
-            lower_precision(mv, precision)
-        } else {
-            mv
-        }
+        if precision < 4 { lower_precision(mv, precision) } else { mv }
     }
 
     /// Section 7.12.2.1
@@ -426,10 +422,11 @@ impl BlockDeriver<'_, '_> {
         if !block.is_inter {
             return;
         }
-        if let Some(params) = self.motion.warp_params(index) {
-            if target.derive_warps && block.inter.ref_frame[0] == target.refs[0] {
-                stack.add_warp(params[0]);
-            }
+        if let Some(params) = self.motion.warp_params(index)
+            && target.derive_warps
+            && block.inter.ref_frame[0] == target.refs[0]
+        {
+            stack.add_warp(params[0]);
         }
         if !stack.is_full() {
             let at = (index, mv_row, mv_col);
@@ -681,11 +678,7 @@ impl BlockDeriver<'_, '_> {
 
 /// The distance of temporal candidates for a width or height in 4x4 units.
 fn temporal_step(size4: i32) -> i32 {
-    if size4 >= 16 {
-        4
-    } else {
-        2
-    }
+    if size4 >= 16 { 4 } else { 2 }
 }
 
 /// How far below and right of the start of a block the first temporal candidate is, in 4x4
@@ -710,10 +703,6 @@ pub(super) fn lower_precision(mv: Mv, precision: u8) -> Mv {
     mv.map(|v| {
         let rounded = ((v.abs() - 1 + (1 << bits >> 1)) >> bits) << bits;
         let v2 = rounded * if v < 0 { -1 } else { 1 };
-        if rounded == v.abs() {
-            v2
-        } else {
-            v2.clamp(-(1 << 16) + radix, (1 << 16) - radix)
-        }
+        if rounded == v.abs() { v2 } else { v2.clamp(-(1 << 16) + radix, (1 << 16) - radix) }
     })
 }

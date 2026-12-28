@@ -19,7 +19,7 @@ fn sequence_header(stream: &[u8]) -> SequenceHeader {
 fn as_reference(h: &SequenceHeader) -> BTreeMap<&'static str, i64> {
     let (ss_x, ss_y) = h.chroma_format.subsampling();
     let mut m = BTreeMap::new();
-    macro_rules! put { ($($name:literal: $value:expr),* $(,)?) => { $(m.insert($name, $value as i64);)* } }
+    macro_rules! put { ($($name:literal: $value:expr_2021),* $(,)?) => { $(m.insert($name, $value as i64);)* } }
     put! {
         "seq_header_id": h.seq_header_id, "seq_profile_idc": h.profile_idc,
         "single_picture_header_flag": h.single_picture_header, "seq_max_level_idx": h.level_idx,

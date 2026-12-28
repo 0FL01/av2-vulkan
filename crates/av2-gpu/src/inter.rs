@@ -1,13 +1,13 @@
 //! Inter prediction from reference frames.
 use crate::{
+    Buffer, Context, Error, MemoryUse, Picture, PlaneLayout, Result,
     context::{Commands, Point},
     frame::MISSING_REFERENCE,
-    program::{shader, Program},
-    Buffer, Context, Error, MemoryUse, Picture, PlaneLayout, Result,
+    program::{Program, shader},
 };
 use ash::vk;
 use av2_bitstream::*;
-use av2_decoder::plan::{part_flags::*, Part as PlannedPart, WarpPlan as PlannedWarp};
+use av2_decoder::plan::{Part as PlannedPart, WarpPlan as PlannedWarp, part_flags::*};
 use av2_dsp::{
     inter::SUBPEL_FILTERS,
     tables::inter::{EXT_WARPED_FILTERS, WARPED_FILTERS},
@@ -278,7 +278,7 @@ impl InterInput {
         let kinds: Vec<_> = planned.iter().map(|part| Kind::of(part, seq, scales)).collect();
         let mut parts = Vec::with_capacity(planned.len());
         let ends = Kind::ALL.map(|kind| {
-            let own = planned.iter().zip(&kinds).filter(|(_, &own)| own == kind);
+            let own = planned.iter().zip(&kinds).filter(|&(_, &own)| own == kind);
             parts.extend(own.map(|(part, _)| Part::new(part)));
             parts.len()
         });

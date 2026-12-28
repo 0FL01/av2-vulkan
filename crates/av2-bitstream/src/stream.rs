@@ -7,23 +7,23 @@
 use crate::block::FramePool;
 use crate::film_grain::GrainModels;
 use crate::inter_header::{
-    HeaderContext, InterHeader, RefSymbols, SharedMotion, SharedSymbols, TipFrameMode,
-    NUM_REF_FRAMES, RESTRICTED,
+    HeaderContext, InterHeader, NUM_REF_FRAMES, RESTRICTED, RefSymbols, SharedMotion,
+    SharedSymbols, TipFrameMode,
 };
 use crate::multi_frame::MultiFrameHeaders;
 use crate::sequence::ceil_log2;
 use crate::symbol::SymbolDecoder;
-use crate::tile_data::{parse_tile, TileContext};
+use crate::tile_data::{TileContext, parse_tile};
 use crate::{
     BitReader, Cdfs, Error, FilmGrain, FrameHeader, FrameType, MotionDeriver, Obu, ObuType,
-    ParsedFrame, RefFrame, RefSlots, Result, SavedMotion, SavedRows, SequenceHeader, TileData,
-    TileGroup, SLICE_ROWS,
+    ParsedFrame, RefFrame, RefSlots, Result, SLICE_ROWS, SavedMotion, SavedRows, SequenceHeader,
+    TileData, TileGroup,
 };
 use rayon::prelude::*;
 use std::cell::Cell;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
     Arc,
+    atomic::{AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -54,7 +54,7 @@ impl Drop for MotionSource {
 impl MotionSource {
     fn abandon(&self) {
         // This does nothing if there is a value.
-        self.0 .0.iter().for_each(|slice| drop(slice.set(None)));
+        self.0.0.iter().for_each(|slice| drop(slice.set(None)));
     }
 }
 
@@ -116,7 +116,7 @@ impl CodedFrame {
     /// Shares the stored motion of a slice with the later frames of the stream, or that there
     /// will be none because of an error. Only the first call has an effect.
     pub fn share_motion(&self, slice: usize, motion: Option<SavedMotion>) {
-        let _ = self.motion.0 .0[slice].set(motion);
+        let _ = self.motion.0.0[slice].set(motion);
     }
 
     /// Tells the later frames that they get no more motion from this one because of an error.
@@ -126,7 +126,7 @@ impl CodedFrame {
 
     /// Waits until [`CodedFrame::share_motion`] was called for all slices.
     pub fn wait_for_motion(&self) {
-        for slice in &self.motion.0 .0 {
+        for slice in &self.motion.0.0 {
             slice.wait();
         }
     }
@@ -294,7 +294,7 @@ impl StreamParser {
             SequenceHeader => self.sequence = Some(Arc::new(crate::SequenceHeader::parse(obu)?)),
             FilmGrain => self.grain_models.update(obu.payload)?,
             QuantizationMatrix => {
-                return Err(Error::Unsupported("user defined quantizer matrices"))
+                return Err(Error::Unsupported("user defined quantizer matrices"));
             }
             MultiFrameHeader => self.multi_frame_headers.update(obu.payload)?,
             Msdo => return Err(Error::Unsupported("OBU type")),
@@ -351,16 +351,15 @@ impl StreamParser {
             self.flush(None, events);
             // The reference specification does this after reading refresh_frame_flags.
             self.refs = Default::default();
-        } else if is_regular(obu.header.obu_type) {
-            if let Some(slots) = self.open_loop.take() {
-                self.flush(Some(self.open_loop_hint), events);
-                let allowed = slots.iter().fold(0, |all, slots| all | slots);
-                for (i, slot) in self.refs.iter_mut().enumerate() {
-                    let long_term =
-                        slot.as_ref().is_some_and(|r| r.header.long_term_id_plus_1 != 0);
-                    if allowed >> i & 1 == 0 && !long_term {
-                        *slot = None;
-                    }
+        } else if is_regular(obu.header.obu_type)
+            && let Some(slots) = self.open_loop.take()
+        {
+            self.flush(Some(self.open_loop_hint), events);
+            let allowed = slots.iter().fold(0, |all, slots| all | slots);
+            for (i, slot) in self.refs.iter_mut().enumerate() {
+                let long_term = slot.as_ref().is_some_and(|r| r.header.long_term_id_plus_1 != 0);
+                if allowed >> i & 1 == 0 && !long_term {
+                    *slot = None;
                 }
             }
         }
@@ -514,11 +513,11 @@ impl StreamParser {
         }
         let mut first = true;
         for i in (0..NUM_REF_FRAMES).filter(|i| refresh >> i & 1 != 0) {
-            if self.is_hidden(i) {
-                if let Some(old) = self.refs[i].clone() {
-                    let ordering = self.ordering(frame_ordering(&old));
-                    self.show_in_order(old.id, old.header.film_grain.clone(), ordering, events);
-                }
+            if self.is_hidden(i)
+                && let Some(old) = self.refs[i].clone()
+            {
+                let ordering = self.ordering(frame_ordering(&old));
+                self.show_in_order(old.id, old.header.film_grain.clone(), ordering, events);
             }
             self.refs[i] = (first || !once).then(|| reference.clone());
             first = false;
@@ -685,8 +684,8 @@ mod tests {
     use super::*;
     use crate::symbol_writer::{Recorder, Replay};
     use crate::{
-        encode_tile, ChromaFormat, FrameType, ObuIter, QuantParams, RefSlots, SequenceHeader,
-        SuperblockSize, Symbols, TileEncoder, TileInfo,
+        ChromaFormat, FrameType, ObuIter, QuantParams, RefSlots, SequenceHeader, SuperblockSize,
+        Symbols, TileEncoder, TileInfo, encode_tile,
     };
 
     /// Checks that the encoder makes the same tile data from the same symbols.
@@ -816,10 +815,12 @@ mod tests {
         let mut out = FramePool::default().take(&seq, &header);
         let recorder = Recorder { symbols: SymbolDecoder::new(&tile, true), values: Vec::new() };
         let (_ends, recorder) = parse_tile(&cx, 0, recorder, true, &mut out).unwrap();
-        assert!(recorder.values[..answers.len()]
-            .iter()
-            .map(|&v| v as usize)
-            .eq(answers.iter().copied()));
+        assert!(
+            recorder.values[..answers.len()]
+                .iter()
+                .map(|&v| v as usize)
+                .eq(answers.iter().copied())
+        );
     }
 
     /// Writes a one-tile stream to target/tile-test.obu, for cross-checking with AVM:
