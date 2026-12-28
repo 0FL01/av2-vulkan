@@ -538,7 +538,7 @@ fn choose_inter_node(
     let split_env = std::env::var_os("AV2_INTER_SPLIT");
     let splits = split_env.as_ref().is_none_or(|v| v != "0");
     let min_leaf = if split_env.as_ref().is_some_and(|v| v == "32") { 32 } else { 16 };
-    if splits && w > min_leaf && h > min_leaf && w == h {
+    if splits && w > min_leaf && h > min_leaf && w == h && best.error > SPLIT_COST {
         let half = w / 2;
         let mut kids = Vec::with_capacity(4);
         let mut err = SPLIT_COST;
@@ -638,25 +638,21 @@ fn eval_inter_leaf(
             0, // EIGHTTAP
             av2_dsp::inter::Precision::Single,
         )
-        // The decoder clips the prediction to the sample range when storing it.
-        .into_iter()
-        .map(|v| v.clamp(0, 255))
-        .collect::<Vec<i32>>()
     };
-    let mut pred_y = pred_at(mv8);
-    let mut best_err = sse(cur.y, width, bx, by, w, h, &pred_y);
+    let raw0 = pred_at(mv8);
+    let mut best_err = sse_clamped(cur.y, width, bx, by, w, h, &raw0);
     // Half-pel refinement: a 3x3 grid around the best point, repeated until it stops
     // improving (at most 3 passes), then the +/-1 pel points around the best for 64x64+.
+    // Only the errors are kept here; the winning prediction is rebuilt clipped below.
     for _ in 0..3 {
         let mut improved = false;
         for d0 in [-4i32, 0, 4] {
             for d1 in [-4i32, 0, 4] {
                 let cand = [mv8[0] + d0, mv8[1] + d1];
                 let pred = pred_at(cand);
-                let err = sse(cur.y, width, bx, by, w, h, &pred);
+                let err = sse_clamped(cur.y, width, bx, by, w, h, &pred);
                 if err < best_err {
                     best_err = err;
-                    pred_y = pred;
                     mv8 = cand;
                     improved = true;
                 }
@@ -674,15 +670,16 @@ fn eval_inter_leaf(
                 }
                 let cand = [mv8[0] + d0, mv8[1] + d1];
                 let pred = pred_at(cand);
-                let err = sse(cur.y, width, bx, by, w, h, &pred);
+                let err = sse_clamped(cur.y, width, bx, by, w, h, &pred);
                 if err < best_err {
                     best_err = err;
-                    pred_y = pred;
                     mv8 = cand;
                 }
             }
         }
     }
+    // The decoder clips the prediction to the sample range when storing it.
+    let pred_y = pred_at(mv8).into_iter().map(|v| v.clamp(0, 255)).collect::<Vec<i32>>();
     // Chroma at half resolution: 1/16 chroma samples = 1/8 luma samples.
     let pred_uv = |rp: &Plane| {
         let b = av2_dsp::inter::Bounds::of(rp);
@@ -925,6 +922,28 @@ fn sse(orig: &[u8], stride: usize, bx: usize, by: usize, w: usize, h: usize, pre
     for j in 0..h {
         for i in 0..w {
             let d = i64::from(pred[j * w + i]) - i64::from(orig[(by + j) * stride + bx + i]);
+            err += d * d;
+        }
+    }
+    err
+}
+
+/// [`sse`] with the decoder's store-time clip of the prediction, without materializing
+/// the clipped plane (the inter search evaluates many candidate MVs and keeps only errors).
+fn sse_clamped(
+    orig: &[u8],
+    stride: usize,
+    bx: usize,
+    by: usize,
+    w: usize,
+    h: usize,
+    pred: &[i32],
+) -> i64 {
+    let mut err = 0i64;
+    for j in 0..h {
+        for i in 0..w {
+            let p = pred[j * w + i].clamp(0, 255);
+            let d = i64::from(p) - i64::from(orig[(by + j) * stride + bx + i]);
             err += d * d;
         }
     }
@@ -1554,7 +1573,7 @@ impl<'a> Ctx<'a> {
         let mut best = Node { pos, split: false, leaf: Some(leaf), kids: Vec::new(), error };
         // SPLIT is tried down to 16x16 blocks.
         let (w, h) = (pos.size.width(), pos.size.height());
-        if w > 16 && h > 16 {
+        if w > 16 && h > 16 && best.error > SPLIT_COST {
             // Save the superblock-local state, to roll back if the unsplit leaf wins
             // (the kids commit their reconstruction as they are chosen).
             let saved = self.save_sb_state(pos);
