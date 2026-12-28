@@ -1068,7 +1068,7 @@ const FULL_CANDIDATES_LOSSY: usize = 5;
 const SPLIT_COST: i64 = 1 << 12;
 
 /// The cost of splitting the luma transform of a 64x64 block, in squared-error units.
-const TX_SPLIT_COST: i64 = 1 << 11;
+const TX_SPLIT_COST: i64 = 1 << 12;
 
 /// The joint mode of a luma mode: non-directional modes are their REORDERED_Y_MODE
 /// position, directional ones are 5 + position * 7 + (angle + 3).
