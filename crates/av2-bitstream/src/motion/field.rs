@@ -4,7 +4,7 @@ use super::{Mv, SavedRows, MV_LIMIT, SLICE_ROWS, SLICE_ROWS8};
 use crate::inter_header::RESTRICTED;
 use crate::{relative_dist, CodedFrame, FrameType, InterHeader, TipFrameMode, REFS_PER_FRAME};
 use av2_dsp::math::round2_signed;
-use std::{ops::Range, sync::OnceLock};
+use std::{cell::RefCell, ops::Range, sync::OnceLock};
 
 /// REFMVS_LIMIT
 pub(super) const STORED_LIMIT: i32 = 2047;
@@ -513,27 +513,49 @@ impl Trajectories<'_> {
         let close = layout.close_cols(left as i32);
         let first = close.start.max(0) as usize;
         let last = cols.min(close.end as usize);
+        let count = (size * size) >> (2 * step_log2);
+        // The offsets and the starts are only needed here, so each thread keeps theirs.
+        let mut scratch = SCRATCH.with(|scratch| std::mem::take(&mut *scratch.borrow_mut()));
+        let Scratch { offsets, starts } = &mut scratch;
+        offsets.clear();
+        offsets.resize(count, None);
+        starts.clear();
+        starts.resize(
+            layout.rows.div_ceil(step) * (last - first).div_ceil(step),
+            [NOTHING; REFS_PER_FRAME],
+        );
         let mut unit = UnitTrajectories {
             layout,
             left: left as i32,
             first: first as i32,
             window: (last - first).div_ceil(step),
-            offsets: vec![None; (size * size) >> (2 * step_log2)],
-            trajectories: vec![[NOTHING; REFS_PER_FRAME]; (size * size) >> (2 * step_log2)],
-            starts: Vec::new(),
+            offsets,
+            trajectories: vec![[NOTHING; REFS_PER_FRAME]; count],
+            starts,
         };
-        let sampled_rows = layout.rows.div_ceil(step);
-        unit.starts.resize(sampled_rows * unit.window, [NOTHING; REFS_PER_FRAME]);
         for projection in &self.projections {
             unit.project_frame(projection, top, first..last);
         }
-        unit.trajectories
+        let UnitTrajectories { trajectories, .. } = unit;
+        SCRATCH.with(|kept| *kept.borrow_mut() = scratch);
+        trajectories
     }
 }
 
+/// Memory of [`Trajectories::project`] that a thread uses again for the next unit.
+#[derive(Default)]
+struct Scratch {
+    offsets: Vec<Option<i32>>,
+    starts: Vec<PerReference>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
+}
+
 /// The trajectories that start in one unit. All positions count rows from the top of the
-/// unit.
-struct UnitTrajectories {
+/// unit. The offsets and the starts are borrowed from the scratch of the thread.
+struct UnitTrajectories<'a> {
     /// The columns are those of the frame.
     layout: Layout,
     left: i32,
@@ -542,15 +564,15 @@ struct UnitTrajectories {
     /// Number of close columns that are a multiple of the step.
     window: usize,
     /// MotionFieldOffset, where MotionFieldValid.
-    offsets: Vec<Option<i32>>,
+    offsets: &'a mut [Option<i32>],
     /// TrajMv
     trajectories: Vec<PerReference>,
     /// TrajPos of the close positions: where the trajectory starts that passes through
     /// here in a reference. With only one unit there is only one phase.
-    starts: Vec<PerReference>,
+    starts: &'a mut [PerReference],
 }
 
-impl UnitTrajectories {
+impl UnitTrajectories<'_> {
     /// The index of a position in the unit.
     #[inline(always)]
     fn index(&self, [row, col]: Position) -> usize {

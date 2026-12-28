@@ -24,6 +24,12 @@ pub(super) struct Near {
     pub inter: InterBlock,
 }
 
+impl Default for Near {
+    fn default() -> Self {
+        Self { is_inter: false, skip: false, inter: InterBlock::intra(0) }
+    }
+}
+
 impl Near {
     /// NSingle
     fn single(&self) -> bool {
@@ -31,11 +37,36 @@ impl Near {
     }
 }
 
-/// Up to two neighbors: NPos and NPosBuf.
-#[derive(Default)]
+/// Up to two neighbors: NPos and NPosBuf. A fixed array, because allocating two
+/// vectors for each of the many blocks took a measurable part of the parsing time.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Two {
+    items: [Near; 2],
+    len: u8,
+}
+
+impl Two {
+    #[inline]
+    fn push(&mut self, near: Near) {
+        if usize::from(self.len) < self.items.len() {
+            self.items[usize::from(self.len)] = near;
+            self.len += 1;
+        }
+    }
+}
+
+impl std::ops::Deref for Two {
+    type Target = [Near];
+
+    fn deref(&self) -> &[Near] {
+        &self.items[..usize::from(self.len)]
+    }
+}
+
+#[derive(Clone, Copy, Default)]
 pub(super) struct NearBlocks {
-    pub same_row: Vec<Near>,
-    pub all: Vec<Near>,
+    pub same_row: Two,
+    pub all: Two,
 }
 
 /// Results of find_mode_ctx()
@@ -94,7 +125,7 @@ impl<S: Symbols> TileParser<'_, S> {
         let (r, c) = (b.mi_row as isize, b.mi_col as isize);
         let (h4, w4) = (b.size.h4() as isize, b.size.w4() as isize);
         let sb4 = self.sb4 as isize;
-        let mut near = NearBlocks { same_row: Vec::with_capacity(2), all: Vec::with_capacity(2) };
+        let mut near = NearBlocks::default();
         for (row, col) in [(r + h4 - 1, c - 1), (r - 1, c + w4 - 1), (r, c - 1), (r - 1, c)] {
             if let Some(n) = self.neighbor(row, col) {
                 let n = Near { is_inter: n.is_inter, skip: n.skip, inter: n.inter };
@@ -450,7 +481,7 @@ impl<S: Symbols> TileParser<'_, S> {
         let num_refs = header.num_refs();
         // count_refs() of a reference, compared to that of all later ones.
         let mut counts = [0u8; 8];
-        for n in &near.all {
+        for n in near.all.iter() {
             for frame in n.inter.ref_frame {
                 if (0..num_refs as i8).contains(&frame) {
                     counts[frame as usize] += 1;
@@ -890,7 +921,7 @@ fn has_wedges(size: BlockSize) -> bool {
 
 /// skip_mode_frames()
 fn skip_mode_frames(header: &InterHeader, near: &NearBlocks) -> Result<[i8; 2]> {
-    for n in &near.all {
+    for n in near.all.iter() {
         let frames = n.inter.ref_frame;
         if frames[0] == TIP {
             let [Some(a), Some(b)] = header.closest else {
