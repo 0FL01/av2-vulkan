@@ -598,7 +598,29 @@ fn eval_inter_leaf(
                 [0, 0]
             }
         }
-        _ => parent_mv8,
+        _ => {
+            // Smaller blocks get a small integer search around the parent's MV.
+            let (best, _) = sad_ctx.search(bx, by, w, h, 1);
+            let cand = [parent_mv8[0] + best[0] * 8, parent_mv8[1] + best[1] * 8];
+            let zero = [parent_mv8[0], parent_mv8[1]];
+            let e = |mv: [i32; 2]| {
+                let pos = av2_dsp::inter::Position::new(
+                    (bx, by),
+                    [mv[0] * 2, mv[1] * 2],
+                    [av2_bitstream::UNSCALED; 2],
+                );
+                let p = av2_dsp::inter::translate(
+                    ref_y,
+                    &av2_dsp::inter::Bounds::of(ref_y),
+                    &pos,
+                    (w, h),
+                    0,
+                    av2_dsp::inter::Precision::Single,
+                );
+                sse(cur.y, width, bx, by, w, h, &p)
+            };
+            if e(cand) < e(zero) { cand } else { zero }
+        }
     };
     // Half-pel refinement around the integer MV, with the exact subpel prediction.
     let bounds = av2_dsp::inter::Bounds::of(ref_y);
