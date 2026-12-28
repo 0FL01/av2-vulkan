@@ -52,12 +52,14 @@ predicted from it — so the coded residuals match the decoder's prediction exac
 That matters: predicting per whole block instead made decoded output overshoot on
 smooth content (a test clip went from 6.5 dB to 23.7 dB PSNR after the fix).
 
-Inter frames are 64x64 blocks, partition NONE, motion estimated against the
-previous frame *as the decoder will have it* — `av2enc` decodes its own stream with
-`av2-decoder` and uses the loop-filtered reconstruction as the reference — coded as
-NEARMV (zero MV) or NEWMV with the AVM-compatible `mv_answers`, plus half-pel
-refinement, and skip-vs-residual with a rough rate cost. Loop filters: deblocking is
-signaled on all edges with default levels, plus one qp-scaled CDEF strength.
+Inter frames search a partition tree per superblock (square leaves down to 16x16, coded
+HORZ-then-VERT like intra), each leaf with its own motion vector against the previous
+frame *as the decoder will have it* — `av2enc` decodes its own stream with `av2-decoder` and
+uses the loop-filtered reconstruction as the reference. MVs are integer-search plus
+half-pel refinement at the coded mv_precision=4, coded NEARMV/NEWMV against the exact
+drl=0 predictor (the first neighbor in the find-mv-stack scan order), with skip-vs-
+residual per leaf. Loop filters: deblocking on all edges with default levels, plus one
+qp-scaled CDEF strength.
 
 `disable_cdf_update` is set frame-wide (the chooser does not model CDF adaptation),
 and only reference slot 0 is refreshed.
@@ -83,13 +85,15 @@ Every stream below is bit-identical under `av2dec` and `avmdec`:
 | Clip | qp | Size | PSNR (luma) | CPU | GPU (`AV2_ENC_GPU=1`) |
 | --- | --- | --- | --- | --- | --- |
 | 512x512, 1 key frame | 60 | 44.7 KB | 23.7 dB | 0.37 s | 0.56 s |
-| 512x512, 1 key frame | 100 | 7.9 KB | 23.0 dB | 0.37 s | — |
-| 512x512, 10 frames | 100 | 61.3 KB | 13.7 dB | 1.07 s | 1.05 s (49.7 KB, 14.4 dB) |
-| 1920x1024, 3 frames | 100 | 79.3 KB | 13.6 dB | 3.9 s | 4.1 s |
-| 256x256, 10 frames | 100 | 7.3 KB | 17.1 dB | 0.30 s | 0.37 s (7.2 KB, 16.8 dB) |
+| 512x512, 1 key frame | 100 | 7.9 KB | 23.0 dB | 0.35 s | — |
+| 512x512, 10 frames | 60 | 52.9 KB | 27.8 dB | 1.4 s | — |
+| 512x512, 10 frames | 100 | 16.2 KB | 28.1 dB | 1.5 s | 1.4 s |
+| 1920x1024, 3 frames | 100 | 73.1 KB | 18.5 dB | 18.1 s | 18.6 s |
+| 256x256, 10 frames | 100 | 9.3 KB | 18.9 dB | 0.40 s | 0.44 s |
 
 (A 1920x1024 key frame alone encodes in ~2.2 s at 12 threads; it was ~28 s with the
-first sequential version of the search.)
+first sequential version of the search. The 3-frame 1080p clip spends most of its time
+in inter partition search.)
 
 For reference, AVM's `avmenc` (full RDO, lossless signaling) on the 256x256
 textured frame at its qp 220-255: 59-73 B at ~26-27 dB in 0.5-1.7 s — much stronger

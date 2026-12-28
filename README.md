@@ -120,9 +120,9 @@ bit-identical under `av2dec` and AVM's `avmdec` (full table in docs/encoder.md):
 | Clip | qp | Size | PSNR (luma) | CPU | GPU |
 | --- | --- | --- | --- | --- | --- |
 | 512x512, 1 key frame | 60 | 44.7 KB | 23.7 dB | 0.37 s | 0.56 s |
-| 512x512, 10 frames | 100 | 61.3 KB | 13.7 dB | 1.07 s | 1.05 s |
-| 1920x1024, 3 frames | 100 | 79.3 KB | 13.6 dB | 3.9 s | 4.1 s |
-| 256x256, 10 frames | 100 | 7.3 KB | 17.1 dB | 0.30 s | 0.37 s |
+| 512x512, 10 frames | 100 | 16.2 KB | 28.1 dB | 1.5 s | 1.4 s |
+| 1920x1024, 3 frames | 100 | 73.1 KB | 18.5 dB | 18.1 s | 18.6 s |
+| 256x256, 10 frames | 100 | 9.3 KB | 18.9 dB | 0.40 s | 0.44 s |
 
 AVM's `avmenc` (full RDO) is much stronger per bit — on the 256x256 textured frame
 it reaches ~27 dB at 59-73 B where we need 3.3 KB at 27.7 dB — but its qp scale
