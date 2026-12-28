@@ -25,7 +25,7 @@ use std::{
     ops::Range,
     sync::{
         mpsc::{channel, Receiver, Sender},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -116,8 +116,12 @@ pub(crate) struct PreparedFrame {
     bands: Bands,
     layouts: Vec<PlaneLayout>,
     transforms: TransformBatch,
-    /// Lacks at most what [`PredictPass::set_bawps`] adds.
-    predict: PredictInput,
+    /// Lacks at most what [`PredictPass::set_bawps`] adds. `None` for a frame with intra
+    /// block copy and references: where a copy reads, and so which blocks it waits for,
+    /// is only known once the motion of all blocks is derived. Then `deferred` has its
+    /// blocks instead.
+    predict: Option<PredictInput>,
+    deferred: Option<PreparedBlocks>,
     filters: FilterInput,
     times: FrameTimes,
 }
@@ -129,14 +133,16 @@ impl PreparedFrame {
         let sizes = Reconstruction::new(seq, header, parsed).plane_sizes();
         let layouts = PlaneLayout::for_sizes(&sizes);
         let has_copies = parsed.blocks.iter().any(|b| b.inter.intrabc.is_some());
-        // The vectors of intra block copy decide which blocks wait for each other. An error comes
-        // up again when the frame starts.
+        // The vectors of intra block copy decide which blocks wait for each other. They
+        // come from candidates among the blocks before, so in a frame with references
+        // they are only right with the motion of every block, which is derived later. In
+        // a frame without, every inter block is a copy, so these are all of them.
         let motion = match has_copies {
             false => FrameMotion::default(),
             true => derive_copies(&frame).unwrap_or_default(),
         };
         let bands = match submissions {
-            Submissions::Split => Bands::of(&frame, &motion),
+            Submissions::Split => Bands::of(&frame),
             Submissions::Frame => Bands::whole(&frame),
         };
         let filters = FilterInput::new(&frame, &layouts);
@@ -149,9 +155,15 @@ impl PreparedFrame {
         let (blocks, transforms) = PreparedBlocks::new(&frame, &layouts, bands, &blended);
         let can_wait = context.runs_all_workgroups;
         let pool = &context.writers;
-        let predict = PredictInput::new(&frame, blocks, bands, blends, &layouts, can_wait, pool);
+        let exact = !has_copies || header.inter.is_none();
+        let (predict, deferred) = if exact {
+            let input = PredictInput::new(&frame, blocks, bands, blends, &layouts, can_wait, pool);
+            (Some(input), None)
+        } else {
+            (None, Some(blocks))
+        };
         let times = FrameTimes { prepare: start.elapsed(), ..FrameTimes::default() };
-        Self { frame, submissions, bands, layouts, transforms, predict, filters, times }
+        Self { frame, submissions, bands, layouts, transforms, predict, deferred, filters, times }
     }
 
     /// Uploads the largest part of the input. [`Slot::replace_transform`] takes the pass.
@@ -261,6 +273,8 @@ struct MotionWorker<'d, 'a> {
     helpers: Vec<Sender<usize>>,
     /// The slices that this thread handles
     slices: Vec<SliceTurn<'d, 'a>>,
+    /// Set after the last slice, when the motion of every block is known.
+    ready: &'d OnceLock<()>,
 }
 
 /// Lets the blocks of the slices of a frame follow each other.
@@ -274,7 +288,7 @@ struct SliceTurn<'d, 'a> {
 impl MotionWorker<'_, '_> {
     /// Returns the parts of the times that belong to this.
     fn run(self) -> Result<FrameTimes> {
-        let Self { frame, deriver, submissions, tasks, helpers, slices } = self;
+        let Self { frame, deriver, submissions, tasks, helpers, slices, ready } = self;
         let CodedFrame { sequence: seq, header, .. } = &**frame;
         let mut times = FrameTimes::default();
         let mut plan = InterPlan::default();
@@ -297,6 +311,9 @@ impl MotionWorker<'_, '_> {
             };
             waited += turn.elapsed();
             blocks.derive(slice)?;
+            if slice + 1 == deriver.motion().slice_count() {
+                let _ = ready.set(());
+            }
             // There is none after the last slice.
             let _ = next.send(blocks);
             let derived = Instant::now();
@@ -659,6 +676,7 @@ impl Slot {
             layouts,
             transforms,
             predict: input,
+            deferred,
             filters: filter_input,
             times,
         } = prepared;
@@ -756,6 +774,8 @@ impl Slot {
             0
         };
         let (helpers, helped): (Vec<_>, Vec<_>) = (0..helpers).map(|_| channel()).unzip();
+        // Set once the last slice of motion is derived, so the motion of every block is known.
+        let motion_ready = OnceLock::new();
         let mut workers: Vec<_> = (0..threads)
             .map(|_| MotionWorker {
                 frame: &frame,
@@ -764,6 +784,7 @@ impl Slot {
                 tasks: sender.clone(),
                 helpers: helpers.clone(),
                 slices: Vec::new(),
+                ready: &motion_ready,
             })
             .collect();
         drop((sender, helpers));
@@ -774,11 +795,32 @@ impl Slot {
             let turn = SliceTurn { slice, own: std::mem::replace(&mut own, after), next };
             workers[slice % threads].slices.push(turn);
         }
+        let (ready, deriver) = (&motion_ready, &deriver);
         team.scope(|scope| {
             let (own_frame, own_layouts) = (&*frame, &*layouts);
+            let (can_wait, pool) = (context.runs_all_workgroups, &context.writers);
             let uploads = scope.spawn(move || {
                 transform.set_targets(residuals, shared[0]);
                 filters.prepare(own_frame, &filter_input)?;
+                let input = match deferred {
+                    Some(blocks) => {
+                        // The copies of this frame read where the vectors of all blocks
+                        // say, so their input waits for the last slice of motion.
+                        ready.wait();
+                        let motion = deriver.motion();
+                        let blends = |band| band_blends(own_frame, motion, bands, band);
+                        PredictInput::new(
+                            own_frame,
+                            blocks,
+                            bands,
+                            blends,
+                            own_layouts,
+                            can_wait,
+                            pool,
+                        )
+                    }
+                    None => input.expect("either the input or the blocks"),
+                };
                 predict.prepare(own_frame, &input, own_layouts, shared)?;
                 Ok::<_, Error>(UploadedPasses { transform, predict, filters })
             })?;

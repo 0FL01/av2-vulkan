@@ -99,6 +99,14 @@ detected at run time and must have a fallback.
   the CPU decoder (`av2_decoder::recon`, `DirectionalSetup`). Inter blocks whose
   prediction is final after the inter stage (no BAWP, interintra or copy blend) are
   left out here; their residual was already added by the transform stage.
+- Intra block copy reads samples of the frame itself, so where it reads, and which
+  blocks it must wait for, depend on its motion vector. In a frame with references
+  that vector comes from candidates among the blocks before it, so it is only known
+  once the motion of the whole frame is derived. For such a frame the input of this
+  stage is made after the last slice of motion, on the thread that uploads it, and
+  the frame is not split into bands: a copy could read rows that the filters of an
+  earlier band have changed already. A frame without references has no other inter
+  blocks, so its copies are known from the start.
 
 ## Inter prediction
 
