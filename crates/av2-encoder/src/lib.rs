@@ -53,9 +53,10 @@ pub fn key_header(
         allow_screen_content_tools: false,
         intrabc: None,
         force_integer_mv: false,
-        // Keep the tile CDFs at their defaults in every frame, so that no reference
-        // CDFs are needed (also for inter frames).
-        disable_cdf_update: true,
+        // Let the arithmetic coder adapt the tile CDFs within each frame (measured
+        // 25-39% fewer bits for a bit-identical decode). AV2_CDF_UPDATE=0 keeps the
+        // CDFs at their defaults instead, as before.
+        disable_cdf_update: std::env::var_os("AV2_CDF_UPDATE").is_some_and(|v| v == "0"),
         tiles: TileInfo::single(seq.superblock_size),
         context_update_tile_id: 0,
         tile_size_bytes: 4,

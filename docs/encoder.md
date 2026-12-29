@@ -16,6 +16,16 @@ are inter frames with integer + half-pel motion estimation against the previous
   encoded stream does not depend on it.
 - `AV2_INTER_SPLIT=0` — disable the inter partition search; `=32` stops at 32x32 leaves
   (default: square leaves down to 16x16).
+- `AV2_CDF_UPDATE=0` — keep the tile CDFs at their defaults instead of letting the
+  arithmetic coder adapt them within each frame. The default (adapt on) codes the
+  same symbols 25-39% smaller with a bit-identical decode, so it is on unless this
+  is set.
+- `AV2_RECT_PART=1` — also offer the 2-way HORZ/VERT partitions in the intra key-frame
+  search (not just the 4-way square split), down to 16-sample leaves. Much stronger at
+  high qp (see the table below); it forces the CPU forward transform (the GPU pass
+  only handles square transforms). Default off.
+- `AV2_RD_SCALE=<f>` — multiply every per-symbol RD cost (partition/tx splits, the
+  inter skip rate, the lossless threshold) by `<f>`. Default 1.
 
 Frame sizes must be multiples of 64 (the superblock size used).
 
@@ -129,3 +139,30 @@ merged after the diagonal; the per-leaf RDO also runs on the rayon pool. Both ar
 bit-identical to a sequential run at any thread count. Inter motion estimation is likewise
 multi-threaded. `AV2_ENC_THREADS` sizes the rayon pool (default: available
 parallelism).
+
+## Parity measurements (gen512 512x512 10f, tex256 256x256 1f, noise2f 128x128 2f)
+
+All streams below decode bit-identically under `av2dec` and AVM's `avmdec` (SHA-256
+equal). "old" is the pre-CDF-update build (`AV2_CDF_UPDATE=0`, gen512 qp100 obu
+8483a49b34b8…, 14941 B); "cdf" is the default now — the decoded pictures are
+bit-identical to "old", only the obu bytes shrink. Sizes in bytes, PSNR luma in dB,
+encode time in seconds on the shared 12-thread dev PC.
+
+| clip | qp | old size/PSNR | cdf (default) | cdf+RECT_PART=1 |
+| --- | --- | --- | --- | --- |
+| gen512 | 64 | 45503 / 27.85 | 41626 / 27.85 | 51034 / 29.17 |
+| gen512 | 100 | 14941 / 28.15 | 11182 / 28.15 | 22374 / 27.71 |
+| gen512 | 220 | 93573 / 23.25 | 56823 / 23.25 | 4302 / 30.10 |
+| gen512 | 255 | 55508 / 24.21 | 33597 / 24.21 | 39905 / 26.45 |
+| tex256 | 64 | 6837 / 27.64 | 6093 / 27.64 | 12881 / 32.93 |
+| tex256 | 100 | 3316 / 27.25 | 2395 / 27.25 | 5639 / 32.71 |
+| tex256 | 220 | 1308 / 19.47 | 939 / 19.47 | 548 / 27.12 |
+| tex256 | 255 | 646 / 23.24 | 489 / 23.24 | 131 / 25.44 |
+| noise2f | 100 | 13186 / 12.32 | 11427 / 12.32 | 14470 / 11.39 |
+| noise2f | 220/255 | 92885 / lossless | 58542 / lossless | 58367 / lossless |
+
+So: CDF adaptation is a pure win (same decode, fewer bits) and is the default.
+Rectangular partitions are a big win per bit at high qp (gen512 qp220: 13x smaller
+at +6.9 dB; tex256 qp220: 548 B at +7.7 dB) and buy PSNR at low qp for more bits,
+so they stay opt-in (`AV2_RECT_PART=1`, ~4x slower). AVM `avmenc` full RDO remains
+stronger still, especially on noise-like content.

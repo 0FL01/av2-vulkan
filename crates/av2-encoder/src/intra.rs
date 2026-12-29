@@ -26,6 +26,10 @@ pub struct Chooser {
 }
 
 impl Chooser {
+    fn new() -> Self {
+        Self { answers: VecDeque::new() }
+    }
+
     fn sym(&mut self, v: usize) {
         self.answers.push_back(Answer::Sym(v));
     }
@@ -152,10 +156,12 @@ fn tx_answers(
     if eob == 0 {
         return;
     }
-    // eob_pt_1024 branch of read_eob().
+    // eob_pt_1024 branch of read_eob(). The last symbol of the large sizes covers several
+    // classes, extended by 1 bit at 16x16 and 2 bits above; at 8x16 and below (coded area
+    // <= 128) there is no extension, so symbol 7 already means class 8.
     let e = eob;
     let class = if e == 1 { 1 } else { (e - 1).ilog2() + 2 } as usize;
-    if class <= 7 {
+    if class <= 7 || area.ilog2() <= 7 {
         out.sym(class - 1);
     } else {
         out.sym(7);
@@ -169,16 +175,25 @@ fn tx_answers(
         out.sym(extra);
         out.literal((class - 3) as u32, (rem & ((1 << (class - 3)) - 1)) as u32);
     }
-    // Luma transforms of 16x16 and smaller read the tx type when eob != 1 and the block
-    // is not lossless (lossless always uses DCT_DCT, no symbol); DCT_DCT is index 0 in
-    // every row of MD_IDX_TO_TYPE. Chroma derives its type, no symbol.
-    if plane == 0
-        && !is_inter
-        && !lossless
-        && eob != 1
-        && av2_bitstream::tables::lookup::TX_SIZE_SQR[size.index()] < 3
-    {
-        out.sym(0);
+    // The intra luma tx type, read when eob != 1 and the block is not lossless (lossless
+    // always uses DCT_DCT, no symbol). The set depends on the square size classes
+    // (TX_SIZE_SQR, TX_SIZE_SQR_UP): DCTONLY reads nothing (square 32x32 and up), the
+    // WIDE/HIGH_64 sets read one intra_tx_type_long symbol and WIDE/HIGH_32 a
+    // is_long_side_dct flag plus one; in every case index 0 is DCT_DCT with the long side
+    // DCT. Chroma derives its type, no symbol.
+    if plane == 0 && !is_inter && !lossless && eob != 1 {
+        use av2_bitstream::tables::lookup::{TX_SIZE_SQR, TX_SIZE_SQR_UP};
+        let (sqr, up) = (TX_SIZE_SQR[size.index()], TX_SIZE_SQR_UP[size.index()]);
+        if sqr >= 3 && up >= 3 {
+            // DCTONLY: no symbol.
+        } else if up >= 4 {
+            out.sym(0); // intra_tx_type_long index 0 -> DCT_DCT
+        } else if up == 3 {
+            out.sym(1); // is_long_side_dct: the long side is DCT
+            out.sym(0); // intra_tx_type_long index 0 -> DCT_DCT
+        } else {
+            out.sym(0); // intra_tx_type_set1/set2 index 0 -> DCT_DCT
+        }
     }
     // Inter luma transforms always read the tx type (inter_tx_type()); lossless reads
     // one flag at 4x4 (1 = IDTX, the identity the raw levels assume). Otherwise only
@@ -318,7 +333,7 @@ fn write_high_range(out: &mut Chooser, high: u32, predicted: u32) {
 /// motion vector: per superblock, partition NONE, skip, select the first (closest)
 /// reference, NEARMV, no DRL.
 pub fn inter_chooser(width: usize, height: usize, segmentation: bool) -> Chooser {
-    let mut out = Chooser { answers: VecDeque::new() };
+    let mut out = Chooser::new();
     for _ in 0..(width / 64) * (height / 64) {
         out.sym(0); // do_split: no
         out.sym(1); // is_inter
@@ -465,7 +480,7 @@ pub fn inter_chooser_me(
     });
     // Emit in raster order, tracking the MV and segment of each mi for the reference
     // base and segment prediction of later blocks.
-    let mut out = Chooser { answers: VecDeque::new() };
+    let mut out = Chooser::new();
     let mi_cols = width / 4;
     let mi_rows = height / 4;
     let mut mi_mvs = vec![[0i32; 2]; mi_rows * mi_cols];
@@ -559,10 +574,11 @@ fn choose_inter_node(
     let split_env = std::env::var_os("AV2_INTER_SPLIT");
     let splits = split_env.as_ref().is_none_or(|v| v != "0");
     let min_leaf = if split_env.as_ref().is_some_and(|v| v == "32") { 32 } else { 16 };
-    if splits && w > min_leaf && h > min_leaf && w == h && best.error > SPLIT_COST {
+    let split_cost = scaled(SPLIT_COST);
+    if splits && w > min_leaf && h > min_leaf && w == h && best.error > split_cost {
         let half = w / 2;
         let mut kids = Vec::with_capacity(4);
-        let mut err = SPLIT_COST;
+        let mut err = split_cost;
         for (dy, dx) in [(0, 0), (0, half), (half, 0), (half, half)] {
             let kid = choose_inter_node(
                 cur,
@@ -817,7 +833,7 @@ fn eval_inter_leaf(
     // Skip unless the residuals improve the error by more than their rough bit cost.
     let nonzero = ly.iter().chain(&lu).chain(&lv).filter(|&&l| l != 0).count() as i64;
     let rate_cost = nonzero * 16384 * i64::from(header.quant.base_q_idx.max(1)) / 100;
-    let mut skip = res_err + rate_cost >= skip_err;
+    let mut skip = res_err + scaled(rate_cost) >= skip_err;
     let mut error = if skip { skip_err } else { res_err };
     // Lossless candidate (segment 1, qindex 0): inter blocks predict as a whole, and
     // lossless inter transforms are 4x4 IDTX — the raw residual as levels, no transform.
@@ -827,7 +843,7 @@ fn eval_inter_leaf(
         let raw_nonzero =
             ry.iter().chain(ru.iter()).chain(rv.iter()).filter(|&&r| r != 0).count() as i64;
         let txs = (w / 4 * h / 4) + 2 * (w / 8 * h / 8);
-        let lossless_cost = raw_nonzero * 2 * 2048 + txs as i64 * 2048;
+        let lossless_cost = scaled(raw_nonzero * 2 * SYM + txs as i64 * SYM);
         if lossless_cost < error {
             seg = 1;
             skip = false;
@@ -1178,6 +1194,27 @@ const SPLIT_COST: i64 = 1 << 12;
 /// The cost of splitting the luma transform of a 64x64 block, in squared-error units.
 const TX_SPLIT_COST: i64 = 1 << 12;
 
+/// One arithmetic-coded symbol, in the same squared-error units as the costs above.
+const SYM: i64 = 1 << 11;
+
+/// An env flag: set to anything but "0" to enable. Unset means off, so the default stream
+/// is byte-identical to the plain build.
+fn env_flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| v != "0")
+}
+
+fn env_f64(name: &str) -> Option<f64> {
+    std::env::var(name).ok().and_then(|s| s.parse().ok())
+}
+
+/// AV2_RD_SCALE multiplies every per-symbol RD cost (partition splits, tx splits, the
+/// inter skip rate, the lossless threshold). 1.0 (the default) is what the measurements
+/// were made with; larger values make splits and residuals cost relatively more bits,
+/// which wins at high qp when combined with AV2_RECT_PART=1.
+fn scaled(cost: i64) -> i64 {
+    (cost as f64 * env_f64("AV2_RD_SCALE").unwrap_or(1.0)) as i64
+}
+
 /// The joint mode of a luma mode: non-directional modes are their REORDERED_Y_MODE
 /// position, directional ones are 5 + position * 7 + (angle + 3).
 fn joint_of(y: YMode) -> u8 {
@@ -1252,13 +1289,16 @@ pub fn frame_chooser_with(
     frame: &Frame,
     seq: &SequenceHeader,
     header: &FrameHeader,
-    mut forward: Option<&mut av2_gpu::ForwardPass>,
+    forward: Option<&mut av2_gpu::ForwardPass>,
 ) -> std::result::Result<Chooser, Box<dyn std::error::Error>> {
     assert_eq!(header.superblock_size, av2_bitstream::SuperblockSize::Sb64);
     let (w, h) = (frame.width, frame.height);
     assert!(w % 64 == 0 && h % 64 == 0, "frame size must be a multiple of 64");
+    // The GPU forward pass only handles square transforms; with rectangular partitions
+    // (AV2_RECT_PART=1) the levels stay on the CPU (the stream is the same either way).
+    let mut forward = if env_flag("AV2_RECT_PART") { None } else { forward };
     init_pool();
-    let mut out = Chooser { answers: VecDeque::new() };
+    let mut out = Chooser::new();
     let mi_rows = h / 4;
     let mi_cols = w / 4;
     let sb_rows = mi_rows / 16;
@@ -1374,7 +1414,7 @@ fn collect_gpu_blocks(
     gpu_blocks: &mut Vec<av2_gpu::ForwardBlock>,
     dst: &mut usize,
 ) {
-    if node.split {
+    if node.kind != Part::Leaf {
         for kid in &node.kids {
             collect_gpu_blocks(header, kid, residuals, gpu_blocks, dst);
         }
@@ -1566,6 +1606,7 @@ const SCRATCH_OY: usize = 2;
 
 /// The superblock-local state a partition split may overwrite, to roll back if the
 /// unsplit leaf wins instead.
+#[derive(Clone)]
 struct SavedSbState {
     recon: [Vec<u16>; 3],
     flags: [SbFlags; 3],
@@ -1590,10 +1631,28 @@ struct Leaf {
 struct Node {
     #[allow(dead_code)] // Set on construction, not read yet.
     pos: Pos,
-    split: bool,
+    kind: Part,
     leaf: Option<Leaf>,
     kids: Vec<Node>,
     error: i64,
+}
+
+/// The partition of a node: a leaf, a 2-way split (HORZ/VERT), or the 4-way square
+/// split (coded as HORZ then VERT below 128x128).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Part {
+    Leaf,
+    Horz,
+    Vert,
+    Split,
+}
+
+/// The block size with these sample dimensions.
+fn sub_block(w: usize, h: usize) -> av2_bitstream::BlockSize {
+    (0..av2_bitstream::BlockSize::COUNT as u8)
+        .filter_map(av2_bitstream::BlockSize::from_index)
+        .find(|s| s.width() == w && s.height() == h)
+        .expect("a block size")
 }
 
 /// State shared by the superblock workers of one wavefront diagonal: the frame and the
@@ -1693,7 +1752,10 @@ impl<'a> Ctx<'a> {
         } else {
             (self.lc.sb_x / 2, self.lc.sb_y / 2)
         };
-        let (tw, th) = (w + h + 8, 2 * h + 4);
+        // The prediction reads the above row up to `above_right` samples past the block
+        // (up to w more) and the left column up to `below_left` past it (up to h more),
+        // so the tile must hold 2w+ by 2h+ samples around the origin offsets.
+        let (tw, th) = (2 * w + 8, 2 * h + 8);
         let mut p = SCRATCH_POOL.with(|pool| {
             let mut pool = pool.borrow_mut();
             let fits = |p: &Plane| p.stride >= tw && p.data.len() >= th * tw;
@@ -1745,41 +1807,90 @@ impl<'a> Ctx<'a> {
         Scratch(p)
     }
 
-    /// Chooses the partition of a node: NONE with the best modes, or SPLIT into four.
-    /// Commits the chosen leaf's reconstruction so later blocks predict from it.
+    /// Chooses the partition of a node: NONE with the best modes, or a split. Commits the
+    /// chosen leaf's reconstruction so later blocks predict from it.
     fn choose(
         &mut self,
         pos: Pos,
     ) -> std::result::Result<Node, Box<dyn std::error::Error + Send + Sync>> {
         let leaf = self.eval_leaf(pos)?;
         let error = leaf.y.error + leaf.u.error + leaf.v.error;
-        let mut best = Node { pos, split: false, leaf: Some(leaf), kids: Vec::new(), error };
-        // SPLIT is tried down to 16x16 blocks.
+        let mut best = Node { pos, kind: Part::Leaf, leaf: Some(leaf), kids: Vec::new(), error };
+        // Splits are tried down to 16x16 leaves. The 4-way square split is always offered;
+        // AV2_RECT_PART=1 also offers the 2-way HORZ/VERT splits (sub-blocks keep both
+        // dimensions >= 16, so no implied rect types or chroma offsets arise).
         let (w, h) = (pos.size.width(), pos.size.height());
-        if w > 16 && h > 16 && best.error > SPLIT_COST {
-            // Save the superblock-local state, to roll back if the unsplit leaf wins
-            // (the kids commit their reconstruction as they are chosen).
-            let saved = self.save_sb_state(pos);
-            let sub = (0..av2_bitstream::BlockSize::COUNT as u8)
-                .filter_map(av2_bitstream::BlockSize::from_index)
-                .find(|s| s.width() == w / 2 && s.height() == h / 2)
-                .expect("a sub size");
-            let h4 = pos.size.h4() / 2;
-            let w4 = pos.size.w4() / 2;
-            let mut kids = Vec::with_capacity(4);
-            let mut err = SPLIT_COST;
-            for (dr, dc) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
-                let kid = self.choose(Pos { r: pos.r + dr * h4, c: pos.c + dc * w4, size: sub })?;
-                err += kid.error;
-                kids.push(kid);
+        let split_cost = scaled(SPLIT_COST);
+        if best.error > split_cost {
+            let mut options: Vec<(Part, av2_bitstream::BlockSize)> = Vec::new();
+            if w > 16 && h > 16 {
+                options.push((Part::Split, sub_block(w / 2, h / 2)));
             }
-            if err < best.error {
-                best = Node { pos, split: true, leaf: None, kids, error: err };
-            } else {
+            let rect_part = env_flag("AV2_RECT_PART");
+            if rect_part {
+                if h >= 32 {
+                    options.push((Part::Horz, sub_block(w, h / 2)));
+                }
+                if w >= 32 {
+                    options.push((Part::Vert, sub_block(w / 2, h)));
+                }
+            }
+            if !options.is_empty() {
+                // Every option is tried from the same clean pre-node state: a kid's
+                // prediction must see only the blocks the emitted stream will have
+                // before it, never the kids of a sibling option. The winner is then
+                // re-run from that state, so its kids commit for real.
+                let saved = self.save_sb_state(pos);
+                let offsets_of = |kind: Part| -> Vec<(usize, usize)> {
+                    let (h4, w4) = (pos.size.h4(), pos.size.w4());
+                    match kind {
+                        Part::Split => {
+                            vec![(0, 0), (0, w4 / 2), (h4 / 2, 0), (h4 / 2, w4 / 2)]
+                        }
+                        Part::Horz => vec![(0, 0), (h4 / 2, 0)],
+                        Part::Vert => vec![(0, 0), (0, w4 / 2)],
+                        Part::Leaf => unreachable!(),
+                    }
+                };
+                let try_option = |this: &mut Self, kind, sub| {
+                    // Symbol cost of the option itself: the 4-way split codes two symbols
+                    // at this node plus one per half, HORZ/VERT two at this node. Without
+                    // AV2_RECT_PART only the split exists and keeps the historical cost.
+                    let own = if rect_part {
+                        match kind {
+                            Part::Split => 2 * split_cost,
+                            _ => split_cost,
+                        }
+                    } else {
+                        split_cost
+                    };
+                    let mut kids = Vec::with_capacity(4);
+                    let mut err = own;
+                    for (dr, dc) in offsets_of(kind) {
+                        let kid = this.choose(Pos { r: pos.r + dr, c: pos.c + dc, size: sub })?;
+                        err += kid.error;
+                        kids.push(kid);
+                    }
+                    Ok::<(Vec<Node>, i64), Box<dyn std::error::Error + Send + Sync>>((kids, err))
+                };
+                let mut winner: Option<(Part, av2_bitstream::BlockSize)> = None;
+                for &(kind, sub) in &options {
+                    self.restore_sb_state(pos, saved.clone());
+                    let (kids, err) = try_option(self, kind, sub)?;
+                    if err < best.error {
+                        best = Node { pos, kind, leaf: None, kids, error: err };
+                        winner = Some((kind, sub));
+                    }
+                }
                 self.restore_sb_state(pos, saved);
+                if let Some((kind, sub)) = winner {
+                    let (kids, err) = try_option(self, kind, sub)?;
+                    debug_assert_eq!(err, best.error);
+                    best = Node { pos, kind, leaf: None, kids, error: err };
+                }
             }
         }
-        if !best.split {
+        if best.kind == Part::Leaf {
             self.commit_leaf(best.leaf.as_ref().expect("a leaf"));
         }
         Ok(best)
@@ -1908,13 +2019,14 @@ impl<'a> Ctx<'a> {
             let (ym, tx_split) = cands[i];
             self.full_candidate(pos, 0, ym, tx_split)
         });
+        let tx_split_cost = scaled(TX_SPLIT_COST);
         let mut y: Option<Cand> = None;
         for (i, result) in results.into_iter().enumerate() {
             let cand = result?;
             let (_, tx_split) = cands[i];
             // A split costs two extra symbols, so it must really help.
-            let cost = if tx_split { TX_SPLIT_COST } else { 0 };
-            let best_cost = y.as_ref().map_or(0, |b| if b.tx_split { TX_SPLIT_COST } else { 0 });
+            let cost = if tx_split { tx_split_cost } else { 0 };
+            let best_cost = y.as_ref().map_or(0, |b| if b.tx_split { tx_split_cost } else { 0 });
             if y.as_ref().is_none_or(|b| cand.error + cost < b.error + best_cost) {
                 y = Some(cand);
             }
@@ -2009,7 +2121,7 @@ impl<'a> Ctx<'a> {
             // ~2k error units per symbol the split costs above use. It fires when the
             // quantized candidate degenerates to prediction-only (high qp on detailed
             // blocks), where its error exceeds this cost.
-            let lossless_cost = nonzero * 2 * 2048 + txs as i64 * 2048;
+            let lossless_cost = scaled(nonzero * 2 * SYM + txs as i64 * SYM);
             if self.sh.segmentation_enabled && lossless_cost < normal_error {
                 seg = 1;
                 for (plane, cand) in [(0usize, &mut y), (1, &mut u), (2, &mut v)] {
@@ -2033,29 +2145,46 @@ impl<'a> Ctx<'a> {
     }
 
     /// Emits a node in the order the parser reads: partition symbols, then either the
-    /// four sub-blocks or the block itself (modes, then coefficients).
+    /// sub-blocks or the block itself (modes, then coefficients).
     fn emit(
         sh: &Shared,
         out: &mut Chooser,
         node: &Node,
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-        if node.split {
-            // AV2 has no PARTITION_SPLIT below 128x128: a 4-way square split is coded as
-            // HORZ (two halves), then VERT inside each half. Two symbols per level.
-            // Kids are in Z order (TL, TR, BL, BR), matching HORZ-then-VERT.
-            out.sym(1); // do_split
-            out.sym(0); // rect_type: 0 -> HORZ
-            for half in 0..2 {
+        match node.kind {
+            Part::Leaf => {
+                out.sym(0); // do_split: no
+                let leaf = node.leaf.as_ref().expect("a leaf");
+                Self::emit_leaf(sh, out, leaf)?;
+            }
+            Part::Horz => {
                 out.sym(1); // do_split
-                out.sym(1); // rect_type: 1 -> VERT
-                for k in 0..2 {
-                    Self::emit(sh, out, &node.kids[half * 2 + k])?;
+                out.sym(0); // rect_type: 0 -> HORZ
+                for kid in &node.kids {
+                    Self::emit(sh, out, kid)?;
                 }
             }
-        } else {
-            out.sym(0); // do_split: no
-            let leaf = node.leaf.as_ref().expect("a leaf");
-            Self::emit_leaf(sh, out, leaf)?;
+            Part::Vert => {
+                out.sym(1); // do_split
+                out.sym(1); // rect_type: 1 -> VERT
+                for kid in &node.kids {
+                    Self::emit(sh, out, kid)?;
+                }
+            }
+            Part::Split => {
+                // AV2 has no PARTITION_SPLIT below 128x128: a 4-way square split is coded as
+                // HORZ (two halves), then VERT inside each half. Two symbols per level.
+                // Kids are in Z order (TL, TR, BL, BR), matching HORZ-then-VERT.
+                out.sym(1); // do_split
+                out.sym(0); // rect_type: 0 -> HORZ
+                for half in 0..2 {
+                    out.sym(1); // do_split
+                    out.sym(1); // rect_type: 1 -> VERT
+                    for k in 0..2 {
+                        Self::emit(sh, out, &node.kids[half * 2 + k])?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2193,7 +2322,7 @@ impl<'a> Ctx<'a> {
 
     /// Copies the GPU levels back into the tree's candidates, in emission order.
     fn assign_gpu_levels(node: &mut Node, levels: &[i32], at: &mut usize) {
-        if node.split {
+        if node.kind != Part::Leaf {
             for kid in &mut node.kids {
                 Self::assign_gpu_levels(kid, levels, at);
             }

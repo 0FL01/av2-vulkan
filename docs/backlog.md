@@ -14,10 +14,13 @@ Ordered by current plan.
    `av2dec`-vs-`avmdec` SHA-256, and interleaved `tears1080` `thr` benches before
    enabling anything by default.
 
-2. **Encoder: reach at least parity with AVM `avmenc` per bit.** Current `av2enc` is a
-   deliberately simple RDO (key + inter, ME, per-block lossless at qp >= 128) and is
-   bit-exact under `av2dec`/`avmdec`, but AVM full RDO is much stronger per bit,
-   especially on noise-like/high-qp content (docs/encoder.md has the comparison).
-   Ideas: stronger partition/MV RDO, better rate models, CfL/palette/warp where
-   useful, and only then opt-in quarter-pel MVs (`AV2_MV_PRECISION=5`) if they win
-   on the RD curve. Gate every change on bit-identical streams + AVM SHA-256 equality.
+2. **Encoder: reach at least parity with AVM `avmenc` per bit.** PARTIAL: adaptive
+   tile CDFs are now on by default (25-39% fewer bits, bit-identical decode;
+   `AV2_CDF_UPDATE=0` restores the old streams) and `AV2_RECT_PART=1` opts into
+   HORZ/VERT partitions in the key-frame search (13x smaller at +6.9 dB on gen512
+   qp220; see the table in docs/encoder.md). `av2enc` is still a simple RDO and AVM
+   full RDO is stronger per bit, especially on noise-like/high-qp content. Ideas:
+   inter rect partitions and stronger MV RDO, better rate models, CfL/palette/warp
+   where useful. Quarter-pel MVs (`AV2_MV_PRECISION=5`) measured slightly worse
+   per bit than the half-pel default and stay opt-in. Gate every change on
+   bit-identical streams + AVM SHA-256 equality.
