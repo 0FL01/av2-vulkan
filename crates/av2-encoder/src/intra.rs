@@ -1907,7 +1907,7 @@ impl<'a> Ctx<'a> {
                 // each 4x4 gets its own prediction site, and the next one sees this one's
                 // (exact) reconstruction.
                 let ym = if plane == 0 { y.ymode } else { YMode { mode: uvmode, angle: 0 } };
-                let mut scratch = self.make_scratch(plane, x, y0, pw, ph, false);
+                let mut scratch = self.make_scratch(plane, x, y0, pw, ph, true);
                 let mut flags = self.lc.flags[plane];
                 let mut lv = vec![0i32; pw * ph];
                 for ty in 0..ph / 4 {
