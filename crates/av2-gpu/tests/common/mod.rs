@@ -1,6 +1,6 @@
 //! Streams for the tests, and comparison of planes.
 use av2_bitstream::{CodedFrame, ObuIter, Result};
-use av2_decoder::{reconstruct, FrameStore, Reference, Stage};
+use av2_decoder::{FrameStore, Reference, Stage, reconstruct};
 use av2_dsp::plane::Plane;
 use std::{path::PathBuf, sync::Arc};
 

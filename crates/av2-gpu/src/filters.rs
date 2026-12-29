@@ -1,16 +1,16 @@
 //! The in-loop filters of a frame.
 use crate::{
-    bands::Bands,
-    context::{barrier, Commands, ANY_ACCESS, HOST_READ, SHADER_ACCESS},
-    program::{shader, Program},
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
+    bands::Bands,
+    context::{ANY_ACCESS, Commands, HOST_READ, SHADER_ACCESS, barrier},
+    program::{Program, shader},
 };
 use ash::vk;
 use av2_bitstream::*;
 use av2_decoder::{
+    Stage, SubPu,
     filters::gdf_tables,
     plan::{self, SubPuArea},
-    Stage, SubPu,
 };
 use av2_dsp::{ccso, deblock, plane::Plane, restoration::Classifier, tables::restoration::*};
 use std::{
@@ -296,11 +296,7 @@ fn tip_output(h: &FrameHeader) -> Option<&TipParams> {
 /// filter for TIP process, section 7.16. In 4x4 luma units.
 fn tip_part(seq: &SequenceHeader, tip: &TipParams) -> i32 {
     let fine = seq.enable_tip_refinemv && tip.interp_filter == interp_filter::SHARP;
-    if fine {
-        2
-    } else {
-        4
-    }
+    if fine { 2 } else { 4 }
 }
 
 /// Only the edges of the block itself are filtered. This and the next are the constants in

@@ -7,10 +7,10 @@
 //! The chooser drives the tile parser of av2-bitstream: it holds one answer per symbol
 //! or bit, in the order the parser asks for them.
 use av2_bitstream::{FrameHeader, Result, SequenceHeader, Symbols};
-use av2_dsp::intra::{self, mode, Directional, Prediction, Site};
+use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
 use av2_dsp::plane::Plane;
-use av2_dsp::scan::{scan, TxClass};
-use av2_dsp::transform::{inverse_add, Tx1d, TxKind, TxSize};
+use av2_dsp::scan::{TxClass, scan};
+use av2_dsp::transform::{Tx1d, TxKind, TxSize, inverse_add};
 use std::collections::VecDeque;
 
 /// One answer of the chooser: a symbol value, or a raw bit.
@@ -213,11 +213,7 @@ fn tx_answers(
         let is_eob_pos = c == eob - 1;
         // max_level of read_coeffs(): a base value at or above it reads a high range.
         let max_level = if plane == 0 {
-            if low {
-                8
-            } else {
-                6
-            }
+            if low { 8 } else { 6 }
         } else if low {
             5
         } else {
@@ -617,11 +613,7 @@ fn eval_inter_leaf(
     let mut mv8 = match sb_me {
         Some((mr, mc, sad)) if w == 64 && h == 64 => {
             let (_, zero_sad) = sad_ctx.search(bx, by, w, h, 0);
-            if sad < zero_sad as i32 {
-                [mr * 8, mc * 8]
-            } else {
-                [0, 0]
-            }
+            if sad < zero_sad as i32 { [mr * 8, mc * 8] } else { [0, 0] }
         }
         _ => {
             // Smaller blocks get a small integer search around the parent's MV.
@@ -832,7 +824,8 @@ fn eval_inter_leaf(
     // It wins when its bit cost is below the chosen candidate's error.
     let mut seg = 0u8;
     if header.segmentation.is_some() {
-        let raw_nonzero = ry.iter().chain(ru.iter()).chain(rv.iter()).filter(|&&r| r != 0).count() as i64;
+        let raw_nonzero =
+            ry.iter().chain(ru.iter()).chain(rv.iter()).filter(|&&r| r != 0).count() as i64;
         let txs = (w / 4 * h / 4) + 2 * (w / 8 * h / 8);
         let lossless_cost = raw_nonzero * 2 * 2048 + txs as i64 * 2048;
         if lossless_cost < error {
@@ -924,13 +917,20 @@ fn emit_inter_node(
             (r >= 0 && c >= 0).then(|| mi_segs[r as usize * mi_cols + c as usize])
         };
         let (up, left) = (at(mr as isize - 1, mc as isize), at(mr as isize, mc as isize - 1));
-        let up_left =
-            if up.is_some() && left.is_some() { at(mr as isize - 1, mc as isize - 1) } else { None };
+        let up_left = if up.is_some() && left.is_some() {
+            at(mr as isize - 1, mc as isize - 1)
+        } else {
+            None
+        };
         let predicted = match (up, left) {
             (None, l) => l.unwrap_or(0),
             (Some(u), None) => u,
             (Some(u), Some(l)) => {
-                if up_left == Some(u) { u } else { l }
+                if up_left == Some(u) {
+                    u
+                } else {
+                    l
+                }
             }
         };
         let diff = if predicted == 0 { sb.seg } else { 1 - sb.seg };
@@ -1820,11 +1820,7 @@ impl<'a> Ctx<'a> {
 
     /// (patch width, patch x, patch y) of a plane's SB region.
     fn patch_geom(plane: usize, sb_x: usize, sb_y: usize) -> (usize, usize, usize) {
-        if plane == 0 {
-            (64, sb_x, sb_y)
-        } else {
-            (32, sb_x / 2, sb_y / 2)
-        }
+        if plane == 0 { (64, sb_x, sb_y) } else { (32, sb_x / 2, sb_y / 2) }
     }
 
     fn restore_sb_state(&mut self, pos: Pos, saved: SavedSbState) {
@@ -1901,7 +1897,8 @@ impl<'a> Ctx<'a> {
         // Square blocks of 32x32 and up also try splitting the luma transform into four.
         let tx_options: &[bool] = if w == h && w >= 32 { &[false, true] } else { &[false] };
         let mut cands: Vec<(YMode, bool)> = Vec::new();
-        let full = if self.sh.segmentation_enabled { FULL_CANDIDATES } else { FULL_CANDIDATES_LOSSY };
+        let full =
+            if self.sh.segmentation_enabled { FULL_CANDIDATES } else { FULL_CANDIDATES_LOSSY };
         for &tx_split in tx_options {
             for &(_, ym) in ranked.iter().take(full) {
                 cands.push((ym, tx_split));
@@ -2463,11 +2460,7 @@ fn residual_of_tx_at(
 
 /// The sample origin of a block of a plane: luma at (c*4, r*4), chroma at half that.
 fn sample_origin(pos: Pos, plane: usize) -> (usize, usize) {
-    if plane == 0 {
-        (pos.c * 4, pos.r * 4)
-    } else {
-        (pos.c * 2, pos.r * 2)
-    }
+    if plane == 0 { (pos.c * 4, pos.r * 4) } else { (pos.c * 2, pos.r * 2) }
 }
 
 /// The dequantized coefficients of levels, as the decoder computes them, written into `out`.

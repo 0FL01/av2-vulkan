@@ -2,7 +2,7 @@
 //! mirrors the encoder's CPU path. Needs a Vulkan device; a software driver such as
 //! lavapipe is enough.
 use av2_dsp::{testing::Rng, transform::Tx1d};
-use av2_gpu::{coded, dct_shift, Context, ForwardBlock, ForwardPass};
+use av2_gpu::{Context, ForwardBlock, ForwardPass, coded, dct_shift};
 
 /// round2() of the specification.
 fn round2(v: i64, shift: u32) -> i32 {

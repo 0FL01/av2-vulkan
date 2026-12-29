@@ -1,7 +1,7 @@
 //! The encoder's lossless forward WHT must invert the decoder's `Wht` inverse
 //! transform bit-exactly: for any 4x4 residual, decoding `lossless_forward(r)` with
 //! the dequantizer of a lossless block (q = 64, shift 3, so 8 * level) must return r.
-use av2_dsp::transform::{inverse_2d, lossless_forward, TxKind, TxSize};
+use av2_dsp::transform::{TxKind, TxSize, inverse_2d, lossless_forward};
 
 #[test]
 fn wht_lossless_roundtrip() {

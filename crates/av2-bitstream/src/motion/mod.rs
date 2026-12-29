@@ -9,14 +9,14 @@ mod warp;
 use crate::{inter_mode::*, motion_mode, ref_frame::*, *};
 use av2_dsp::inter::wedge_mask;
 pub use field::MotionField;
-use field::{project, Trajectories};
-use stack::{lower_precision, Target};
+use field::{Trajectories, project};
+use stack::{Target, lower_precision};
 use std::{
     ops::Range,
     sync::{LazyLock, OnceLock},
 };
 use warp::Area;
-pub use warp::{warp_mv_floor, Shear};
+pub use warp::{Shear, warp_mv_floor};
 
 /// A motion vector in units of 1/8 sample: row, column.
 pub type Mv = [i32; 2];
@@ -804,11 +804,7 @@ impl UnrefinedMotion {
             if is_uniform && !m.ref_frame.iter().any(is_global) {
                 let mvs = std::array::from_fn(|list| {
                     let used = (0..TIP).contains(&m.ref_frame[list]);
-                    if used {
-                        motion.block(index).mvs[list]
-                    } else {
-                        [0; 2]
-                    }
+                    if used { motion.block(index).mvs[list] } else { [0; 2] }
                 });
                 saved.fill(at, size, pack(header, m.ref_frame, mvs));
                 continue;
@@ -899,11 +895,7 @@ fn pack(header: &InterHeader, refs: [i8; 2], mvs: [Mv; 2]) -> SavedMv {
             } else {
                 a < 0 && b > 0
             };
-            if swap {
-                [list(1), list(0)]
-            } else {
-                [list(0), list(1)]
-            }
+            if swap { [list(1), list(0)] } else { [list(0), list(1)] }
         }
     };
     SavedMv { refs: pair.map(|p| p.0), mvs: pair.map(|p| p.1.map(reduce_precision)) }

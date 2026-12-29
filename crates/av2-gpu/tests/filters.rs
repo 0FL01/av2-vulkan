@@ -1,10 +1,10 @@
 //! Compares the GPU in-loop filters with the CPU decoder, which is itself
 //! tested against the reference decoder on the same streams.
 use av2_bitstream::{CodedFrame, RestorationType};
-use av2_decoder::{filter, plan::sub_pus, SubPus};
+use av2_decoder::{SubPus, filter, plan::sub_pus};
 use av2_dsp::{plane::Plane, testing::Rng};
 use av2_gpu::{Context, FilterPass};
-use common::{differences, frames, streams, TestFrame};
+use common::{TestFrame, differences, frames, streams};
 
 mod common;
 

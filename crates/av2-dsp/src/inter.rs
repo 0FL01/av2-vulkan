@@ -488,11 +488,7 @@ pub fn difference_mask(predictions: [&[i32]; 2], inverse: bool, bit_depth: u32) 
     let weight = |(a, b): (&i32, &i32)| {
         let difference = round2((a - b).abs(), bit_depth - 8 + COMPOUND_BITS);
         let m = (38 + difference / 16).min(64) as u8;
-        if inverse {
-            64 - m
-        } else {
-            m
-        }
+        if inverse { 64 - m } else { m }
     };
     predictions[0].iter().zip(predictions[1]).map(weight).collect()
 }
@@ -576,11 +572,7 @@ impl BawpModel {
         let ((x, y), (ref_x, ref_y)) = (site.at, site.reference);
         let limit = |n: usize, end: usize| {
             let n = n.min(end).min(if luma { 16 } else { 8 });
-            if n == 12 {
-                8
-            } else {
-                n
-            }
+            if n == 12 { 8 } else { n }
         };
         let width = limit(site.size.0, current.width - x);
         let height = limit(site.size.1, current.height - y);

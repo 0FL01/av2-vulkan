@@ -1,7 +1,7 @@
 use crate::{
-    context::{barrier, Commands, ANY_ACCESS, HOST_READ},
-    program::{shader, Program},
     Buffer, Context, Error, MemoryUse, Result,
+    context::{ANY_ACCESS, Commands, HOST_READ, barrier},
+    program::{Program, shader},
 };
 use ash::vk;
 use av2_bitstream::CoefRange;

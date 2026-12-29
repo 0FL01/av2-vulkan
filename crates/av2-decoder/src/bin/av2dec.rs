@@ -4,7 +4,7 @@
 //! With AV2_DUMP_PLANES=<base> the samples after each stage are appended to
 //! `<base>.<stage>`, always with two bytes.
 use av2_bitstream::ObuIter;
-use av2_decoder::{write_raw, Decoder, Frame, Stage};
+use av2_decoder::{Decoder, Frame, Stage, write_raw};
 use std::{io::Write, sync::Arc};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

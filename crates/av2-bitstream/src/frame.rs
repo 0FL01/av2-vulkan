@@ -1,5 +1,5 @@
 //! Frame headers and tile groups, sections 5.18 to 5.20.1.
-use crate::inter_header::{motion_mode, HeaderContext, InterHeader, TipFrameMode, RESTRICTED};
+use crate::inter_header::{HeaderContext, InterHeader, RESTRICTED, TipFrameMode, motion_mode};
 use crate::sequence::{ceil_log2, parse_segment_features};
 use crate::tables::lookup::PC_WIENER_SUB_CLASSIFY2;
 use crate::{
@@ -215,11 +215,7 @@ impl QuantParams {
     fn parse(r: &mut BitReader, seq: &SequenceHeader, tip: bool) -> Result<Self> {
         let (y_dc, uv_dc) = (!tip && seq.y_dc_delta_q_enabled, !tip && seq.uv_dc_delta_q_enabled);
         let delta = |r: &mut BitReader, enabled: bool| {
-            if enabled && r.flag()? {
-                r.su(7)
-            } else {
-                Ok(0)
-            }
+            if enabled && r.flag()? { r.su(7) } else { Ok(0) }
         };
         let base_q_idx = r.f(if seq.bit_depth == 8 { 8 } else { 9 })? as i32;
         let max_q = if seq.bit_depth == 8 { 255 } else { 255 + 2 * 24 };
@@ -555,11 +551,7 @@ impl FrameHeader {
                 base_q_idx: average(past.base_q_idx, future.base_q_idx, 0),
                 dc_delta: [seq.base_y_dc_delta_q, seq.base_uv_dc_delta_q, seq.base_uv_dc_delta_q],
                 ac_delta: std::array::from_fn(|i| {
-                    if i == 0 {
-                        0
-                    } else {
-                        average(past.ac_delta[i], future.ac_delta[i], base)
-                    }
+                    if i == 0 { 0 } else { average(past.ac_delta[i], future.ac_delta[i], base) }
                 }),
                 max_q: past.max_q,
             };
@@ -1033,11 +1025,7 @@ fn read_frame_filters(
                 other
             } else {
                 let bit = r.f(1)? as usize;
-                if predicted <= bit {
-                    bit + 1
-                } else {
-                    bit
-                }
+                if predicted <= bit { bit + 1 } else { bit }
             };
         }
         let (low, n) = (base[group] as i32, counts[group] as i32);

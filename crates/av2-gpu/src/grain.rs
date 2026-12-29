@@ -1,11 +1,11 @@
 //! Adds film grain to pictures that are shown.
 use crate::{
-    context::Submission,
-    program::{shader, Program},
     Buffer, Context, MemoryUse, Picture, Result,
+    context::Submission,
+    program::{Program, shader},
 };
 use av2_bitstream::FilmGrain;
-use av2_decoder::grain::{block_offsets, sample_range, GrainTables};
+use av2_decoder::grain::{GrainTables, block_offsets, sample_range};
 use std::sync::Arc;
 
 /// Mirrors the push constants in shaders/grain.comp.

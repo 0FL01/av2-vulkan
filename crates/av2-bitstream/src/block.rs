@@ -6,7 +6,7 @@ pub use av2_dsp::intra::mode;
 use av2_dsp::transform::TxSize;
 use std::{
     ops::Range,
-    sync::{atomic::AtomicUsize, Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, atomic::AtomicUsize},
 };
 
 /// MiSize, in the order of the specification.
@@ -620,11 +620,7 @@ impl ParsedFrame {
         for (map, other) in self.block_map.iter_mut().zip(&other.block_map) {
             map.copy(other, area.clone(), |i| {
                 // Chroma has no blocks in monochrome frames.
-                if i as usize >= from.blocks {
-                    shift(i, from.blocks, base.blocks)
-                } else {
-                    0
-                }
+                if i as usize >= from.blocks { shift(i, from.blocks, base.blocks) } else { 0 }
             });
         }
         let ss = seq.chroma_format.subsampling();

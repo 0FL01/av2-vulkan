@@ -1,6 +1,6 @@
 //! Operations on whole sets of CDFs: section 7.5, blend_cdf() and avg_cdf().
-use crate::tables::cdf::*;
 use crate::SequenceHeader;
+use crate::tables::cdf::*;
 
 /// All CDFs of a frame or tile.
 #[derive(Clone, Debug, PartialEq, Eq)]

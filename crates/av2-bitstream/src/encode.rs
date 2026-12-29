@@ -5,7 +5,7 @@
 use crate::block::FramePool;
 use crate::symbol::Symbols;
 use crate::symbol_writer::SymbolEncoder;
-use crate::tile_data::{parse_tile, TileContext};
+use crate::tile_data::{TileContext, parse_tile};
 use crate::{Cdfs, FrameHeader, RefSlots, Result, SequenceHeader};
 use std::sync::Arc;
 

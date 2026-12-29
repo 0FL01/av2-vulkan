@@ -2,11 +2,11 @@
 //!
 //! [`Reconstruction`] turns parsed blocks into the inputs of the sample processes.
 //! The GPU decoder uses it too.
-use crate::inter::{copy::BlockCopy, InterPredictor, SubPus};
 use crate::Frame;
+use crate::inter::{InterPredictor, SubPus, copy::BlockCopy};
 use av2_bitstream::*;
 use av2_dsp::cfl::{self, Alpha};
-use av2_dsp::intra::{self, mode, Directional, Prediction, Site};
+use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
 use av2_dsp::plane::Plane;
 use av2_dsp::secondary::{self, Secondary};
 use av2_dsp::transform::{self, TxKind};
@@ -130,11 +130,7 @@ impl<'a> Reconstruction<'a> {
         let (w, h) = tx.size.dims();
         // Large chroma blocks do not use the samples beyond the corners.
         let corner = |units: u8, size: usize| {
-            if tx.plane > 0 && size > 32 {
-                0
-            } else {
-                4 * usize::from(units)
-            }
+            if tx.plane > 0 && size > 32 { 0 } else { 4 * usize::from(units) }
         };
         Site {
             x: tx.x.into(),

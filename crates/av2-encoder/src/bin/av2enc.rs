@@ -26,11 +26,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let frame_bytes = width * height * 3 / 2;
     let raw = if input == "-" { Vec::new() } else { std::fs::read(&input)? };
     let count = if raw.is_empty() {
-        if frames == usize::MAX {
-            1
-        } else {
-            frames
-        }
+        if frames == usize::MAX { 1 } else { frames }
     } else {
         frames.min(raw.len() / frame_bytes)
     };

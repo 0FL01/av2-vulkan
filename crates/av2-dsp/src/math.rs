@@ -10,11 +10,7 @@ pub fn round2(v: i32, shift: u32) -> i32 {
 #[inline]
 pub fn round2_signed(v: i64, shift: u32) -> i64 {
     let magnitude = (v.abs() + (1 << shift >> 1)) >> shift;
-    if v < 0 {
-        -magnitude
-    } else {
-        magnitude
-    }
+    if v < 0 { -magnitude } else { magnitude }
 }
 
 const DIV_LUT_BITS: u32 = 7;

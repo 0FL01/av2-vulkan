@@ -1,7 +1,7 @@
 //! Decodes streams made with the AVM v1.0.0 encoder. The expected hashes are
 //! those of the output of the AVM decoder, see tools/README.md.
 use av2_bitstream::{ObuIter, Result};
-use av2_decoder::{motion, plan::InterPlan, reconstruct, Decoder, FrameStore};
+use av2_decoder::{Decoder, FrameStore, motion, plan::InterPlan, reconstruct};
 use std::path::{Path, PathBuf};
 
 fn data(name: &str) -> PathBuf {

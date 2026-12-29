@@ -1,6 +1,6 @@
 //! Affine motion models, sections 7.13.3.21 to 7.13.3.24.
-use super::{Mv, MV_LIMIT};
-use crate::{BlockSize, WarpParams, DEFAULT_WARP_PARAMS};
+use super::{MV_LIMIT, Mv};
+use crate::{BlockSize, DEFAULT_WARP_PARAMS, WarpParams};
 use av2_dsp::math::{resolve_divisor, resolve_divisor64, round2_signed};
 
 /// WARP_PARAM_REDUCE_BITS

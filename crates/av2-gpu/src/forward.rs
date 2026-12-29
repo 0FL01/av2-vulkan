@@ -1,10 +1,10 @@
 //! The forward transform and quantization stage of the encoder: residual samples in,
 //! quantized levels out. The counterpart of [`crate::transform`], for encoding.
 use crate::{
-    context::{barrier, Commands, Submission, ANY_ACCESS, HOST_READ},
-    program::{shader, Program},
-    transform::kernel_table,
     Buffer, Context, Error, MemoryUse, Result,
+    context::{ANY_ACCESS, Commands, HOST_READ, Submission, barrier},
+    program::{Program, shader},
+    transform::kernel_table,
 };
 use std::sync::Arc;
 

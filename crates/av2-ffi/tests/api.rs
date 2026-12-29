@@ -2,8 +2,9 @@
 //! and the output must match the AVM v1.0.0 hashes in reference.txt.
 
 use av2::{
-    av2_decoder_close, av2_decoder_open, av2_get_picture, av2_last_error, av2_picture_unref,
-    av2_send_data, av2_version, Av2Decoder, Av2Picture, Av2Settings, AV2_EAGAIN, AV2_ERROR, AV2_OK,
+    AV2_EAGAIN, AV2_ERROR, AV2_OK, Av2Decoder, Av2Picture, Av2Settings, av2_decoder_close,
+    av2_decoder_open, av2_get_picture, av2_last_error, av2_picture_unref, av2_send_data,
+    av2_version,
 };
 use std::ffi::CStr;
 use std::path::Path;
@@ -15,11 +16,7 @@ fn open(use_gpu: i32) -> Result<*mut Av2Decoder, String> {
     let settings = Av2Settings { use_gpu, gpu_name: ptr::null() };
     let mut dec = ptr::null_mut();
     let r = unsafe { av2_decoder_open(&mut dec, &settings) };
-    if r == AV2_OK {
-        Ok(dec)
-    } else {
-        Err(format!("av2_decoder_open failed: {r}"))
-    }
+    if r == AV2_OK { Ok(dec) } else { Err(format!("av2_decoder_open failed: {r}")) }
 }
 
 fn err(dec: *mut Av2Decoder) -> String {

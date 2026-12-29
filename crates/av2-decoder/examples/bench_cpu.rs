@@ -1,7 +1,7 @@
 //! Times the work that the GPU decoder leaves to the CPU: `bench_cpu <stream.obu> [runs]`.
 //! Prints the least time of each step in milliseconds for each frame.
-use av2_bitstream::{save_motion, Error, Event, ObuIter, StreamParser};
-use av2_decoder::{motion, plan::InterPlan, reconstruct, FrameStore};
+use av2_bitstream::{Error, Event, ObuIter, StreamParser, save_motion};
+use av2_decoder::{FrameStore, motion, plan::InterPlan, reconstruct};
 use std::time::Instant;
 
 fn least<T>(runs: usize, mut step: impl FnMut() -> T) -> f64 {

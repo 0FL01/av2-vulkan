@@ -2,7 +2,7 @@
 //! transform, section 7.14.6.
 use crate::intra::mode;
 use crate::math::round2_signed;
-use crate::scan::{scan, TxClass};
+use crate::scan::{TxClass, scan};
 use crate::tables::secondary::*;
 use crate::transform::TxSize;
 

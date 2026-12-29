@@ -1,11 +1,11 @@
 //! Prediction from neighboring blocks, and the sum with the residuals.
 use crate::{
-    bands::Bands,
-    context::{barrier, Commands, SHADER_ACCESS},
-    inter::NeededRows,
-    program::{shader, Program},
-    transform::TransformBatch,
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
+    bands::Bands,
+    context::{Commands, SHADER_ACCESS, barrier},
+    inter::NeededRows,
+    program::{Program, shader},
+    transform::TransformBatch,
 };
 use ash::vk;
 use av2_bitstream::*;
@@ -17,7 +17,7 @@ use av2_decoder::{
 use av2_dsp::{
     cfl::{self, Alpha},
     inter::{BawpSite, INTERINTRA_WEIGHTS},
-    intra::{DirectionalSetup, Prediction, Site, DR_INTERP_FILTER},
+    intra::{DR_INTERP_FILTER, DirectionalSetup, Prediction, Site},
     tables::intra::{DIP_WEIGHTS, DR_INTRA_DERIVATIVE},
 };
 use std::sync::{Arc, Mutex, MutexGuard};

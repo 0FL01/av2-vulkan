@@ -1,12 +1,12 @@
-use crate::{program::Pipelines, Result};
+use crate::{Result, program::Pipelines};
 use ash::{ext, vk};
 use std::{
     collections::HashMap,
     ffi::c_void,
     ops::Range,
     sync::{
-        atomic::{AtomicU32, Ordering},
         Arc, Mutex, MutexGuard,
+        atomic::{AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };

@@ -1,8 +1,8 @@
 //! Copies of decoded pictures in host memory.
 use crate::{
-    context::{barrier, Commands, Submission, ALL_WRITES, ANY_ACCESS, HOST_READ},
-    program::{shader, Program},
     Buffer, Context, MemoryUse, Picture, PlaneLayout, Result,
+    context::{ALL_WRITES, ANY_ACCESS, Commands, HOST_READ, Submission, barrier},
+    program::{Program, shader},
 };
 use av2_bitstream::ChromaFormat;
 use std::sync::{Arc, Mutex};

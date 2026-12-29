@@ -10,9 +10,5 @@ pub const POSITIONS: [(isize, isize); 7] =
 
 /// ccso_score()
 pub fn score(diff: i32, quant_step: i32, edge_classifier: u8) -> usize {
-    if diff > quant_step && edge_classifier == 0 {
-        2
-    } else {
-        usize::from(diff >= -quant_step)
-    }
+    if diff > quant_step && edge_classifier == 0 { 2 } else { usize::from(diff >= -quant_step) }
 }

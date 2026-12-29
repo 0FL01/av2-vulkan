@@ -1,6 +1,6 @@
 //! Parts of a frame that follow each other on the device, so that other frames can start
 //! before all of it is complete.
-use crate::{context::Point, Error, Result};
+use crate::{Error, Result, context::Point};
 use av2_bitstream::{CodedFrame, SLICE_ROWS};
 use std::{
     ops::Range,

@@ -218,11 +218,7 @@ impl SequenceHeader {
     pub(crate) fn mlayer_presence(&self, layer: u8) -> u8 {
         (0..layer).rev().fold(1 << layer, |present, other| {
             let depends = self.mlayer_dependency[usize::from(layer)] >> other & 1 != 0;
-            if depends {
-                present | self.mlayer_presence(other)
-            } else {
-                present
-            }
+            if depends { present | self.mlayer_presence(other) } else { present }
         })
     }
 
@@ -465,11 +461,7 @@ impl SequenceHeader {
                 lr_tools_disable[0] |= WIENER_NONSEP;
             }
             let uv_nonsep = if r.flag()? {
-                if r.flag()? {
-                    WIENER_NONSEP
-                } else {
-                    0
-                }
+                if r.flag()? { WIENER_NONSEP } else { 0 }
             } else {
                 lr_tools_disable[0] & WIENER_NONSEP
             };

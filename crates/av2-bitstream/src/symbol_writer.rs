@@ -1,5 +1,5 @@
 //! The counterpart of the symbol decoder.
-use crate::symbol::{adapt, Symbols};
+use crate::symbol::{Symbols, adapt};
 use crate::tables::lookup::PROB_INC;
 use crate::{Error, Result};
 

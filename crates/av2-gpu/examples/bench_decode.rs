@@ -6,7 +6,7 @@
 //! whole decoder, with its threads and several frames in flight, over many repetitions of
 //! the stream: with the pictures left on the device, and copied to host memory.
 use av2_bitstream::{CodedFrame, Event, ObuIter, StreamParser};
-use av2_decoder::{reconstruct, FrameStore, Stage};
+use av2_decoder::{FrameStore, Stage, reconstruct};
 use av2_gpu::{BlockCache, Context, Decoder, Downloader, Error, FramePass, FrameTimes};
 use std::{
     collections::VecDeque,

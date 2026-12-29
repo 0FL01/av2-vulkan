@@ -1,9 +1,9 @@
 //! Integer-pel motion estimation of the encoder, on the GPU: for each 64x64 luma
 //! block, the motion vector with the smallest SAD against the reference plane.
 use crate::{
-    context::{barrier, Commands, Submission, ANY_ACCESS, HOST_READ},
-    program::{shader, Program},
     Buffer, Context, Error, MemoryUse, Result,
+    context::{ANY_ACCESS, Commands, HOST_READ, Submission, barrier},
+    program::{Program, shader},
 };
 use std::sync::Arc;
 

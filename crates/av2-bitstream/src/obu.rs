@@ -1,4 +1,4 @@
-use crate::{bits::leb128, BitReader, Error, Result};
+use crate::{BitReader, Error, Result, bits::leb128};
 
 pub const GLOBAL_XLAYER_ID: u8 = 31;
 
