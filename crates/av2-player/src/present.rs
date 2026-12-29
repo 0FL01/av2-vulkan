@@ -156,7 +156,7 @@ fn create_surface(
             (RawDisplayHandle::Xlib(display), RawWindowHandle::Xlib(window)) => {
                 let loader = xlib_surface::Instance::new(entry, instance);
                 let info = vk::XlibSurfaceCreateInfoKHR::default()
-                    .dpy(display.display)
+                    .dpy(display.display.map_or(std::ptr::null_mut(), |p| p.as_ptr()))
                     .window(window.window);
                 loader.create_xlib_surface(&info, None)
             }
@@ -164,8 +164,8 @@ fn create_surface(
             (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(window)) => {
                 let loader = wayland_surface::Instance::new(entry, instance);
                 let info = vk::WaylandSurfaceCreateInfoKHR::default()
-                    .display(display.display)
-                    .surface(window.surface);
+                    .display(display.display.as_ptr())
+                    .surface(window.surface.as_ptr());
                 loader.create_wayland_surface(&info, None)
             }
             _ => return Err("unsupported windowing system".into()),
