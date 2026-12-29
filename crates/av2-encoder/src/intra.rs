@@ -1521,7 +1521,18 @@ impl<'a> Ctx<'a> {
     /// the prediction edges around it copied from `recon`, edge-replicated at the
     /// frame border like the decoder's plane. Sized to hold the widest edge read
     /// (about `w + h` samples). Taken from a thread-local pool, returned on drop.
-    fn make_scratch(&self, plane: usize, x: usize, y: usize, w: usize, h: usize) -> Scratch {
+    /// With `border_only`, only the row above and column left of the block are copied:
+    /// enough for a prediction-only pass, where `predict` overwrites the block before
+    /// anything reads the tile interior.
+    fn make_scratch(
+        &self,
+        plane: usize,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        border_only: bool,
+    ) -> Scratch {
         let (fw, fh) = if plane == 0 {
             (self.sh.frame.width, self.sh.frame.height)
         } else {
@@ -1550,18 +1561,36 @@ impl<'a> Ctx<'a> {
         });
         let recon = &self.sh.recon[plane];
         let patch = &self.lc.recon[plane];
-        for ty in 0..th {
-            let fy = (y + ty).saturating_sub(SCRATCH_OY).min(fh - 1);
+        let value = |fx: usize, fy: usize| {
+            // Samples inside this superblock come from the local patch (the shared
+            // recon does not have them yet); everything else from the merged recon.
+            if fx >= sb_x && fx < sb_x + sw && fy >= sb_y && fy < sb_y + sh_ {
+                patch[(fy - sb_y) * sw + (fx - sb_x)]
+            } else {
+                recon.data[fy * recon.stride + fx]
+            }
+        };
+        if border_only {
+            // Only the edge row/column are read before the prediction overwrites the
+            // block region; the tile interior may stay stale in a pooled plane.
+            let (ey, ex) = (SCRATCH_OY - 1, SCRATCH_OX - 1);
             for cx in 0..tw {
                 let fx = (x + cx).saturating_sub(SCRATCH_OX).min(fw - 1);
-                // Samples inside this superblock come from the local patch (the shared
-                // recon does not have them yet); everything else from the merged recon.
-                let v = if fx >= sb_x && fx < sb_x + sw && fy >= sb_y && fy < sb_y + sh_ {
-                    patch[(fy - sb_y) * sw + (fx - sb_x)]
-                } else {
-                    recon.data[fy * recon.stride + fx]
-                };
-                p.data[ty * p.stride + cx] = v;
+                let fy = (y + ey).saturating_sub(SCRATCH_OY).min(fh - 1);
+                p.data[ey * p.stride + cx] = value(fx, fy);
+            }
+            for ty in 0..th {
+                let fx = (x + ex).saturating_sub(SCRATCH_OX).min(fw - 1);
+                let fy = (y + ty).saturating_sub(SCRATCH_OY).min(fh - 1);
+                p.data[ty * p.stride + ex] = value(fx, fy);
+            }
+        } else {
+            for ty in 0..th {
+                let fy = (y + ty).saturating_sub(SCRATCH_OY).min(fh - 1);
+                for cx in 0..tw {
+                    let fx = (x + cx).saturating_sub(SCRATCH_OX).min(fw - 1);
+                    p.data[ty * p.stride + cx] = value(fx, fy);
+                }
             }
         }
         Scratch(p)
@@ -1716,7 +1745,7 @@ impl<'a> Ctx<'a> {
         let (x, y) = (pos.c * 4, pos.r * 4);
         let mut ranked: Vec<(i64, YMode)> = par_map(Y_MODES.len(), |i| {
             let ym = Y_MODES[i];
-            let mut scratch = self.make_scratch(0, x, y, w, h);
+            let mut scratch = self.make_scratch(0, x, y, w, h, true);
             (self.pred_error(pos, 0, ym, &mut scratch), ym)
         });
         ranked.sort_by_key(|&(err, _)| err);
@@ -1780,7 +1809,7 @@ impl<'a> Ctx<'a> {
                 // each 4x4 gets its own prediction site, and the next one sees this one's
                 // (exact) reconstruction.
                 let ym = if plane == 0 { y.ymode } else { YMode { mode: uvmode, angle: 0 } };
-                let mut scratch = self.make_scratch(plane, x, y0, pw, ph);
+                let mut scratch = self.make_scratch(plane, x, y0, pw, ph, false);
                 let mut flags = self.lc.flags[plane];
                 let mut lv = vec![0i32; pw * ph];
                 for ty in 0..ph / 4 {
@@ -2073,7 +2102,7 @@ impl<'a> Ctx<'a> {
             (pos.size.width() / 2, pos.size.height() / 2)
         };
         let (x, y) = sample_origin(pos, plane);
-        let mut scratch = self.make_scratch(plane, x, y, w, h);
+        let mut scratch = self.make_scratch(plane, x, y, w, h, false);
         let txs = tx_blocks(w, h, tx_split && plane == 0);
         let mut flags = self.lc.flags[plane];
         let orig = [self.sh.frame.y, self.sh.frame.u, self.sh.frame.v][plane];
