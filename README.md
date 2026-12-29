@@ -77,6 +77,9 @@ To time the decoding of a stream, encode a large clip and run the benchmark:
     avmenc --obu --cpu-used=9 --end-usage=q --qp=120 clip.y4m -o clip.obu
     cargo run --release -p av2-gpu --example bench_decode -- clip.obu
 
+`bench_decode` checks every frame against the CPU decoder before it times; `thr` with
+the same argument gives the throughput alone in a few seconds.
+
 To encode a raw YUV 4:2:0 file (first frame key, the rest inter with motion
 estimation; sizes must be multiples of 64):
 
@@ -105,21 +108,22 @@ docs/encoder.md.
 
 ## Performance
 
-Decode speed, pictures per second with the output left on the GPU, median of 3
+Decode speed, pictures per second with the output left on the GPU, median of 5
 interleaved runs against dav2d 293407c (CPU, auto threads) on the same machine —
 AMD Ryzen 5 5600X + Radeon RX 7900 XT, Windows, Vulkan 1.4.367 (shared PC at
-~80-90% background load). Every frame is bit-exact with AVM v1.0.0.
+60-80% background load). Every frame is bit-exact with AVM v1.0.0.
 
 | Clip | av2-vulkan (GPU) | dav2d (CPU) | ratio |
 | --- | --- | --- | --- |
-| 1080p synthetic, 1000 frames | 681 | 329 | 2.1x |
-| 720p synthetic, 1000 frames | 1075 | 666 | 1.6x |
-| 4K synthetic 2160p, 240 frames | 112 | 77 | 1.5x |
-| 1080p film, 612 frames | 436 | 291 | 1.5x |
-| 4K film, 216 frames | 162 | 106 | 1.5x |
+| 1080p synthetic, 2000 frames | 758 | 337 | 2.2x |
+| 720p synthetic, 2000 frames | 1299 | 749 | 1.7x |
+| 4K synthetic 2160p, 240 frames | 117 | 72 | 1.6x |
+| 1080p film, 612 frames | 544 | 318 | 1.7x |
+| 4K film, 216 frames | 189 | 97 | 2.0x |
 
-Reproduce with `cargo run --release -p av2-gpu --example bench_decode -- clip.obu`
-(see "Build and test" above for making clips).
+Reproduce with `cargo run --release -p av2-gpu --example thr -- clip.obu`, which
+takes seconds. `bench_decode` measures the same speed after checking every frame
+against the CPU decoder (see "Build and test" above for making clips).
 
 Encode speed of `av2enc`, median of 3 interleaved runs on the same machine, synthetic
 clips from `cargo run --release -p av2-encoder --example gen_clip`; every stream is
@@ -184,8 +188,8 @@ dav2d decodes on the CPU (AVX2/NEON SIMD). There is no AV2 hardware decoder and 
 AV2 profile in Vulkan Video, so compute shaders are the only GPU path today; this
 project moves all sample work — inverse transforms, prediction, in-loop filters,
 film grain — into Vulkan compute. Time a stream with
-`cargo run --release -p av2-gpu --example bench_decode -- clip.obu` and compare
-with dav2d on the same machine.
+`cargo run --release -p av2-gpu --example thr -- clip.obu` and compare with dav2d on
+the same machine.
 
 **How can I test it and report a divergence?**
 
