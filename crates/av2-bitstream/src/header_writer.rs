@@ -623,10 +623,14 @@ impl FrameHeader {
         // explicit ref map, no size override, no BRU, no ref frame MVs, no OPFL.
         // screen_content_params(): no screen content tools; intrabc_params(): off.
         w.flag(false);
-        // No force_integer_mv: mv_precision flags, then the interpolation filter.
-        w.flag(false);
-        w.flag(false);
-        w.flag(false);
+        // No force_integer_mv: the mv_precision flags, then the interpolation filter.
+        // The parser reads the second MV flag only when the first is false.
+        let mv_precision = self.inter.as_ref().map_or(4, |i| i.mv_precision);
+        w.flag(mv_precision >= 5); // true => quarter-pel (5)
+        if mv_precision != 5 {
+            w.flag(mv_precision >= 6); // only read when the first flag is false
+        }
+        w.flag(false); // interpolation filter: fixed
         w.f(2, 0); // EIGHTTAP
         w.flag(self.disable_cdf_update);
 

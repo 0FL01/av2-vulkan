@@ -230,7 +230,12 @@ pub fn inter_header(
         disable_cross_frame_cdf_init: true,
         primary_ref_frame: None,
         max_drl_bits: 1,
-        mv_precision: 4,
+        // AV2_MV_PRECISION=5/6 selects quarter/eighth-pel MVs; default stays half-pel.
+        mv_precision: std::env::var("AV2_MV_PRECISION")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok())
+            .filter(|&p| (4..=6).contains(&p))
+            .unwrap_or(4),
         interpolation_filter: 0,
         ..Default::default()
     });

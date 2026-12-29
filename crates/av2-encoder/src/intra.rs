@@ -475,8 +475,19 @@ pub fn inter_chooser_me(
     let mut mi_mvs = vec![[0i32; 2]; mi_rows * mi_cols];
     let mut mi_segs = vec![0u8; mi_rows * mi_cols];
     let segmentation = header.segmentation.is_some();
+    let mv_precision = header.inter.as_ref().map_or(4, |i| i.mv_precision);
     for tree in &trees {
-        emit_inter_node(&mut out, tree, &mut mi_mvs, &mut mi_segs, mi_cols, mi_rows, bit_depth, segmentation);
+        emit_inter_node(
+            &mut out,
+            tree,
+            &mut mi_mvs,
+            &mut mi_segs,
+            mi_cols,
+            mi_rows,
+            bit_depth,
+            segmentation,
+            mv_precision,
+        );
     }
     Ok(out)
 }
@@ -713,6 +724,37 @@ fn eval_inter_leaf(
             }
         }
     }
+    // At quarter-pel precision or finer, also refine on the quarter-pel grid (offsets of
+    // 2 in 1/8-sample units). MVs stay multiples of 2, so mvd is codable at precision 5.
+    if header.inter.as_ref().is_some_and(|i| i.mv_precision >= 5) {
+        for _ in 0..2 {
+            let mut improved = false;
+            for d0 in [-2i32, 0, 2] {
+                for d1 in [-2i32, 0, 2] {
+                    let cand = [mv8[0] + d0, mv8[1] + d1];
+                    if cand == mv8 {
+                        continue;
+                    }
+                    let err = if let Some(&e) = memo.get(&cand) {
+                        e
+                    } else {
+                        let pred = pred_at(cand);
+                        let e = sse_clamped(cur.y, width, bx, by, w, h, &pred);
+                        memo.insert(cand, e);
+                        e
+                    };
+                    if err < best_err {
+                        best_err = err;
+                        mv8 = cand;
+                        improved = true;
+                    }
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+    }
     // The decoder clips the prediction to the sample range when storing it.
     let pred_y = pred_at(mv8).into_iter().map(|v| v.clamp(0, 255)).collect::<Vec<i32>>();
     // Chroma at half resolution: 1/16 chroma samples = 1/8 luma samples.
@@ -833,6 +875,7 @@ fn emit_inter_node(
     mi_rows: usize,
     bit_depth: u32,
     segmentation: bool,
+    mv_precision: u8,
 ) {
     if !node.kids.is_empty() {
         // A 4-way square split: HORZ (two halves), then VERT inside each half.
@@ -851,6 +894,7 @@ fn emit_inter_node(
                     mi_rows,
                     bit_depth,
                     segmentation,
+                    mv_precision,
                 );
             }
         }
@@ -898,7 +942,7 @@ fn emit_inter_node(
     } else {
         out.sym(2); // single_mode: NEWMV (NEARMV + 2)
         out.sym(0); // drl: none
-        for answer in av2_bitstream::mv_answers(mvd, 4) {
+        for answer in av2_bitstream::mv_answers(mvd, mv_precision) {
             match answer {
                 av2_bitstream::MvAnswer::Sym(s) => out.sym(s),
                 av2_bitstream::MvAnswer::Bit(b) => out.bit(b),
