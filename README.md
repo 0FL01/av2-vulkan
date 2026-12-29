@@ -91,7 +91,8 @@ Verify the output decodes identically everywhere:
     avmdec --rawvideo -o out-avm.yuv out.obu   # AVM v1.0.0, see docs/encoder.md
 
 `AV2_ENC_GPU=1` runs the forward transform and motion estimation on the GPU,
-`AV2_ENC_THREADS=<n>` sets the inter ME threads. Details and benchmarks:
+`AV2_ENC_THREADS=<n>` sets the inter ME threads, and `AV2_MV_PRECISION=5` opts into
+quarter-pel motion vectors (default is half-pel). Details and benchmarks:
 docs/encoder.md.
 
 ## Library API and player
@@ -131,14 +132,17 @@ bit-identical under `av2dec` and AVM's `avmdec` (full table in docs/encoder.md):
 
 | Clip | qp | Size | PSNR (luma) | CPU | GPU |
 | --- | --- | --- | --- | --- | --- |
-| 512x512, 1 key frame | 60 | 45.2 KB | 26.0 dB | 0.38 s | 0.56 s |
-| 512x512, 10 frames | 100 | 15.7 KB | 28.7 dB | 1.2 s | 1.2 s |
-| 1920x1024, 3 frames | 100 | 74.5 KB | 18.3 dB | 3.4 s | 3.7 s |
-| 256x256, 10 frames | 100 | 9.2 KB | 19.8 dB | 0.36 s | 0.43 s |
+| 512x512, 1 key frame | 60 | 37.7 KB | 21.6 dB | 0.68 s | 0.86 s |
+| 512x512, 1 key frame | 100 | 6.2 KB | 24.1 dB | 0.60 s | — |
+| 512x512, 10 frames | 60 | 45.5 KB | 25.7 dB | 2.2 s | — |
+| 512x512, 10 frames | 100 | 12.6 KB | 28.2 dB | 2.2 s | 2.0 s |
+| 1920x1024, 3 frames | 100 | 44.7 KB | 23.6 dB | 6.5 s | 6.9 s |
+| 256x256, 10 frames | 100 | 5.1 KB | 26.0 dB | 0.64 s | 0.75 s |
 
-AVM's `avmenc` (full RDO) is much stronger per bit — on the 256x256 textured frame
-it reaches ~27 dB at 59-73 B where we need 3.3 KB at 27.7 dB — but its qp scale
-differs and it is orders of magnitude slower at fine settings; see docs/encoder.md.
+AVM's `avmenc` (full RDO, lossless signaling) is much stronger per bit on noise-like
+content — 59-73 B at ~26-27 dB on the 256x256 textured frame where we spend kilobytes —
+but its `--qp` scale is not comparable and it is far slower at fine settings; see
+docs/encoder.md.
 
 ## FAQ
 
@@ -166,7 +170,8 @@ Not yet:
 - User-defined quantizer matrices (rejected; `avmenc` cannot produce them, so
   no test covers them).
 - The MSDO OBU type.
-- The encoder: key frames only.
+- Encoder RDO strength: `av2enc` is a deliberately simple RDO with key + inter frames,
+  not AVM-level full RDO; see docs/encoder.md.
 - Speed: still being optimized, with dav2d as the mark to beat.
 
 **How is correctness verified?**
