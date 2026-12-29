@@ -169,14 +169,13 @@ impl<S: Symbols> TileParser<'_, S> {
         // The parts of the edges inside the frame, then all of them.
         let above = x4..(x4 + w / 4).min(self.mi_cols >> ss_x);
         let left = y4..(y4 + h / 4).min(self.mi_rows >> ss_y);
-        let above_all = x4..(x4 + w / 4).min(self.above[plane].level.len());
-        let left_all = y4..(y4 + h / 4).min(self.left[plane].level.len());
+        let above_all = x4..(x4 + w / 4).min(self.above[plane].values.len());
+        let left_all = y4..(y4 + h / 4).min(self.left[plane].values.len());
         let sqr = usize::from(TX_SIZE_SQR[size.index()]);
         let size_ctx = (sqr + usize::from(TX_SIZE_SQR_UP[size.index()]) + 1) >> 1;
 
-        let any = |values: &[u8]| values.iter().fold(0, |a, b| a | b);
-        let above_level = any(&self.above[plane].level[above.clone()]);
-        let left_level = any(&self.left[plane].level[left.clone()]);
+        let above_level = self.above[plane].or_level(above.clone());
+        let left_level = self.left[plane].or_level(left.clone());
         let all_zero = if plane == 0 {
             let ctx = if b.fsc_mode && self.seq.enable_fsc {
                 9
@@ -189,9 +188,9 @@ impl<S: Symbols> TileParser<'_, S> {
                 &mut self.coef_cdf.txb_skip[usize::from(b.is_inter || b.fsc_mode)][size_ctx][ctx],
             )
         } else {
-            let above = above_level | any(&self.above[plane].dc[above.clone()]);
-            let left = left_level | any(&self.left[plane].dc[left.clone()]);
-            let ctx = usize::from(above != 0) + usize::from(left != 0);
+            let above = above_level != 0 || self.above[plane].any_dc(above.clone());
+            let left = left_level != 0 || self.left[plane].any_dc(left.clone());
+            let ctx = usize::from(above) + usize::from(left);
             if plane == 1 {
                 let kind = usize::from(b.is_inter || b.fsc_mode);
                 self.sym.flag(&mut self.coef_cdf.txb_skip[kind][size_ctx][ctx + 6])
@@ -209,10 +208,8 @@ impl<S: Symbols> TileParser<'_, S> {
             } else if plane == 0 {
                 self.tx_types.fill((y4, x4), (h / 4, w / 4), DCT_DCT);
             }
-            self.above[plane].level[above_all.clone()].fill(0);
-            self.above[plane].dc[above_all].fill(0);
-            self.left[plane].level[left_all.clone()].fill(0);
-            self.left[plane].dc[left_all].fill(0);
+            self.above[plane].fill(above_all, 0, 0);
+            self.left[plane].fill(left_all, 0, 0);
             return Ok(Residual::default());
         }
 
@@ -258,9 +255,14 @@ impl<S: Symbols> TileParser<'_, S> {
             }
             result
         } else {
-            let count = |values: &[u8], n| values.iter().filter(|&&v| v == n).count();
-            let edges = [&self.above[plane].dc[above], &self.left[plane].dc[left]];
-            let sum = |n| edges.iter().map(|e| count(e, n)).sum::<usize>();
+            let edges =
+                [&self.above[plane].values[above.clone()], &self.left[plane].values[left.clone()]];
+            let sum = |n: u8| {
+                edges
+                    .iter()
+                    .map(|e| e.iter().filter(|&&v| v >> 8 == u16::from(n)).count())
+                    .sum::<usize>()
+            };
             let dc_sign_ctx = match sum(1).cmp(&sum(2)) {
                 std::cmp::Ordering::Equal => 0,
                 std::cmp::Ordering::Greater => 1,
@@ -272,10 +274,8 @@ impl<S: Symbols> TileParser<'_, S> {
                 Regular { plane, class, size_ctx, dc_sign_ctx, use_tcq, hiding, tw, area, quant };
             self.regular_coefs(&block, &scan[..eob])?
         };
-        self.above[plane].level[above_all.clone()].fill(cul_level);
-        self.above[plane].dc[above_all].fill(dc_category);
-        self.left[plane].level[left_all.clone()].fill(cul_level);
-        self.left[plane].dc[left_all].fill(dc_category);
+        self.above[plane].fill(above_all, cul_level, dc_category);
+        self.left[plane].fill(left_all, cul_level, dc_category);
         self.level.clear(rows);
         let (columns, rows) = (columns as u8, rows as u8);
         residual.coefs = Some(CoefRange { start: to_index(start)?, columns, rows });

@@ -27,11 +27,28 @@ enum Tree {
     Chroma,
 }
 
-/// Contexts of one edge (above or left) for a plane, in 4x4 units.
+/// Contexts of one edge (above or left) for a plane, in 4x4 units: culLevel in the low
+/// byte of each value and dcCategory in the high byte. Storing both in one value halves
+/// the fills of an edge, and a fill whose bytes differ is not turned into a call to memset.
 #[derive(Clone, Default)]
 struct EdgeContext {
-    level: Vec<u8>,
-    dc: Vec<u8>,
+    values: Vec<u16>,
+}
+
+impl EdgeContext {
+    /// The bitwise or of the levels of the units in `range`.
+    fn or_level(&self, range: Range<usize>) -> u16 {
+        self.values[range].iter().fold(0, |all, &v| all | v) & 0xff
+    }
+
+    /// Whether any unit of `range` has a dc category.
+    fn any_dc(&self, range: Range<usize>) -> bool {
+        self.values[range].iter().any(|&v| v & 0xff00 != 0)
+    }
+
+    fn fill(&mut self, range: Range<usize>, level: u8, dc: u8) {
+        self.values[range].fill(u16::from(level) | (u16::from(dc) << 8));
+    }
 }
 
 /// State of the restoration filter prediction for a plane.
@@ -192,7 +209,7 @@ pub(crate) fn parse_tile<S: Symbols>(
     // Blocks can extend past the frame up to the end of the superblock.
     let padded = |size: usize| size.next_multiple_of(sb4);
     let (padded_rows, padded_cols) = (padded(mi_rows), padded(mi_cols));
-    let edge = |n: usize| EdgeContext { level: vec![0; n], dc: vec![0; n] };
+    let edge = |n: usize| EdgeContext { values: vec![0; n] };
     let Cdfs { modes, mvs, coefs } = cx.cdfs.clone();
     let mut parser = TileParser {
         cx,
@@ -257,8 +274,7 @@ impl<S: Symbols> TileParser<'_, S> {
     fn decode_tile(&mut self) -> Result<()> {
         for row in (self.row_start..self.row_end).step_by(self.sb4) {
             for edge in &mut self.left {
-                edge.level.fill(0);
-                edge.dc.fill(0);
+                edge.values.fill(0);
             }
             self.left_seg_pred.fill(false);
             for sizes in &mut self.left_sizes {

@@ -147,9 +147,7 @@ impl<S: Symbols> TileParser<'_, S> {
                 (b.mi_row.into(), b.mi_col.into(), b.size)
             };
             let clear = |edge: &mut EdgeContext, start: usize, end: usize| {
-                let end = end.min(edge.level.len());
-                edge.level[start..end].fill(0);
-                edge.dc[start..end].fill(0);
+                edge.fill(start..end.min(edge.values.len()), 0, 0);
             };
             clear(&mut self.above[plane], col >> ss_x, (col + size.w4()) >> ss_x);
             clear(&mut self.left[plane], row >> ss_y, (row + size.h4()) >> ss_y);
@@ -202,11 +200,7 @@ impl<S: Symbols> TileParser<'_, S> {
         }
         self.read_deltas = false;
         b.q_index = self.current_q_index as u16;
-        if b.is_inter {
-            self.intrabc_info(b, &near)
-        } else {
-            self.intra_block_mode_info(b)
-        }
+        if b.is_inter { self.intrabc_info(b, &near) } else { self.intra_block_mode_info(b) }
     }
 
     /// read_gdf(), read_cdef(), read_ccso() and read_delta_qindex()
@@ -482,11 +476,7 @@ impl<S: Symbols> TileParser<'_, S> {
             }
             let ctx = (sign - 1) * 3 + other;
             let alpha = 1 + self.sym.symbol(&mut self.cdf.cfl_alpha[ctx]) as i8;
-            if sign == 1 {
-                -alpha
-            } else {
-                alpha
-            }
+            if sign == 1 { -alpha } else { alpha }
         };
         let alpha_u = alpha(u, v);
         Cfl::Explicit(alpha_u, alpha(v, u))
@@ -689,11 +679,7 @@ fn neg_deinterleave(diff: i32, near: i32, max: i32) -> i32 {
     }
     let low = 2 * near < max;
     if diff <= if low { 2 * near } else { 2 * (max - near - 1) } {
-        if diff & 1 != 0 {
-            near + ((diff + 1) >> 1)
-        } else {
-            near - (diff >> 1)
-        }
+        if diff & 1 != 0 { near + ((diff + 1) >> 1) } else { near - (diff >> 1) }
     } else if low {
         diff
     } else {
