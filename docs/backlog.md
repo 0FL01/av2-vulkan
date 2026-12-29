@@ -42,3 +42,14 @@ Ordered by current plan.
    (`AV2_MV_PRECISION=5`) measured slightly worse per bit than the half-pel default
    and stay opt-in. Gate every change on bit-identical streams + AVM SHA-256
    equality.
+
+   Findings from a validated default-off experiment bundle (kept unpushed): opt-in
+   AV2_FWD_CALIB=1 fixes a forward-transform scale bug (levels were 2-8x off at small
+   tx sizes) and closes tex256 qp220 on quality (199 B @ 27.08 dB vs AVM 59 B @
+   27.17 dB) but costs PSNR on smooth multi-SB gen512, so it is not default;
+   AV2_WIDE_ANGLE=1, AV2_TX_TYPES=1, AV2_MV_RDO=1 are also validated opt-in.
+   Headline remaining gap is gen512 high qp (AVM qp220 10f: 635 B @ 34.36 dB vs our
+   2616 B @ 31.65 dB); leading root cause is cross-superblock intra prediction using
+   the unfiltered reconstruction while the decoder loop-filters between superblocks.
+   Next lever: model/apply the loop filter in the encoder cross-SB prediction, then
+   wider high-qp candidate search under AV2_RD_MODEL=1.
