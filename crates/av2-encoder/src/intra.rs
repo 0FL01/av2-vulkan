@@ -742,12 +742,17 @@ fn eval_inter_leaf(
     let skip_err = best_err
         + sse(cur.u, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_u)
         + sse(cur.v, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_v);
-    let ry = residual_of_block(cur.y, width, bx, by, w, h, &pred_y);
-    let ru = residual_of_block(cur.u, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_u);
-    let rv = residual_of_block(cur.v, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_v);
-    let mut ly = quantize_levels(&ry, y_quant, y_tx);
-    let mut lu = quantize_levels(&ru, uv_quant, uv_tx);
-    let mut lv = quantize_levels(&rv, uv_quant, uv_tx);
+    // Inter residuals are only consumed here (quantized levels are what gets coded), so
+    // compute them into pooled buffers instead of allocating a Vec per plane.
+    let mut ry = I32Buf::take(y_tx.coded_dims().0 * y_tx.coded_dims().1);
+    let mut ru = I32Buf::take(uv_tx.coded_dims().0 * uv_tx.coded_dims().1);
+    let mut rv = I32Buf::take(uv_tx.coded_dims().0 * uv_tx.coded_dims().1);
+    residual_of_block_into(cur.y, width, bx, by, w, h, &pred_y, &mut ry);
+    residual_of_block_into(cur.u, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_u, &mut ru);
+    residual_of_block_into(cur.v, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_v, &mut rv);
+    let mut ly = quantize_levels(&ry[..], y_quant, y_tx);
+    let mut lu = quantize_levels(&ru[..], uv_quant, uv_tx);
+    let mut lv = quantize_levels(&rv[..], uv_quant, uv_tx);
     let res_err = recon_error(cur.y, width, bx, by, w, h, y_tx, &pred_y, &ly, header, 0)
         + recon_error(
             cur.u,
@@ -785,7 +790,7 @@ fn eval_inter_leaf(
     // It wins when its bit cost is below the chosen candidate's error.
     let mut seg = 0u8;
     if header.segmentation.is_some() {
-        let raw_nonzero = ry.iter().chain(&ru).chain(&rv).filter(|&&r| r != 0).count() as i64;
+        let raw_nonzero = ry.iter().chain(ru.iter()).chain(rv.iter()).filter(|&&r| r != 0).count() as i64;
         let txs = (w / 4 * h / 4) + 2 * (w / 8 * h / 8);
         let lossless_cost = raw_nonzero * 2 * 2048 + txs as i64 * 2048;
         if lossless_cost < error {
@@ -988,7 +993,8 @@ fn sse_clamped(
 
 /// The residual of a block in coded order, averaged per coded coefficient for
 /// transforms larger than 32 (2x2 for 64x64).
-fn residual_of_block(
+#[allow(clippy::too_many_arguments)]
+fn residual_of_block_into(
     orig: &[u8],
     stride: usize,
     bx: usize,
@@ -996,8 +1002,9 @@ fn residual_of_block(
     w: usize,
     h: usize,
     pred: &[i32],
-) -> Vec<i32> {
-    residual_of_tx_at(orig, stride, bx, by, tx_size(w, h), pred)
+    out: &mut [i32],
+) {
+    residual_of_tx_at_into(orig, stride, bx, by, tx_size(w, h), pred, out);
 }
 
 /// The quantized levels of a residual: forward DCT, then quantization.
@@ -2364,6 +2371,38 @@ fn mark_decoded(flags: &mut SbFlags, plane: usize, x: usize, y: usize, w: usize,
 
 /// The residual of one transform block in coded order: a transform larger than 32 codes
 /// one coefficient per fx x fy group of samples (2x2 for 64x64).
+fn residual_of_tx_at_into(
+    orig: &[u8],
+    stride: usize,
+    px: usize,
+    py: usize,
+    tx: TxSize,
+    pred: &[i32],
+    out: &mut [i32],
+) {
+    let (tw, th) = tx.dims();
+    let (cw, ch) = tx.coded_dims();
+    let (fx, fy) = (tw / cw, th / ch);
+    let n = (fx * fy) as i32;
+    let mut k = 0;
+    for j in 0..ch {
+        for i in 0..cw {
+            let mut sum = 0i32;
+            for ddy in 0..fy {
+                for ddx in 0..fx {
+                    let sx = px + fx * i + ddx;
+                    let sy = py + fy * j + ddy;
+                    sum += i32::from(orig[sy * stride + sx])
+                        - pred[(fy * j + ddy) * tw + fx * i + ddx];
+                }
+            }
+            out[k] = (sum + n / 2) / n;
+            k += 1;
+        }
+    }
+    debug_assert_eq!(k, out.len());
+}
+
 fn residual_of_tx_at(
     orig: &[u8],
     stride: usize,
@@ -2372,26 +2411,10 @@ fn residual_of_tx_at(
     tx: TxSize,
     pred: &[i32],
 ) -> Vec<i32> {
-    let (tw, th) = tx.dims();
     let (cw, ch) = tx.coded_dims();
-    let (fx, fy) = (tw / cw, th / ch);
-    let n = (fx * fy) as i32;
-    (0..ch)
-        .flat_map(|j| {
-            (0..cw).map(move |i| {
-                let mut sum = 0i32;
-                for ddy in 0..fy {
-                    for ddx in 0..fx {
-                        let sx = px + fx * i + ddx;
-                        let sy = py + fy * j + ddy;
-                        sum += i32::from(orig[sy * stride + sx])
-                            - pred[(fy * j + ddy) * tw + fx * i + ddx];
-                    }
-                }
-                (sum + n / 2) / n
-            })
-        })
-        .collect()
+    let mut out = vec![0; cw * ch];
+    residual_of_tx_at_into(orig, stride, px, py, tx, pred, &mut out);
+    out
 }
 
 /// The sample origin of a block of a plane: luma at (c*4, r*4), chroma at half that.
