@@ -15,7 +15,16 @@ are inter frames with integer + half-pel motion estimation against the previous
 - `AV2_ENC_THREADS=<n>` — threads for the RDO (default: available parallelism). The
   encoded stream does not depend on it.
 - `AV2_INTER_SPLIT=0` — disable the inter partition search; `=32` stops at 32x32 leaves
-  (default: square leaves down to 16x16).
+  (default: leaves down to 16x16).
+- `AV2_INTER_RECT` — offer the 2-way HORZ/VERT partitions in the inter search, not just
+  the 4-way square split, with a wider integer ME window for sub-blocks. On by default
+  at full depth; `=0` restores square-only splits, `=1`/`=2` limit the depth (1: only
+  at 64x64, 2: only where both dimensions are >= 32).
+- `AV2_TX_PART` — offer the extra luma tx partitions in the key-frame search: the
+  rect HORZ/VERT splits and splits at 16x16, next to the 4-way square split at 32x32
+  and up. On by default; `=0` restores the plain search. Where the chosen tree uses
+  rect transforms the forward pass runs on the CPU (the GPU pass only handles square
+  transforms); the stream is the same either way.
 - `AV2_CDF_UPDATE=0` — keep the tile CDFs at their defaults instead of letting the
   arithmetic coder adapt them within each frame. The default (adapt on) codes the
   same symbols 25-39% smaller with a bit-identical decode, so it is on unless this
@@ -25,7 +34,9 @@ are inter frames with integer + half-pel motion estimation against the previous
   high qp (see the table below); it forces the CPU forward transform (the GPU pass
   only handles square transforms). Default off.
 - `AV2_RD_SCALE=<f>` — multiply every per-symbol RD cost (partition/tx splits, the
-  inter skip rate, the lossless threshold) by `<f>`. Default 1.
+  inter skip rate, the lossless threshold) by `<f>`. Default 4.0 with the extended
+  partition/tx search (`AV2_TX_PART` / `AV2_INTER_RECT`, on by default), 1.0 with the
+  plain search; the costs were calibrated at those scales.
 
 Frame sizes must be multiples of 64 (the superblock size used).
 
@@ -42,15 +53,16 @@ construction.
 
 Key frame, per superblock, in raster order:
 
-1. **Partition search** — NONE vs. a 4-way square split down to 16x16. AV2 has no
-   `PARTITION_SPLIT` below 128x128, so a 4-way split is coded as HORZ then VERT
-   (two symbols per level).
+1. **Partition search** — NONE vs. a 4-way square split down to 16x16 (and with
+   `AV2_RECT_PART=1` the 2-way HORZ/VERT splits). AV2 has no `PARTITION_SPLIT` below
+   128x128, so a 4-way split is coded as HORZ then VERT (two symbols per level).
 2. **Mode search** — all 13 luma modes; the 8 directional ones at angle deltas
    -1/0/+1. Candidates are ranked by prediction-only error, then the best few are
    fully evaluated (prediction + residual + quantized reconstruction error).
    Chroma uses the 5 non-directional UV modes, shared by U and V.
-3. **Transform search** — the max tx size, or four quarter-size txs at 64x64 and
-   32x32 (`tx_do_partition` + split). Only DCT_DCT is used.
+3. **Transform search** — the max tx size, the 4-way square split at 32x32 and up,
+   and (on by default, `AV2_TX_PART`) the 2-way HORZ/VERT rect splits and splits at
+   16x16 (`tx_do_partition` + `tx_partition_type`). Only DCT_DCT is used.
 4. **Coefficient coding** — `tx_answers` emits txb_skip, eob (with the 1-bit
    extension for 16x16), the intra tx type for <=16x16 luma with eob != 1, then base/
    br/sign/high-range symbols exactly as `coefs.rs` reads them (eob capped at 1024,
@@ -64,8 +76,9 @@ predicted from it — so the coded residuals match the decoder's prediction exac
 That matters: predicting per whole block instead made decoded output overshoot on
 smooth content (a test clip went from 6.5 dB to 23.7 dB PSNR after the fix).
 
-Inter frames search a partition tree per superblock (square leaves down to 16x16, coded
-HORZ-then-VERT like intra), each leaf with its own motion vector against the previous
+Inter frames search a partition tree per superblock (square leaves down to 16x16, plus
+HORZ/VERT rect splits by default — `AV2_INTER_RECT`, coded HORZ-then-VERT like intra),
+each leaf with its own motion vector against the previous
 frame *as the decoder will have it* — `av2enc` decodes its own stream with `av2-decoder` and
 uses the loop-filtered reconstruction as the reference. MVs are integer-search plus
 half-pel refinement at the coded mv_precision=4, coded NEARMV/NEWMV against the exact
@@ -117,10 +130,10 @@ a deliberately simple RDO. AVM's `--qp` scale is not comparable to ours.
 At `base_q_idx >= 128` the frame header (key and inter) enables segmentation with two
 segments: segment 0 at the frame's qp, segment 1 at qindex 0 (lossless). Per block
 the chooser codes the segment-id difference, and may move the block to segment 1 when
-the lossless bit cost (estimated in the same error units the split costs use) is below
-the quantized candidate's error — so high-qp frames keep their detail losslessly (e.g.
-pure noise at qp 255 decodes bit-exactly, ~99 dB, key and inter frames alike) while
-smooth blocks stay in segment 0. At lower qp lossless can never win, so
+the lossless bit cost (estimated in the same error units the split costs use, times
+`AV2_RD_SCALE`) is below the quantized candidate's error — so blocks whose quantized
+error is huge (pure noise at high qp) can still go lossless, while ordinary content
+stays in segment 0 like AVM's lossy RDO. At lower qp lossless can never win, so
 segmentation stays off and no per-block symbol is spent.
 
 Lossless intra/chroma blocks are coded as 4x4 DCT_DCT, which the decoder inverts with
@@ -166,3 +179,38 @@ Rectangular partitions are a big win per bit at high qp (gen512 qp220: 13x small
 at +6.9 dB; tex256 qp220: 548 B at +7.7 dB) and buy PSNR at low qp for more bits,
 so they stay opt-in (`AV2_RECT_PART=1`, ~4x slower). AVM `avmenc` full RDO remains
 stronger still, especially on noise-like content.
+
+## Parity measurements, extended search (current default)
+
+The default search now also offers inter HORZ/VERT partitions (`AV2_INTER_RECT`,
+full depth, plus a wider sub-block ME window) and the extra luma tx partitions
+(`AV2_TX_PART`: rect HORZ/VERT splits, splits at 16x16), with the per-symbol RD
+costs scaled by 4 (`AV2_RD_SCALE` default with the extended search). All streams
+decode bit-identically under `av2dec` and AVM's `avmdec`. "before" is the previous
+default (`AV2_TX_PART=0;AV2_INTER_RECT=0;AV2_RD_SCALE=1`, reproducible byte-for-byte);
+sizes in bytes, PSNR luma in dB, encode time in seconds on the shared 12-thread dev
+PC (the extended search is ~3.5x slower on 512x512):
+
+| clip | qp | before size/PSNR | new default size/PSNR | obu SHA-256 (new, 16 hex) |
+| --- | --- | --- | --- | --- |
+| gen512 | 64 | 41626 / 27.85 | 37142 / 30.81 | a5089bc9a31ed59d |
+| gen512 | 100 | 11182 / 28.15 | 11842 / 31.45 | 3250be188ac92761 |
+| gen512 | 220 | 56823 / 23.25 | 2616 / 31.65 | e877a26b122eca55 |
+| gen512 | 255 | 33597 / 24.21 | 3018 / 26.28 | ce305145daee9eb7 |
+| tex256 | 64 | 6093 / 27.64 | 7903 / 33.03 | e6078673c4bafd1a |
+| tex256 | 100 | 2395 / 27.25 | 2811 / 32.80 | 39d1558f1f4a1f12 |
+| tex256 | 220 | 939 / 19.47 | 172 / 25.22 | 4f5b849aecfc6114 |
+| tex256 | 255 | 489 / 23.24 | 116 / 24.99 | cb9c1c661e3ca564 |
+| noise2f | 64 | 16873 / 12.43 | 16871 / 12.45 | 3f6fdc279a17fdd0 |
+| noise2f | 100 | 11427 / 12.32 | 11916 / 12.43 | 272fe6d19420ed32 |
+| noise2f | 220 | 58542 / lossless | 459 / 10.70 | 4699b928a9072ed7 |
+| noise2f | 255 | 58542 / lossless | 80 / 10.77 | 3c24c520dae20db2 |
+
+For reference, AVM `avmenc` (its `--qp` scale is not comparable) codes gen512 at
+its qp 220/255 in 548 B / 273 B at 34.3 / 28.4 dB, tex256 at its qp 220/255 in
+49 B / 37 B at 27.0 / 26.2 dB, and noise2f at its qp 255 in 50 B at 10.8 dB — the
+same ballpark as the new default's tex256 and noise2f rows. Note the high-qp
+lossless behavior change: with the RD costs scaled, pure noise at qp 220/255 no
+longer wins the lossless segment (459 B / 80 B at 10.7 / 10.8 dB instead of
+58542 B lossless), matching AVM's lossy high-qp behavior (50 B at 10.8 dB);
+blocks that still win stay lossless.

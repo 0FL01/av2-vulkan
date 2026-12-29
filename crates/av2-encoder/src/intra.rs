@@ -1,7 +1,9 @@
 //! Intra key-frame encoding with residuals.
 //!
-//! Configuration: 64x64 superblocks, one block per superblock (partition NONE), a
-//! searched intra mode per block, one DCT transform per block (the largest), quantized
+//! Configuration: 64x64 superblocks with a searched partition tree (square splits down
+//! to 16x16, plus HORZ/VERT with AV2_RECT_PART=1), a searched intra mode per block, a
+//! searched luma tx partition (the max tx, the 4-way square split at 32x32 and up, and
+//! with AV2_TX_PART the rect HORZ/VERT splits and splits at 16x16), quantized
 //! residuals. Frame width and height must be multiples of 64.
 //!
 //! The chooser drives the tile parser of av2-bitstream: it holds one answer per symbol
@@ -197,22 +199,31 @@ fn tx_answers(
     }
     // Inter luma transforms always read the tx type (inter_tx_type()); lossless reads
     // one flag at 4x4 (1 = IDTX, the identity the raw levels assume). Otherwise only
-    // DCT_DCT is used: no symbol at 64x64 (DCTONLY), a flag at 32x32 (DCT_IDTX set,
-    // 1 = DCT_DCT), flag + index at 16x16 (INTER_2 set, index 3 = DCT_DCT).
+    // DCT_DCT is used, with the symbols of the tx set get_tx_set() picks for the size:
+    // no symbol for DCTONLY (both sqr and up >= 3, except 32x32), a flag at 32x32
+    // (DCT_IDTX set, 1 = DCT_DCT), one inter_tx_type_long index at the 64-long rect
+    // sets, flag + index at the 32-long rect sets, flag + index at 16x16 (INTER_2,
+    // index 3) and below (INTER_1, index 7).
     if plane == 0 && is_inter && lossless {
         out.sym(1); // lossless_inter_tx_type: IDTX
     } else if plane == 0 && is_inter {
-        match av2_bitstream::tables::lookup::TX_SIZE_SQR[size.index()] {
-            4.. => {}
-            3 => out.sym(1),
-            2 => {
-                out.sym(0); // not the high set
-                out.sym(3); // INTER_TX_TYPES_16X16[3] == DCT_DCT
-            }
-            _ => {
-                out.sym(0);
-                out.sym(7); // INTER_TX_TYPES[7] == DCT_DCT
-            }
+        use av2_bitstream::tables::lookup::{TX_SIZE_SQR, TX_SIZE_SQR_UP};
+        let (sqr, up) = (TX_SIZE_SQR[size.index()], TX_SIZE_SQR_UP[size.index()]);
+        if sqr >= 3 && up >= 3 {
+            if sqr == 3 && up == 3 {
+                out.sym(1); // inter_tx_type_set3 (DCT_IDTX): 1 = DCT_DCT
+            } // else DCTONLY: no symbol
+        } else if up == 4 {
+            out.sym(0); // inter_tx_type_long index 0 -> DCT_DCT (long side DCT implied)
+        } else if up == 3 {
+            out.sym(1); // is_long_side_dct: the long side is DCT
+            out.sym(0); // inter_tx_type_long index 0
+        } else if sqr == 2 {
+            out.sym(0); // not the high set
+            out.sym(3); // INTER_TX_TYPES_16X16[3] == DCT_DCT
+        } else {
+            out.sym(0);
+            out.sym(7); // INTER_TX_TYPES[7] == DCT_DCT
         }
     }
     // First pass: base and br symbols, in reverse scan order. Each non-zero
@@ -536,19 +547,32 @@ fn inter_refmv(
     [0, 0]
 }
 
-/// One node of an inter frame's partition tree: a leaf block, or a 4-way square split
-/// (coded as HORZ then VERT, like intra blocks).
+/// The partition of an inter node: a leaf, a 2-way split (HORZ/VERT), or the 4-way
+/// square split (coded as HORZ then VERT below 128x128, like intra blocks).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InterPart {
+    Leaf,
+    Horz,
+    Vert,
+    Split,
+}
+
+/// One node of an inter frame's partition tree.
 struct InterNode {
     bx: usize,
     by: usize,
     w: usize,
     h: usize,
+    kind: InterPart,
     kids: Vec<InterNode>,
     leaf: Option<InterSb>,
     error: i64,
 }
 
-/// Chooses one inter node: the leaf alone, or split into four squares.
+/// Chooses one inter node: the leaf alone, or a split. AV2_INTER_SPLIT=0 disables the
+/// partition search; =32 stops at 32x32 leaves (default: square leaves down to 16x16).
+/// AV2_INTER_RECT=1 also offers the 2-way HORZ/VERT partitions, whose sub-blocks keep
+/// both dimensions >= 16 (so no implied rect types or chroma offsets arise).
 #[allow(clippy::too_many_arguments)]
 fn choose_inter_node(
     cur: &Frame,
@@ -567,38 +591,85 @@ fn choose_inter_node(
     let leaf = eval_inter_leaf(
         cur, reference, header, sb_me, parent_mv8, bx, by, w, h, ref_y, ref_u, ref_v,
     );
-    let mut best = InterNode { bx, by, w, h, kids: Vec::new(), leaf: Some(leaf.clone()), error: 0 };
+    let mut best = InterNode {
+        bx,
+        by,
+        w,
+        h,
+        kind: InterPart::Leaf,
+        kids: Vec::new(),
+        leaf: Some(leaf.clone()),
+        error: 0,
+    };
     best.error = best.leaf.as_ref().unwrap().error;
-    // AV2_INTER_SPLIT=0 disables the inter partition search; =32 stops at 32x32 leaves
-    // (marginally faster). Default: square leaves down to 16x16.
     let split_env = std::env::var_os("AV2_INTER_SPLIT");
     let splits = split_env.as_ref().is_none_or(|v| v != "0");
     let min_leaf = if split_env.as_ref().is_some_and(|v| v == "32") { 32 } else { 16 };
+    // AV2_INTER_RECT=<level>: 1 = HORZ/VERT only at 64x64, 2 = at every node with both
+    // dimensions >= 32, 3 or more = wherever the split direction is >= 32 (sub-blocks
+    // keep both dimensions >= 16, so no implied rect types or chroma offsets arise).
+    // On by default at level 3.
+    let rect = inter_rect_level();
+    let rect_at = |w: usize, h: usize| match rect {
+        None => false,
+        Some(1) => w == 64 && h == 64,
+        Some(2) => w >= 32 && h >= 32,
+        _ => true,
+    };
     let split_cost = scaled(SPLIT_COST);
-    if splits && w > min_leaf && h > min_leaf && w == h && best.error > split_cost {
-        let half = w / 2;
-        let mut kids = Vec::with_capacity(4);
-        let mut err = split_cost;
-        for (dy, dx) in [(0, 0), (0, half), (half, 0), (half, half)] {
-            let kid = choose_inter_node(
-                cur,
-                reference,
-                header,
-                None,
-                best.leaf.as_ref().unwrap().mv8,
-                bx + dx,
-                by + dy,
-                half,
-                half,
-                ref_y,
-                ref_u,
-                ref_v,
-            );
-            err += kid.error;
-            kids.push(kid);
+    if splits && best.error > split_cost {
+        // (kind, kid width, kid height) of every offered split. The 4-way square split
+        // codes two symbols per level, HORZ/VERT one, so with rect partitions the
+        // square split costs twice as much (as in the intra search).
+        let mut options: Vec<(InterPart, usize, usize)> = Vec::new();
+        if w == h && w > min_leaf && w >= 32 {
+            options.push((InterPart::Split, w / 2, h / 2));
         }
-        if err < best.error {
-            best = InterNode { bx, by, w, h, kids, leaf: None, error: err };
+        if rect_at(w, h) {
+            if h >= 32 && h / 2 >= min_leaf {
+                options.push((InterPart::Horz, w, h / 2));
+            }
+            if w >= 32 && w / 2 >= min_leaf {
+                options.push((InterPart::Vert, w / 2, h));
+            }
+        }
+        // Every option's kids start the MV search from the unsplit leaf's MV.
+        let seed_mv = best.leaf.as_ref().unwrap().mv8;
+        for &(kind, kw, kh) in &options {
+            let own = if rect.is_some() && kind == InterPart::Split {
+                2 * split_cost
+            } else {
+                split_cost
+            };
+            let offsets: &[(usize, usize)] = match kind {
+                InterPart::Split => &[(0, 0), (0, kw), (kh, 0), (kh, kw)],
+                InterPart::Horz => &[(0, 0), (kh, 0)],
+                InterPart::Vert => &[(0, 0), (0, kw)],
+                InterPart::Leaf => unreachable!(),
+            };
+            let mut kids = Vec::with_capacity(offsets.len());
+            let mut err = own;
+            for &(dy, dx) in offsets {
+                let kid = choose_inter_node(
+                    cur,
+                    reference,
+                    header,
+                    None,
+                    seed_mv,
+                    bx + dx,
+                    by + dy,
+                    kw,
+                    kh,
+                    ref_y,
+                    ref_u,
+                    ref_v,
+                );
+                err += kid.error;
+                kids.push(kid);
+            }
+            if err < best.error {
+                best = InterNode { bx, by, w, h, kind, kids, leaf: None, error: err };
+            }
         }
     }
     best
@@ -632,8 +703,10 @@ fn eval_inter_leaf(
             if sad < zero_sad as i32 { [mr * 8, mc * 8] } else { [0, 0] }
         }
         _ => {
-            // Smaller blocks get a small integer search around the parent's MV.
-            let (best, _) = sad_ctx.search(bx, by, w, h, 2);
+            // Smaller blocks get a small integer search around the parent's MV. With
+            // AV2_INTER_RECT=1 (rectangular partitions) search a wider window.
+            let radius = if inter_rect_level().is_some() { 4 } else { 2 };
+            let (best, _) = sad_ctx.search(bx, by, w, h, radius);
             let cand = [parent_mv8[0] + best[0] * 8, parent_mv8[1] + best[1] * 8];
             let zero = [parent_mv8[0], parent_mv8[1]];
             let e = |mv: [i32; 2]| {
@@ -886,17 +959,14 @@ fn emit_inter_node(
     segmentation: bool,
     mv_precision: u8,
 ) {
-    if !node.kids.is_empty() {
-        // A 4-way square split: HORZ (two halves), then VERT inside each half.
-        out.sym(1); // do_split
-        out.sym(0); // rect_type: 0 -> HORZ
-        for half in 0..2 {
+    match node.kind {
+        InterPart::Horz => {
             out.sym(1); // do_split
-            out.sym(1); // rect_type: 1 -> VERT
-            for k in 0..2 {
+            out.sym(0); // rect_type: 0 -> HORZ
+            for kid in &node.kids {
                 emit_inter_node(
                     out,
-                    &node.kids[half * 2 + k],
+                    kid,
                     mi_mvs,
                     mi_segs,
                     mi_cols,
@@ -906,8 +976,50 @@ fn emit_inter_node(
                     mv_precision,
                 );
             }
+            return;
         }
-        return;
+        InterPart::Vert => {
+            out.sym(1); // do_split
+            out.sym(1); // rect_type: 1 -> VERT
+            for kid in &node.kids {
+                emit_inter_node(
+                    out,
+                    kid,
+                    mi_mvs,
+                    mi_segs,
+                    mi_cols,
+                    mi_rows,
+                    bit_depth,
+                    segmentation,
+                    mv_precision,
+                );
+            }
+            return;
+        }
+        InterPart::Split => {
+            // A 4-way square split: HORZ (two halves), then VERT inside each half.
+            out.sym(1); // do_split
+            out.sym(0); // rect_type: 0 -> HORZ
+            for half in 0..2 {
+                out.sym(1); // do_split
+                out.sym(1); // rect_type: 1 -> VERT
+                for k in 0..2 {
+                    emit_inter_node(
+                        out,
+                        &node.kids[half * 2 + k],
+                        mi_mvs,
+                        mi_segs,
+                        mi_cols,
+                        mi_rows,
+                        bit_depth,
+                        segmentation,
+                        mv_precision,
+                    );
+                }
+            }
+            return;
+        }
+        InterPart::Leaf => {}
     }
     let sb = node.leaf.as_ref().expect("a leaf");
     let (bx, by, w, h) = (node.bx, node.by, node.w, node.h);
@@ -1207,12 +1319,32 @@ fn env_f64(name: &str) -> Option<f64> {
     std::env::var(name).ok().and_then(|s| s.parse().ok())
 }
 
+/// AV2_TX_PART: the extra luma tx partitions (rect HORZ/VERT splits, splits at 16x16).
+/// On by default; AV2_TX_PART=0 restores the plain search (4-way square split at 32x32
+/// and up only).
+fn tx_part_on() -> bool {
+    std::env::var_os("AV2_TX_PART").is_none_or(|v| v != "0")
+}
+
+/// AV2_INTER_RECT: HORZ/VERT partitions in the inter search. On by default at full
+/// depth (level 3); =0 restores square-only splits, =1/2 limit the depth (1: only at
+/// 64x64, 2: only where both dimensions are >= 32).
+fn inter_rect_level() -> Option<u32> {
+    match std::env::var("AV2_INTER_RECT") {
+        Ok(v) if v == "0" => None,
+        Ok(v) => v.parse::<u32>().ok().or(Some(3)),
+        Err(_) => Some(3),
+    }
+}
+
 /// AV2_RD_SCALE multiplies every per-symbol RD cost (partition splits, tx splits, the
-/// inter skip rate, the lossless threshold). 1.0 (the default) is what the measurements
-/// were made with; larger values make splits and residuals cost relatively more bits,
-/// which wins at high qp when combined with AV2_RECT_PART=1.
+/// inter skip rate, the lossless threshold). Unset, the scale is 4.0 with the extended
+/// partition/tx search (AV2_TX_PART / AV2_INTER_RECT, on by default) and 1.0 with the
+/// plain search, which is what those costs were calibrated with; larger values make
+/// splits and residuals cost relatively more bits.
 fn scaled(cost: i64) -> i64 {
-    (cost as f64 * env_f64("AV2_RD_SCALE").unwrap_or(1.0)) as i64
+    let default = if tx_part_on() || inter_rect_level().is_some() { 4.0 } else { 1.0 };
+    (cost as f64 * env_f64("AV2_RD_SCALE").unwrap_or(default)) as i64
 }
 
 /// The joint mode of a luma mode: non-directional modes are their REORDERED_Y_MODE
@@ -1230,19 +1362,65 @@ fn tx_size(w: usize, h: usize) -> TxSize {
     TxSize::all().find(|s| s.dims() == (w, h)).expect("tx size")
 }
 
-/// The transform blocks of a luma block: one with the block's max tx size, or four when
-/// `tx_split` is set (square blocks of 32x32 and up). Each entry is the tx size and the
-/// block offset in samples, in Z order (the order the parser reads them).
-fn tx_blocks(w: usize, h: usize, tx_split: bool) -> Vec<(TxSize, usize, usize)> {
-    if tx_split && w == h && w >= 32 {
-        let half = w / 2;
-        [(0, 0), (0, half), (half, 0), (half, half)]
-            .into_iter()
-            .map(|(dy, dx)| (tx_size(half, half), dx, dy))
-            .collect()
-    } else {
-        vec![(tx_size(w, h), 0, 0)]
+/// The luma transform partition of a block: none (one max-size transform), the 4-way
+/// square split, or a 2-way HORZ/VERT split into rect transforms. Coded as
+/// `tx_do_partition` + `tx_partition_type` (symbol 0 = SPLIT, 1 = HORZ, 2 = VERT).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TxPart {
+    None,
+    Split,
+    Horz,
+    Vert,
+}
+
+/// Whether a transform of these sample dimensions exists.
+fn find_tx(w: usize, h: usize) -> Option<TxSize> {
+    TxSize::all().find(|s| s.dims() == (w, h))
+}
+
+/// The transform blocks of a luma block for a partition, in the order the parser reads
+/// them (row-major / Z order): each entry is the tx size and the block offset in samples.
+fn tx_blocks(w: usize, h: usize, part: TxPart) -> Vec<(TxSize, usize, usize)> {
+    match part {
+        TxPart::None => vec![(tx_size(w, h), 0, 0)],
+        TxPart::Split => {
+            let half = w / 2; // w == h
+            [(0, 0), (0, half), (half, 0), (half, half)]
+                .into_iter()
+                .map(|(dy, dx)| (tx_size(half, half), dx, dy))
+                .collect()
+        }
+        TxPart::Horz => {
+            vec![(tx_size(w, h / 2), 0, 0), (tx_size(w, h / 2), 0, h / 2)]
+        }
+        TxPart::Vert => {
+            vec![(tx_size(w / 2, h), 0, 0), (tx_size(w / 2, h), w / 2, 0)]
+        }
     }
+}
+
+/// The luma tx partitions offered for a block of these sample dimensions: by default
+/// the 4-way square split at 32x32 and up plus (with AV2_TX_PART, on by default) the
+/// 2-way HORZ/VERT (rect) splits and splits at 16x16, wherever the sub-transforms exist.
+fn tx_options(w: usize, h: usize) -> Vec<TxPart> {
+    let mut options = vec![TxPart::None];
+    if w == h && w >= 32 {
+        options.push(TxPart::Split);
+    }
+    if tx_part_on() {
+        if find_tx(w / 2, h / 2).is_some() && w >= 8 && h >= 8 {
+            options.push(TxPart::Split);
+        }
+        if h >= 8 && find_tx(w, h / 2).is_some() {
+            options.push(TxPart::Horz);
+        }
+        if w >= 8 && find_tx(w / 2, h).is_some() {
+            options.push(TxPart::Vert);
+        }
+        options.sort_by_key(|p| *p as u8);
+        options.dedup();
+    }
+    options
 }
 
 /// How many threads to search superblocks with: AV2_ENC_THREADS, else the available
@@ -1294,9 +1472,7 @@ pub fn frame_chooser_with(
     assert_eq!(header.superblock_size, av2_bitstream::SuperblockSize::Sb64);
     let (w, h) = (frame.width, frame.height);
     assert!(w % 64 == 0 && h % 64 == 0, "frame size must be a multiple of 64");
-    // The GPU forward pass only handles square transforms; with rectangular partitions
-    // (AV2_RECT_PART=1) the levels stay on the CPU (the stream is the same either way).
-    let mut forward = if env_flag("AV2_RECT_PART") { None } else { forward };
+    let mut forward = forward;
     init_pool();
     let mut out = Chooser::new();
     let mi_rows = h / 4;
@@ -1342,6 +1518,13 @@ pub fn frame_chooser_with(
         }
     }
     let mut trees: Vec<Node> = trees.into_iter().map(|t| t.expect("every SB chosen")).collect();
+    // The GPU forward pass only handles square transforms: if the chosen trees use
+    // rect block partitions (AV2_RECT_PART=1) or rect tx partitions (AV2_TX_PART),
+    // the levels stay on the CPU (the stream is the same either way).
+    forward = match forward {
+        Some(f) if !env_flag("AV2_RECT_PART") && trees.iter().all(all_square_tx) => Some(f),
+        _ => None,
+    };
     // GPU forward pass and emission, in raster order.
     let mut gpu = GpuScratch::default();
     for row in 0..sb_rows {
@@ -1374,6 +1557,15 @@ pub fn frame_chooser_with(
         }
     }
     Ok(out)
+}
+
+/// Whether every chosen luma tx partition of the tree is square (None or Split), the
+/// only ones the GPU forward pass computes.
+fn all_square_tx(node: &Node) -> bool {
+    if node.kind != Part::Leaf {
+        return node.kids.iter().all(all_square_tx);
+    }
+    node.leaf.as_ref().is_none_or(|l| matches!(l.y.tx_part, TxPart::None | TxPart::Split))
 }
 
 /// Merges one superblock's local state into the shared reconstruction and mode arrays.
@@ -1429,7 +1621,7 @@ fn collect_gpu_blocks(
         [(0usize, &leaf.y, w, h), (1, &leaf.u, w / 2, h / 2), (2, &leaf.v, w / 2, h / 2)]
     {
         // One GPU block per transform block, in emission (Z) order.
-        let txs = tx_blocks(bw, bh, cand.tx_split && plane == 0);
+        let txs = tx_blocks(bw, bh, if plane == 0 { cand.tx_part } else { TxPart::None });
         let mut at = 0;
         for &(ttx, _, _) in &txs {
             let (tw, th) = ttx.dims();
@@ -1582,8 +1774,8 @@ impl Drop for I32Buf {
 #[derive(Clone)]
 struct Cand {
     ymode: YMode,
-    /// Whether the luma transform is split into four (square blocks of 32x32 and up).
-    tx_split: bool,
+    /// The luma transform partition (chroma is never split).
+    tx_part: TxPart,
     /// The residual of each transform block, concatenated in Z order.
     residual: Vec<i32>,
     /// The quantized levels of each transform block, concatenated in Z order.
@@ -2005,28 +2197,30 @@ impl<'a> Ctx<'a> {
             (self.pred_error(pos, 0, ym, &mut scratch), ym)
         });
         ranked.sort_by_key(|&(err, _)| err);
-        // Square blocks of 32x32 and up also try splitting the luma transform into four.
-        let tx_options: &[bool] = if w == h && w >= 32 { &[false, true] } else { &[false] };
-        let mut cands: Vec<(YMode, bool)> = Vec::new();
+        // The offered luma tx partitions, per best mode: by default only the 4-way
+        // square split at 32x32 and up; AV2_TX_PART=1 also the rect splits and 16x16.
+        let tx_opts = tx_options(w, h);
+        let mut cands: Vec<(YMode, TxPart)> = Vec::new();
         let full =
             if self.sh.segmentation_enabled { FULL_CANDIDATES } else { FULL_CANDIDATES_LOSSY };
-        for &tx_split in tx_options {
+        for &part in &tx_opts {
             for &(_, ym) in ranked.iter().take(full) {
-                cands.push((ym, tx_split));
+                cands.push((ym, part));
             }
         }
         let results = par_map(cands.len(), |i| {
-            let (ym, tx_split) = cands[i];
-            self.full_candidate(pos, 0, ym, tx_split)
+            let (ym, part) = cands[i];
+            self.full_candidate(pos, 0, ym, part)
         });
         let tx_split_cost = scaled(TX_SPLIT_COST);
         let mut y: Option<Cand> = None;
         for (i, result) in results.into_iter().enumerate() {
             let cand = result?;
-            let (_, tx_split) = cands[i];
+            let (_, part) = cands[i];
             // A split costs two extra symbols, so it must really help.
-            let cost = if tx_split { tx_split_cost } else { 0 };
-            let best_cost = y.as_ref().map_or(0, |b| if b.tx_split { tx_split_cost } else { 0 });
+            let cost = if part == TxPart::None { 0 } else { tx_split_cost };
+            let best_cost =
+                y.as_ref().map_or(0, |b| if b.tx_part == TxPart::None { 0 } else { tx_split_cost });
             if y.as_ref().is_none_or(|b| cand.error + cost < b.error + best_cost) {
                 y = Some(cand);
             }
@@ -2036,8 +2230,8 @@ impl<'a> Ctx<'a> {
         let uv_results = par_map(UV_MODES.len(), |i| {
             let uvmode = UV_MODES[i];
             let ym = YMode { mode: uvmode, angle: 0 };
-            let u = self.full_candidate(pos, 1, ym, false)?;
-            let v = self.full_candidate(pos, 2, ym, false)?;
+            let u = self.full_candidate(pos, 1, ym, TxPart::None)?;
+            let v = self.full_candidate(pos, 2, ym, TxPart::None)?;
             Ok::<(Cand, Cand), Box<dyn std::error::Error + Send + Sync>>((u, v))
         });
         let mut uv: Option<(u8, Cand, Cand)> = None;
@@ -2301,14 +2495,24 @@ impl<'a> Ctx<'a> {
             }
             return Ok(());
         }
-        // The transform partition of the luma block: no split, or four at 64x64/32x32.
-        if leaf.y.tx_split {
-            out.sym(1); // tx_do_partition
-            out.sym(0); // tx_partition_type: split into four
-        } else {
-            out.sym(0); // tx_do_partition: no
+        // The transform partition of the luma block (tx_do_partition, then the
+        // partition type: 0 = 4-way split, 1 = HORZ, 2 = VERT).
+        match leaf.y.tx_part {
+            TxPart::None => out.sym(0),
+            TxPart::Split => {
+                out.sym(1);
+                out.sym(0);
+            }
+            TxPart::Horz => {
+                out.sym(1);
+                out.sym(1);
+            }
+            TxPart::Vert => {
+                out.sym(1);
+                out.sym(2);
+            }
         }
-        let txs = tx_blocks(w, h, leaf.y.tx_split);
+        let txs = tx_blocks(w, h, leaf.y.tx_part);
         let mut at = 0;
         for &(ttx, _, _) in &txs {
             let n = ttx.coded_dims().0 * ttx.coded_dims().1;
@@ -2363,13 +2567,13 @@ impl<'a> Ctx<'a> {
 
     /// One fully evaluated candidate: per-transform prediction, residual, levels,
     /// reconstruction and error, exactly as the decoder computes them, in its own
-    /// scratch tile. The luma transform may be split (`tx_split`); chroma never is.
+    /// scratch tile. The luma transform may be partitioned (`tx_part`); chroma never is.
     fn full_candidate(
         &self,
         pos: Pos,
         plane: usize,
         ym: YMode,
-        tx_split: bool,
+        tx_part: TxPart,
     ) -> std::result::Result<Cand, Box<dyn std::error::Error + Send + Sync>> {
         let (w, h) = if plane == 0 {
             (pos.size.width(), pos.size.height())
@@ -2378,7 +2582,7 @@ impl<'a> Ctx<'a> {
         };
         let (x, y) = sample_origin(pos, plane);
         let mut scratch = self.make_scratch(plane, x, y, w, h, false);
-        let txs = tx_blocks(w, h, tx_split && plane == 0);
+        let txs = tx_blocks(w, h, if plane == 0 { tx_part } else { TxPart::None });
         let mut flags = self.lc.flags[plane];
         let orig = [self.sh.frame.y, self.sh.frame.u, self.sh.frame.v][plane];
         let stride = if plane == 0 { self.sh.frame.width } else { self.sh.frame.width / 2 };
@@ -2413,7 +2617,7 @@ impl<'a> Ctx<'a> {
             residual.extend_from_slice(&r);
             levels.extend_from_slice(&l);
         }
-        Ok(Cand { ymode: ym, tx_split, residual, levels, recon, error, flags })
+        Ok(Cand { ymode: ym, tx_part, residual, levels, recon, error, flags })
     }
 
     /// The prediction of one transform block for one mode, exactly as the decoder
