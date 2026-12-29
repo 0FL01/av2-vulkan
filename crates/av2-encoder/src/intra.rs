@@ -342,7 +342,7 @@ impl SadCtx<'_> {
         for dr in (-r..=r).step_by(2) {
             for dc in (-r..=r).step_by(2) {
                 let mut sad = 0u32;
-                for j in 0..h {
+                'rows: for j in 0..h {
                     for i in 0..w {
                         let c = i32::from(self.cur[(by + j) * self.width + bx + i]);
                         let rx = bx as i32 + i as i32 + dc;
@@ -354,6 +354,11 @@ impl SadCtx<'_> {
                         }
                         let v = i32::from(self.reference[ry as usize * self.width + rx as usize]);
                         sad += (c - v).unsigned_abs();
+                    }
+                    // Later rows only add non-negative terms, so once the partial sum
+                    // reaches the best full SAD this candidate cannot win under strict `<`.
+                    if sad >= best.0 {
+                        break 'rows;
                     }
                 }
                 if sad < best.0 {
