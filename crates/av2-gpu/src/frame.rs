@@ -257,7 +257,7 @@ enum TaskKind {
 
 /// At most this many threads derive the motion vectors of a frame. Only one at a time can
 /// work on the blocks; the others do what comes before and after that for other slices.
-const MOTION_THREADS: usize = 3;
+const MOTION_THREADS: usize = 2;
 
 /// The number of threads that compute trajectories ahead of the one that works on the blocks
 /// of a slice. Later frames wait for that one.
