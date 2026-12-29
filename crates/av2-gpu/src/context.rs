@@ -70,7 +70,10 @@ impl std::error::Error for Error {}
 
 /// Timestamps that a submission can write, see [`Context::write_timestamp`].
 const TIMESTAMPS: usize = 16;
-const MAX_QUEUES: usize = 4;
+// The 7900 XT's compute family has 8 queues; using all of them lets the urgent
+// refined-MV submissions run beside more band-submission queues (small motion-wait cut
+// at unchanged fps in interleaved thr benches).
+const MAX_QUEUES: usize = 8;
 
 /// A Vulkan device with its compute queues.
 ///
