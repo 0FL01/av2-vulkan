@@ -649,13 +649,25 @@ fn eval_inter_leaf(
     // Half-pel refinement: a 3x3 grid around the best point, repeated until it stops
     // improving (at most 3 passes), then the +/-1 pel points around the best for 64x64+.
     // Only the errors are kept here; the winning prediction is rebuilt clipped below.
+    // Grid points repeat across passes/stages, so memoize their errors; the current
+    // best (`cand == mv8`) cannot improve under strict `<`, so skip it.
+    let mut memo = std::collections::HashMap::from([(mv8, best_err)]);
     for _ in 0..3 {
         let mut improved = false;
         for d0 in [-4i32, 0, 4] {
             for d1 in [-4i32, 0, 4] {
                 let cand = [mv8[0] + d0, mv8[1] + d1];
-                let pred = pred_at(cand);
-                let err = sse_clamped(cur.y, width, bx, by, w, h, &pred);
+                if cand == mv8 {
+                    continue;
+                }
+                let err = if let Some(&e) = memo.get(&cand) {
+                    e
+                } else {
+                    let pred = pred_at(cand);
+                    let e = sse_clamped(cur.y, width, bx, by, w, h, &pred);
+                    memo.insert(cand, e);
+                    e
+                };
                 if err < best_err {
                     best_err = err;
                     mv8 = cand;
@@ -674,8 +686,17 @@ fn eval_inter_leaf(
                     continue; // already covered by the first stage
                 }
                 let cand = [mv8[0] + d0, mv8[1] + d1];
-                let pred = pred_at(cand);
-                let err = sse_clamped(cur.y, width, bx, by, w, h, &pred);
+                if cand == mv8 {
+                    continue;
+                }
+                let err = if let Some(&e) = memo.get(&cand) {
+                    e
+                } else {
+                    let pred = pred_at(cand);
+                    let e = sse_clamped(cur.y, width, bx, by, w, h, &pred);
+                    memo.insert(cand, e);
+                    e
+                };
                 if err < best_err {
                     best_err = err;
                     mv8 = cand;
@@ -708,7 +729,8 @@ fn eval_inter_leaf(
     let uv_tx = tx_size(w / 2, h / 2);
     let y_quant = Quant::of(header, 0, w, h);
     let uv_quant = Quant::of(header, 1, w / 2, h / 2);
-    let skip_err = sse(cur.y, width, bx, by, w, h, &pred_y)
+    // `best_err` is exactly the luma SSE of the final clipped prediction (`pred_y`).
+    let skip_err = best_err
         + sse(cur.u, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_u)
         + sse(cur.v, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_v);
     let ry = residual_of_block(cur.y, width, bx, by, w, h, &pred_y);
