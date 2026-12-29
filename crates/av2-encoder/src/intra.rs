@@ -75,15 +75,15 @@ fn round2(v: i64, shift: u32) -> i32 {
     ((v + (1 << (shift - 1))) >> shift) as i32
 }
 
-/// Forward 1D DCT with the kernel table, transposed relative to the inverse.
-fn forward_1d(x: &[i32], kernel: &[i8], shift: u32) -> Vec<i32> {
+/// Forward 1D DCT with the kernel table, transposed relative to the inverse. Writes
+/// into `out` (same length as `x`) so the 2D pass reuses row/column buffers.
+fn forward_1d_into(x: &[i32], kernel: &[i8], shift: u32, out: &mut [i32]) {
     let n = x.len();
-    (0..n)
-        .map(|i| {
-            let sum: i64 = (0..n).map(|j| i64::from(x[j]) * i64::from(kernel[i * n + j])).sum();
-            round2(sum, shift)
-        })
-        .collect()
+    debug_assert_eq!(out.len(), n);
+    for i in 0..n {
+        let sum: i64 = (0..n).map(|j| i64::from(x[j]) * i64::from(kernel[i * n + j])).sum();
+        out[i] = round2(sum, shift);
+    }
 }
 
 /// Forward 2D DCT_DCT of a block of `w` by `h` samples.
@@ -99,14 +99,23 @@ fn forward_dct_with(w: usize, h: usize, samples: &[i32], shift: u32) -> Vec<i32>
     let kernel_w = Tx1d::Dct.kernel(w).expect("DCT kernel");
     let kernel_h = Tx1d::Dct.kernel(h).expect("DCT kernel");
     let (shift_w, shift_h) = (shift, shift);
-    let rows: Vec<Vec<i32>> =
-        samples.chunks_exact(w).map(|row| forward_1d(row, kernel_w, shift_w)).collect();
+    // Flat reusable buffers instead of one Vec per row and per column.
+    let mut rows = vec![0; w * h];
+    let mut row = vec![0; w];
+    for (r, samples_row) in samples.chunks_exact(w).enumerate() {
+        forward_1d_into(samples_row, kernel_w, shift_w, &mut row);
+        rows[r * w..(r + 1) * w].copy_from_slice(&row);
+    }
+    let mut col = vec![0; h];
+    let mut col_out = vec![0; h];
     let mut out = vec![0; w * h];
     for x in 0..w {
-        let col: Vec<i32> = rows.iter().map(|row| row[x]).collect();
-        let col = forward_1d(&col, kernel_h, shift_h);
-        for (y, v) in col.into_iter().enumerate() {
-            out[y * w + x] = v;
+        for r in 0..h {
+            col[r] = rows[r * w + x];
+        }
+        forward_1d_into(&col, kernel_h, shift_h, &mut col_out);
+        for (y, v) in col_out.iter().enumerate() {
+            out[y * w + x] = *v;
         }
     }
     out
@@ -994,15 +1003,13 @@ fn residual_of_block(
 /// The quantized levels of a residual: forward DCT, then quantization.
 fn quantize_levels(residual: &[i32], quant: Quant, tx: TxSize) -> Vec<i32> {
     let (cw, ch) = tx.coded_dims();
-    let coefs = forward_dct(cw, ch, residual);
+    let mut levels = forward_dct(cw, ch, residual);
     let Quant { shift, q, cap } = quant;
-    coefs
-        .iter()
-        .map(|&c| {
-            (((i64::from(c) << shift) + i64::from(q) / 2) / i64::from(q))
-                .clamp(-i64::from(cap), i64::from(cap)) as i32
-        })
-        .collect()
+    for c in &mut levels {
+        *c = (((i64::from(*c) << shift) + i64::from(q) / 2) / i64::from(q))
+            .clamp(-i64::from(cap), i64::from(cap)) as i32;
+    }
+    levels
 }
 
 /// The squared error of the reconstruction (prediction plus dequantized residual).
@@ -1020,25 +1027,29 @@ fn recon_error(
     header: &FrameHeader,
     plane: usize,
 ) -> i64 {
-    let dequant = dequantize(header, plane, w, h, levels);
-    let mut scratch = Plane::new(w, h);
-    for j in 0..h {
-        for i in 0..w {
-            scratch.data[j * scratch.stride + i] = pred[j * w + i].clamp(0, 255) as u16;
+    let mut dequant = I32Buf::take(levels.len());
+    dequantize_into(header, plane, w, h, levels, &mut dequant);
+    let mut scratch = take_plane(w, h);
+    let pstride = scratch.stride;
+    {
+        let data = &mut scratch.data;
+        for j in 0..h {
+            for i in 0..w {
+                data[j * pstride + i] = pred[j * w + i].clamp(0, 255) as u16;
+            }
         }
     }
     let kind = TxKind::Lossy { row: Tx1d::Dct, col: Tx1d::Dct };
-    let pstride = scratch.stride;
-    inverse_add(tx, kind, 8, &dequant, scratch.block_mut(0, 0), pstride);
-    sse(
-        orig,
-        stride,
-        bx,
-        by,
-        w,
-        h,
-        &(0..h * w).map(|k| scratch.at(k % w, k / w)).collect::<Vec<_>>(),
-    )
+    inverse_add(tx, kind, 8, &dequant[..], scratch.block_mut(0, 0), pstride);
+    // Same sum as sse() over the scratch plane, without collecting it.
+    let mut err = 0i64;
+    for j in 0..h {
+        for i in 0..w {
+            let d = i64::from(scratch.at(i, j)) - i64::from(orig[(by + j) * stride + bx + i]);
+            err += d * d;
+        }
+    }
+    err
 }
 
 /// The planes of one input frame.
@@ -1403,6 +1414,71 @@ impl std::ops::DerefMut for Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         SCRATCH_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < 8 {
+                pool.push(std::mem::take(&mut self.0));
+            }
+        });
+    }
+}
+
+/// Take a pooled scratch plane of at least `w` x `h` (stride is set to `w`).
+fn take_plane(w: usize, h: usize) -> Scratch {
+    SCRATCH_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        let fits = |p: &Plane| p.stride >= w && p.data.len() >= h * w;
+        let mut p = match pool.iter().position(fits) {
+            Some(i) => pool.swap_remove(i),
+            None => Plane::new(w, h),
+        };
+        p.width = w;
+        p.height = h;
+        p.stride = w;
+        Scratch(p)
+    })
+}
+
+thread_local! {
+    /// Reusable i32 coefficient buffers (dequantized residuals) per worker thread.
+    static I32_POOL: std::cell::RefCell<Vec<Vec<i32>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// An i32 buffer from [`I32_POOL`]; the Vec returns to the pool when dropped.
+struct I32Buf(Vec<i32>);
+
+impl I32Buf {
+    fn take(n: usize) -> Self {
+        I32Buf(I32_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            match pool.iter().position(|v| v.capacity() >= n) {
+                Some(i) => {
+                    let mut v = pool.swap_remove(i);
+                    v.clear();
+                    v.resize(n, 0);
+                    v
+                }
+                None => vec![0; n],
+            }
+        }))
+    }
+}
+
+impl std::ops::Deref for I32Buf {
+    type Target = Vec<i32>;
+    fn deref(&self) -> &Vec<i32> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for I32Buf {
+    fn deref_mut(&mut self) -> &mut Vec<i32> {
+        &mut self.0
+    }
+}
+
+impl Drop for I32Buf {
+    fn drop(&mut self) {
+        I32_POOL.with(|pool| {
             let mut pool = pool.borrow_mut();
             if pool.len() < 8 {
                 pool.push(std::mem::take(&mut self.0));
@@ -2143,10 +2219,11 @@ impl<'a> Ctx<'a> {
             let l = quantize_levels(&r, tquant, ttx);
             // Reconstruct the transform in the scratch tile, as the decoder will,
             // so the next transform's prediction sees it.
-            let dequant = dequantize(self.sh.header, plane, tw, th, &l);
+            let mut dequant = I32Buf::take(l.len());
+            dequantize_into(self.sh.header, plane, tw, th, &l, &mut dequant);
             let (sx, sy) = (SCRATCH_OX + dx, SCRATCH_OY + dy);
             let pstride = scratch.stride;
-            inverse_add(ttx, kind, 8, &dequant, scratch.block_mut(sx, sy), pstride);
+            inverse_add(ttx, kind, 8, &dequant[..], scratch.block_mut(sx, sy), pstride);
             for j in 0..th {
                 for i in 0..tw {
                     let rec = scratch.at(sx + i, sy + j);
@@ -2326,26 +2403,27 @@ fn sample_origin(pos: Pos, plane: usize) -> (usize, usize) {
     }
 }
 
-/// The dequantized coefficients of levels, as the decoder computes them.
-fn dequantize(header: &FrameHeader, plane: usize, w: usize, h: usize, levels: &[i32]) -> Vec<i32> {
-    levels
-        .iter()
-        .enumerate()
-        .map(|(pos, &l)| {
-            let q = header.quant.quantizer(
-                header.qindex(0, None),
-                if pos == 0 { header.quant.dc_delta[plane] } else { header.quant.ac_delta[plane] },
-            );
-            let shift = 3 + u32::from(w * h > 256) + u32::from(w * h > 1024);
-            let product = (l.unsigned_abs() as u64 * q as u64) & 0xff_ffff;
-            let magnitude = ((product + 4) >> shift) as i32;
-            if l < 0 {
-                -magnitude
-            } else {
-                magnitude
-            }
-        })
-        .collect()
+/// The dequantized coefficients of levels, as the decoder computes them, written into `out`.
+fn dequantize_into(
+    header: &FrameHeader,
+    plane: usize,
+    w: usize,
+    h: usize,
+    levels: &[i32],
+    out: &mut [i32],
+) {
+    debug_assert_eq!(out.len(), levels.len());
+    for (pos, slot) in out.iter_mut().enumerate() {
+        let l = levels[pos];
+        let q = header.quant.quantizer(
+            header.qindex(0, None),
+            if pos == 0 { header.quant.dc_delta[plane] } else { header.quant.ac_delta[plane] },
+        );
+        let shift = 3 + u32::from(w * h > 256) + u32::from(w * h > 1024);
+        let product = (l.unsigned_abs() as u64 * q as u64) & 0xff_ffff;
+        let magnitude = ((product + 4) >> shift) as i32;
+        *slot = if l < 0 { -magnitude } else { magnitude };
+    }
 }
 
 #[cfg(test)]
