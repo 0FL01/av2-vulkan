@@ -187,6 +187,19 @@ impl RateModel {
         }
     }
 
+    /// The bits of the mrl_index symbol of a directional luma mode (cdf context
+    /// `near_mrl`: how many of the two mode neighbors use an outer line), plus the
+    /// mrl_sec_index flag when the index is > 0 (the encoder never sets it).
+    pub fn mrl_bits(&self, near_mrl: usize, mrl: u8) -> f64 {
+        let m = &self.modes;
+        let ctx = near_mrl.min(2);
+        let mut bits = cdf_bits(&m.mrl_index[ctx], usize::from(mrl));
+        if mrl > 0 {
+            bits += cdf_bits(&m.mrl_sec_index[ctx], 0);
+        }
+        bits
+    }
+
     /// The bits of the uv mode symbols: `uvi` is uv_mode_index_of's result, `directional`
     /// whether the luma mode is directional (it heads the uv list).
     pub fn uv_mode_bits(&self, uvi: usize, directional: bool) -> f64 {
@@ -595,4 +608,109 @@ fn block_of(w: usize, h: usize) -> BlockSize {
         .filter_map(BlockSize::from_index)
         .find(|s| s.width() == w && s.height() == h)
         .expect("a block size")
+}
+
+// ---------------------------------------------------------------------------
+// Key-frame qindex, mirroring AVM's rate control for `avmenc --end-usage=q
+// --qp=<qp> --lag-in-frames=0` (av2/encoder/ratectrl.c, pass2_strategy.c).
+//
+// With `--lag-in-frames=0` there is no stats stage, so `find_next_key_frame`
+// sets `rc->kf_boost = DEFAULT_KF_BOOST = 2300` and `frames_to_key` to the
+// remaining frame count. In AVM_Q mode `rc->active_worst_quality` is the qp, and
+// a key frame goes through `get_intra_q_and_bounds` -> `get_kf_active_quality`
+// (the kf-boost minq tables) plus a q_adj_factor of 0.75 for small formats, so a
+// multi-frame clip's key frame is coded at a *lower* (better) qindex than the
+// inter frames, which stay at the qp itself. A single-frame clip uses the qp
+// directly (`frames_to_key <= 1`). AV2_KF_QINDEX=0 restores the old behaviour of
+// using the qp for the key frame too.
+
+/// `ac_qlookup_QTX` of av2/common/quant_common.c (the Q3 AC quantizer table).
+const AC_QLOOKUP_QTX: [u16; 25] = [
+    64, 40, 41, 43, 44, 45, 47, 48, 49, 51, 52, 54, 55, 57, 59, 60, 62, 64, 66, 68, 70, 72, 74, 76,
+    78,
+];
+
+/// `qlookup` of quant_common.c: the AC quantizer value of a qindex (8-bit).
+fn qlookup(qindex: i32) -> i32 {
+    if qindex < 25 {
+        i32::from(AC_QLOOKUP_QTX[qindex as usize])
+    } else {
+        i32::from(AC_QLOOKUP_QTX[((qindex - 1) % 24 + 1) as usize]) << ((qindex - 1) / 24)
+    }
+}
+
+/// `av2_convert_qindex_to_q(qindex, AVM_BITS_8)`:
+/// `av2_ac_quant_QTX(qindex, 0, 0, 8) / (8 * 2^QUANT_TABLE_BITS)`.
+fn qindex_to_q(qindex: i32) -> f64 {
+    qlookup(qindex) as f64 / 64.0
+}
+
+/// `av2_find_qindex(desired_q, AVM_BITS_8, 0, 255)`: the smallest qindex whose q
+/// value is >= `desired_q`.
+fn find_qindex(desired_q: f64) -> i32 {
+    let (mut low, mut high) = (0, 255);
+    while low < high {
+        let mid = (low + high) >> 1;
+        if qindex_to_q(mid) < desired_q {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
+/// `get_minq_index(maxq, x3, x2, x1, AVM_BITS_8)` of ratectrl.c: the minq LUT entry.
+fn minq_index(maxq: f64, x3: f64, x2: f64, x1: f64) -> i32 {
+    let minqtarget = (((x3 * maxq + x2) * maxq + x1) * maxq).min(maxq);
+    if minqtarget <= 1.0 { 0 } else { find_qindex(minqtarget) }
+}
+
+/// `get_active_quality(q, boost, low, high, low_motion_minq, high_motion_minq)`,
+/// with the minq tables already indexed at `q`.
+fn active_quality(boost: i32, low: i32, high: i32, low_m: i32, high_m: i32) -> i32 {
+    if boost > high {
+        low_m
+    } else if boost < low {
+        high_m
+    } else {
+        let gap = high - low;
+        let offset = high - boost;
+        let qdiff = high_m - low_m;
+        low_m + ((offset * qdiff) + (gap >> 1)) / gap
+    }
+}
+
+/// `av2_compute_qdelta(rc, qstart, qtarget, AVM_BITS_8)`.
+fn compute_qdelta(qstart: f64, qtarget: f64) -> i32 {
+    find_qindex(qtarget) - find_qindex(qstart)
+}
+
+/// The key-frame qindex AVM's `avmenc --end-usage=q --qp=<qp> --lag-in-frames=0`
+/// picks for a clip of `frames` frames of `width`x`height` (8-bit): the qp
+/// itself for a single frame, else the kf-boost minq mapping with
+/// `kf_boost = DEFAULT_KF_BOOST = 2300`, `kf_low = 400`, `kf_high = 5000`, and the
+/// 0.75 q adjustment for formats up to 352x288. Inter frames stay at the qp.
+/// AV2_KF_QINDEX=0 uses the qp for the key frame as well (the old behaviour).
+pub fn key_frame_qindex(qp: i32, width: u32, height: u32, frames: usize) -> i32 {
+    if std::env::var_os("AV2_KF_QINDEX").is_some_and(|v| v == "0") {
+        return qp.clamp(0, 255);
+    }
+    let qp = qp.clamp(0, 255);
+    // `rc->frames_to_key <= 1 && mode == AVM_Q`: a single-frame clip uses the qp.
+    if frames <= 1 {
+        return qp;
+    }
+    // get_kf_active_quality with the no-stats kf_boost, over the 8-bit minq LUTs
+    // (init_minq_luts): kf_low_motion = (4e-6, -8e-4, 0.15), kf_high = (8.4e-6, -2.5e-3, 0.45).
+    let maxq = qindex_to_q(qp);
+    let kf_low_m = minq_index(maxq, 0.000001 * 4.0, -0.0004 * 2.0, 0.15);
+    let kf_high_m = minq_index(maxq, 0.0000021 * 4.0, -0.00125 * 2.0, 0.45);
+    let mut best = active_quality(2300, 400, 5000, kf_low_m, kf_high_m);
+    // The q_adj_factor adjustment for small image formats (width*height <= 352*288).
+    let q_adj_factor = if u64::from(width) * u64::from(height) <= 352 * 288 { 0.75 } else { 1.0 };
+    let q_val = qindex_to_q(best);
+    best += compute_qdelta(q_val, q_val * q_adj_factor);
+    // clamp(active_best_quality, best_quality, worst_quality) = [0, 255].
+    best.clamp(0, 255)
 }

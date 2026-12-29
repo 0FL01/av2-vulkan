@@ -9,8 +9,10 @@
 //! height must be multiples of 64.
 //!
 //! The chooser drives the tile parser of av2-bitstream: it holds one answer per symbol
-//! or bit, in the order the parser asks for them.
-use crate::rate::{model_on, PartKind, RateModel};
+//! or bit, in the order the parser asks for them. With the sequence header's
+//! `enable_mrls` (av2enc's AV2_MRL=1), directional luma modes also search the outer
+//! MRL reference lines 1..=3 and code the mrl_index symbol.
+use crate::rate::{PartKind, RateModel, model_on};
 use av2_bitstream::{FrameHeader, Result, SequenceHeader, Symbols};
 use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
 use av2_dsp::plane::Plane;
@@ -1330,11 +1332,18 @@ pub struct Frame<'a> {
     pub height: usize,
 }
 
-/// A luma mode candidate: the mode and its angle delta.
+/// A luma mode candidate: the mode, its angle delta, and the MRL reference-line
+/// index (0 = the adjacent line; only coded with `enable_mrls`, see AV2_MRL).
 #[derive(Clone, Copy)]
 struct YMode {
     mode: u8,
     angle: i8,
+    mrl: u8,
+}
+
+/// A candidate with the adjacent reference line.
+const fn ym(mode: u8, angle: i8) -> YMode {
+    YMode { mode, angle, mrl: 0 }
 }
 
 /// Non-directional luma modes, in the order of REORDERED_Y_MODE (joint index = position).
@@ -1347,36 +1356,48 @@ const DIR_Y: [u8; 8] =
 /// The luma modes searched: the non-directional ones, then every directional mode at a
 /// few angles.
 const Y_MODES: [YMode; 29] = [
-    YMode { mode: mode::DC, angle: 0 },
-    YMode { mode: mode::SMOOTH, angle: 0 },
-    YMode { mode: mode::SMOOTH_V, angle: 0 },
-    YMode { mode: mode::SMOOTH_H, angle: 0 },
-    YMode { mode: mode::PAETH, angle: 0 },
-    YMode { mode: mode::D45, angle: -1 },
-    YMode { mode: mode::D45, angle: 0 },
-    YMode { mode: mode::D45, angle: 1 },
-    YMode { mode: mode::D67, angle: -1 },
-    YMode { mode: mode::D67, angle: 0 },
-    YMode { mode: mode::D67, angle: 1 },
-    YMode { mode: mode::V, angle: -1 },
-    YMode { mode: mode::V, angle: 0 },
-    YMode { mode: mode::V, angle: 1 },
-    YMode { mode: mode::D113, angle: -1 },
-    YMode { mode: mode::D113, angle: 0 },
-    YMode { mode: mode::D113, angle: 1 },
-    YMode { mode: mode::D135, angle: -1 },
-    YMode { mode: mode::D135, angle: 0 },
-    YMode { mode: mode::D135, angle: 1 },
-    YMode { mode: mode::D157, angle: -1 },
-    YMode { mode: mode::D157, angle: 0 },
-    YMode { mode: mode::D157, angle: 1 },
-    YMode { mode: mode::H, angle: -1 },
-    YMode { mode: mode::H, angle: 0 },
-    YMode { mode: mode::H, angle: 1 },
-    YMode { mode: mode::D203, angle: -1 },
-    YMode { mode: mode::D203, angle: 0 },
-    YMode { mode: mode::D203, angle: 1 },
+    ym(mode::DC, 0),
+    ym(mode::SMOOTH, 0),
+    ym(mode::SMOOTH_V, 0),
+    ym(mode::SMOOTH_H, 0),
+    ym(mode::PAETH, 0),
+    ym(mode::D45, -1),
+    ym(mode::D45, 0),
+    ym(mode::D45, 1),
+    ym(mode::D67, -1),
+    ym(mode::D67, 0),
+    ym(mode::D67, 1),
+    ym(mode::V, -1),
+    ym(mode::V, 0),
+    ym(mode::V, 1),
+    ym(mode::D113, -1),
+    ym(mode::D113, 0),
+    ym(mode::D113, 1),
+    ym(mode::D135, -1),
+    ym(mode::D135, 0),
+    ym(mode::D135, 1),
+    ym(mode::D157, -1),
+    ym(mode::D157, 0),
+    ym(mode::D157, 1),
+    ym(mode::H, -1),
+    ym(mode::H, 0),
+    ym(mode::H, 1),
+    ym(mode::D203, -1),
+    ym(mode::D203, 0),
+    ym(mode::D203, 1),
 ];
+
+/// The MRL reference-line indices searched for directional luma modes with AV2_MRL
+/// (sequence `enable_mrls`): the adjacent line plus up to two lines away. A line is
+/// only offered when it stays inside the frame, so the decoder's edge reads never
+/// go out of bounds.
+const MRL_LINES: [u8; 3] = [1, 2, 3];
+
+/// Whether the block at frame origin (`x`, `y`) may use MRL reference line `mrl`:
+/// every line the prediction reads must exist in the frame.
+fn mrl_allowed(x: usize, y: usize, mrl: u8) -> bool {
+    x > usize::from(mrl) && y > usize::from(mrl)
+}
 
 /// The modes searched for chroma (non-directional; a directional luma mode shifts the
 /// uv list, which uv_mode_index_of accounts for).
@@ -1595,6 +1616,7 @@ pub fn frame_chooser_with(
         mi_ymodes: vec![0; mi_rows * mi_cols],
         mi_uvmodes: vec![0; mi_rows * mi_cols],
         mi_segs: vec![0; mi_rows * mi_cols],
+        mi_mrls: vec![0; mi_rows * mi_cols],
         mi_cols,
         segmentation_enabled: header.segmentation.is_some(),
         rate: RateModel::new(seq, header),
@@ -1689,11 +1711,12 @@ fn merge_sb(sh: &mut Shared, r: usize, c: usize, lc: SbLocal) {
             }
         }
     }
-    for (at, &(joint, ymode, uvmode, seg)) in &lc.mi {
+    for (at, &(joint, ymode, uvmode, seg, mrl)) in &lc.mi {
         sh.mi_joints[*at] = joint;
         sh.mi_ymodes[*at] = ymode;
         sh.mi_uvmodes[*at] = uvmode;
         sh.mi_segs[*at] = seg;
+        sh.mi_mrls[*at] = mrl;
     }
 }
 
@@ -1926,8 +1949,9 @@ impl From<InterPart> for PartKind {
 type SbFlags = [[bool; 16]; 16];
 
 /// The block origin's position in a candidate scratch tile (see `make_scratch`).
+/// Four samples of margin above and left hold the MRL reference lines 1..=3.
 const SCRATCH_OX: usize = 4;
-const SCRATCH_OY: usize = 2;
+const SCRATCH_OY: usize = 4;
 
 /// The superblock-local state a partition split may overwrite, to roll back if the
 /// unsplit leaf wins instead.
@@ -1935,8 +1959,9 @@ const SCRATCH_OY: usize = 2;
 struct SavedSbState {
     recon: [Vec<u16>; 3],
     flags: [SbFlags; 3],
-    /// (joint, y_mode, uv_mode, segment) of the block's mi units, plus its mi origin and size.
-    mi: Vec<(u8, u8, u8, u8)>,
+    /// (joint, y_mode, uv_mode, segment, mrl) of the block's mi units, plus its mi
+    /// origin and size.
+    mi: Vec<(u8, u8, u8, u8, u8)>,
     mi_at0: (usize, usize, usize, usize),
 }
 
@@ -1994,6 +2019,8 @@ struct Shared<'a> {
     mi_uvmodes: Vec<u8>,
     /// Chosen segment per mi, for the segment-id prediction.
     mi_segs: Vec<u8>,
+    /// Chosen luma MRL reference line per mi, for the mrl_index context.
+    mi_mrls: Vec<u8>,
     mi_cols: usize,
     /// Whether the frame header enables segmentation (per-block lossless).
     segmentation_enabled: bool,
@@ -2011,8 +2038,8 @@ struct SbLocal {
     /// The SB's region of each plane, row-major (64x64 luma, 32x32 chroma).
     recon: [Vec<u16>; 3],
     flags: [SbFlags; 3],
-    /// (joint, y_mode, uv_mode, segment) per mi of the SB, keyed by `r * mi_cols + c`.
-    mi: std::collections::HashMap<usize, (u8, u8, u8, u8)>,
+    /// (joint, y_mode, uv_mode, segment, mrl) per mi of the SB, keyed by `r * mi_cols + c`.
+    mi: std::collections::HashMap<usize, (u8, u8, u8, u8, u8)>,
 }
 
 impl SbLocal {
@@ -2026,12 +2053,13 @@ impl SbLocal {
         }
     }
 
-    fn mi_at(&self, sh: &Shared, idx: usize) -> (u8, u8, u8, u8) {
+    fn mi_at(&self, sh: &Shared, idx: usize) -> (u8, u8, u8, u8, u8) {
         self.mi.get(&idx).copied().unwrap_or((
             sh.mi_joints[idx],
             sh.mi_ymodes[idx],
             sh.mi_uvmodes[idx],
             sh.mi_segs[idx],
+            sh.mi_mrls[idx],
         ))
     }
 }
@@ -2109,18 +2137,24 @@ impl<'a> Ctx<'a> {
             }
         };
         if border_only {
-            // Only the edge row/column are read before the prediction overwrites the
-            // block region; the tile interior may stay stale in a pooled plane.
-            let (ey, ex) = (SCRATCH_OY - 1, SCRATCH_OX - 1);
-            for cx in 0..tw {
-                let fx = (x + cx).saturating_sub(SCRATCH_OX).min(fw - 1);
-                let fy = (y + ey).saturating_sub(SCRATCH_OY).min(fh - 1);
-                p.data[ey * p.stride + cx] = value(fx, fy);
+            // Only the edge rows/columns are read before the prediction overwrites the
+            // block region; the tile interior may stay stale in a pooled plane. With MRL
+            // the prediction may read up to three lines further out, so copy those too.
+            let mrl_on = self.sh.seq.enable_mrls;
+            let (r0, c0) = if mrl_on { (0, 0) } else { (SCRATCH_OY - 1, SCRATCH_OX - 1) };
+            for ty in r0..SCRATCH_OY {
+                for cx in 0..tw {
+                    let fx = (x + cx).saturating_sub(SCRATCH_OX).min(fw - 1);
+                    let fy = (y + ty).saturating_sub(SCRATCH_OY).min(fh - 1);
+                    p.data[ty * p.stride + cx] = value(fx, fy);
+                }
             }
             for ty in 0..th {
-                let fx = (x + ex).saturating_sub(SCRATCH_OX).min(fw - 1);
-                let fy = (y + ty).saturating_sub(SCRATCH_OY).min(fh - 1);
-                p.data[ty * p.stride + ex] = value(fx, fy);
+                for cx in c0..SCRATCH_OX {
+                    let fx = (x + cx).saturating_sub(SCRATCH_OX).min(fw - 1);
+                    let fy = (y + ty).saturating_sub(SCRATCH_OY).min(fh - 1);
+                    p.data[ty * p.stride + cx] = value(fx, fy);
+                }
             }
         } else {
             for ty in 0..th {
@@ -2263,7 +2297,7 @@ impl<'a> Ctx<'a> {
                         self.lc.mi_at(self.sh, at)
                     })
                 })
-                .collect::<Vec<(u8, u8, u8, u8)>>()
+                .collect::<Vec<(u8, u8, u8, u8, u8)>>()
         };
         SavedSbState {
             recon: [save_recon(0, w, h), save_recon(1, w / 2, h / 2), save_recon(2, w / 2, h / 2)],
@@ -2314,7 +2348,10 @@ impl<'a> Ctx<'a> {
         for r in pos.r..pos.r + h4 {
             for c in pos.c..pos.c + w4 {
                 let at = r * self.sh.mi_cols + c;
-                self.lc.mi.insert(at, (joint, leaf.y.ymode.mode, leaf.uvmode, leaf.seg));
+                self.lc.mi.insert(
+                    at,
+                    (joint, leaf.y.ymode.mode, leaf.uvmode, leaf.seg, leaf.y.ymode.mrl),
+                );
             }
         }
         for (plane, cand, pw, ph) in
@@ -2343,8 +2380,22 @@ impl<'a> Ctx<'a> {
         // only the best few. Both run on the rayon pool — every candidate gets its own
         // scratch tile and only reads shared state, so results match a sequential run.
         let (x, y) = (pos.c * 4, pos.r * 4);
-        let mut ranked: Vec<(i64, YMode)> = par_map(Y_MODES.len(), |i| {
-            let ym = Y_MODES[i];
+        // With MRL (sequence enable_mrls), directional luma modes also try the outer
+        // reference lines, when they stay inside the frame.
+        let mrl_on = self.sh.seq.enable_mrls;
+        let mut search: Vec<YMode> = Vec::with_capacity(Y_MODES.len() * 4);
+        for &base in &Y_MODES {
+            search.push(base);
+            if mrl_on && mode::is_directional(base.mode) {
+                for &line in &MRL_LINES {
+                    if mrl_allowed(x, y, line) {
+                        search.push(YMode { mrl: line, ..base });
+                    }
+                }
+            }
+        }
+        let mut ranked: Vec<(i64, YMode)> = par_map(search.len(), |i| {
+            let ym = search[i];
             let mut scratch = self.make_scratch(0, x, y, w, h, true);
             (self.pred_error(pos, 0, ym, &mut scratch), ym)
         });
@@ -2384,7 +2435,7 @@ impl<'a> Ctx<'a> {
         // The chroma mode is shared by U and V of this block.
         let uv_results = par_map(UV_MODES.len(), |i| {
             let uvmode = UV_MODES[i];
-            let ym = YMode { mode: uvmode, angle: 0 };
+            let ym = ym(uvmode, 0);
             let u = self.full_candidate(pos, 1, ym, TxPart::None)?;
             let v = self.full_candidate(pos, 2, ym, TxPart::None)?;
             Ok::<(Cand, Cand), Box<dyn std::error::Error + Send + Sync>>((u, v))
@@ -2432,6 +2483,24 @@ impl<'a> Ctx<'a> {
             let uvi =
                 av2_bitstream::uv_mode_index_of(uvmode, y.ymode.mode).expect("in the uv list");
             uv_bits = rm.uv_mode_bits(uvi, mode::is_directional(y.ymode.mode));
+            if mrl_on && mode::is_directional(y.ymode.mode) {
+                let near_mrl = [
+                    if pos.c > 0 {
+                        self.lc.mi_at(self.sh, (pos.r + h4 - 1) * self.sh.mi_cols + pos.c - 1).4
+                    } else {
+                        0
+                    },
+                    if pos.r > 0 {
+                        self.lc.mi_at(self.sh, (pos.r - 1) * self.sh.mi_cols + pos.c + w4 - 1).4
+                    } else {
+                        0
+                    },
+                ]
+                .iter()
+                .filter(|&&m| m > 0)
+                .count();
+                ymode_bits += rm.mrl_bits(near_mrl, y.ymode.mrl);
+            }
             if self.sh.segmentation_enabled {
                 let (predicted, sctx) = seg_predict(
                     |r: usize, c: usize| self.lc.mi_at(self.sh, r * self.sh.mi_cols + c).3,
@@ -2467,7 +2536,7 @@ impl<'a> Ctx<'a> {
                 // Lossless blocks are predicted per 4x4 transform, like the decoder does:
                 // each 4x4 gets its own prediction site, and the next one sees this one's
                 // (exact) reconstruction.
-                let ym = if plane == 0 { y.ymode } else { YMode { mode: uvmode, angle: 0 } };
+                let ym = if plane == 0 { y.ymode } else { ym(uvmode, 0) };
                 let mut scratch = self.make_scratch(plane, x, y0, pw, ph, true);
                 let mut flags = self.lc.flags[plane];
                 let mut lv = vec![0i32; pw * ph];
@@ -2674,6 +2743,15 @@ impl<'a> Ctx<'a> {
         } else {
             out.sym(1 + (index - 13) / 16);
             out.literal(4, ((index - 13) % 16) as u32);
+        }
+        // With enable_mrls, a directional luma mode is followed by the mrl_index
+        // symbol and, when it is > 0, the mrl_sec_index flag (we never average the
+        // nearest line, so the flag is 0).
+        if sh.seq.enable_mrls && mode::is_directional(leaf.y.ymode.mode) {
+            out.sym(usize::from(leaf.y.ymode.mrl));
+            if leaf.y.ymode.mrl > 0 {
+                out.sym(0); // mrl_sec_index flag: no
+            }
         }
         // The uv mode symbol; a directional luma mode comes first in its list.
         if leaf.seg == 1 {
@@ -2899,7 +2977,8 @@ impl<'a> Ctx<'a> {
                 mode: ym.mode,
                 angle_delta: ym.angle,
                 luma: plane == 0,
-                mrl_index: 0,
+                // Chroma never uses MRL (the decoder forces mrl_index 0 there).
+                mrl_index: if plane == 0 { ym.mrl } else { 0 },
                 mrl_sec: false,
                 superblock_boundary: (y + dy) & 63 == 0,
                 ibp: false,

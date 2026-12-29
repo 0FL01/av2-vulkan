@@ -53,3 +53,20 @@ Ordered by current plan.
    the unfiltered reconstruction while the decoder loop-filters between superblocks.
    Next lever: model/apply the loop filter in the encoder cross-SB prediction, then
    wider high-qp candidate search under AV2_RD_MODEL=1.
+    wt-enc6 (key qindex + MRL): AVM vmenc --end-usage=q --qp=N --lag-in-frames=0 does
+    NOT code a multi-frame clip's key frame at the qp — with no stats stage
+    kf_boost = DEFAULT_KF_BOOST = 2300, and the key goes through
+    get_kf_active_quality (the kf minq LUTs, kf_low=400/kf_high=5000) plus a
+    0.75 q adjustment for frames up to 352x288; inter frames stay at the qp, and a
+    single-frame clip uses the qp directly (rames_to_key <= 1). Measured on AVM
+    streams: gen512 10f key = 21/55/196/255 at qp 64/100/220/255, noise2f 2f key =
+    11/45/186/245, tex256 1f key = qp. v2_encoder::rate::key_frame_qindex
+    reproduces this exactly (unit test) and av2enc now uses it for the key frame
+    (AV2_KF_QINDEX=0 restores the old qp-for-key streams byte-for-byte). Gate bench
+    (all rows SHA-equal under av2dec and avmdec): gen512 qp220 2388 B/32.96 dB vs old
+    2616 B/31.65 dB, qp255 unchanged (key clamps at 255), qp64/100 spend more bits
+    like AVM does (88771 B/30.93 vs 37142/30.81 at qp64); tex256 unchanged (1f);
+    noise2f qp220 2940 B/11.35 dB vs AVM 4073 B/12.90 dB (old 459 B/10.70).
+    MRL (enable_mrls, av2enc AV2_MRL=1) is implemented and bit-exact but stays
+    default-off: gen512 qp220 drops to 3133 B/27.53 dB (vs 2388/32.96), tex256 gains
+    ~+0.1-0.2 dB for ~+1-30 B, noise2f unchanged.

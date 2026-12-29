@@ -387,6 +387,60 @@ mod tests {
         assert_eq!(count, 1);
     }
 
+    /// The key-frame qindex of `avmenc --end-usage=q --qp=<qp> --lag-in-frames=0`:
+    /// a single frame uses the qp, a multi-frame clip goes through the kf-boost minq
+    /// tables (DEFAULT_KF_BOOST = 2300) with the 0.75 q adjustment below 352x288.
+    /// Values measured on AVM v1.0.0 streams with `dumpheader` (per-frame q=).
+    #[test]
+    fn key_frame_qindex_matches_avm() {
+        // Single frame: the key qindex is the qp itself.
+        for qp in [64, 100, 220, 255] {
+            assert_eq!(rate::key_frame_qindex(qp, 256, 256, 1), qp);
+        }
+        // gen512 512x512 10f (measured: key then 9 inters at the qp).
+        assert_eq!(rate::key_frame_qindex(64, 512, 512, 10), 21);
+        assert_eq!(rate::key_frame_qindex(100, 512, 512, 10), 55);
+        assert_eq!(rate::key_frame_qindex(220, 512, 512, 10), 196);
+        assert_eq!(rate::key_frame_qindex(255, 512, 512, 10), 255);
+        // noise2f 128x128 2f: small format, so the extra 0.75 q adjustment applies.
+        assert_eq!(rate::key_frame_qindex(64, 128, 128, 2), 11);
+        assert_eq!(rate::key_frame_qindex(100, 128, 128, 2), 45);
+        assert_eq!(rate::key_frame_qindex(220, 128, 128, 2), 186);
+        assert_eq!(rate::key_frame_qindex(255, 128, 128, 2), 245);
+        // The boost only lowers the qindex, and it stays in range.
+        for qp in 0..=255 {
+            let q = rate::key_frame_qindex(qp, 512, 512, 10);
+            assert!((0..=qp).contains(&q), "qp {qp} -> {q}");
+            let q = rate::key_frame_qindex(qp, 128, 128, 2);
+            assert!((0..=qp).contains(&q), "qp {qp} -> {q}");
+        }
+    }
+
+    /// A key frame coded with `enable_mrls` (MRL reference lines, AV2_MRL=1) must
+    /// round-trip through the CPU decoder.
+    #[test]
+    fn mrl_frame_round_trips() {
+        use av2_bitstream::ObuIter;
+        let (w, h) = (128, 128);
+        let (y, u, v) = gradient(w, h);
+        let frame = intra::Frame { y: &y, u: &u, v: &v, width: w, height: h };
+        let mut seq = SequenceHeader::simple((w as u32, h as u32), 8, ChromaFormat::Yuv420);
+        seq.enable_mrls = true;
+        let header = key_header(&seq, w as u32, h as u32, 100, 0);
+        let chooser = intra::frame_chooser(&frame, &seq, &header).unwrap();
+        let payload = encode_frame(&seq, &header, chooser).unwrap();
+        let mut stream = write_obu(ObuType::SequenceHeader, &seq.write().unwrap());
+        stream.extend(write_obu(ObuType::ClosedLoopKey, &payload));
+        let mut decoder = av2_decoder::Decoder::default();
+        let mut count = 0;
+        for obu in ObuIter::new(&stream) {
+            for _frame in decoder.decode(&obu.unwrap()).unwrap() {
+                count += 1;
+            }
+        }
+        assert_eq!(count, 1);
+    }
+
     /// The GPU forward transform must produce the same stream as the CPU one.
     /// Skipped when there is no Vulkan device.
     #[test]

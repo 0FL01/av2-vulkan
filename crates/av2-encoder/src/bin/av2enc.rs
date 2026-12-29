@@ -45,11 +45,14 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     // decodes its own stream, so inter prediction matches the decoder's reference.
     let mut decoder = av2_decoder::Decoder::default();
     let mut prev: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
-    let seq = av2_bitstream::SequenceHeader::simple(
+    let mut seq = av2_bitstream::SequenceHeader::simple(
         (width as u32, height as u32),
         8,
         av2_bitstream::ChromaFormat::Yuv420,
     );
+    // AV2_MRL=1 enables multi-reference-line intra prediction (the sequence header's
+    // enable_mrls; the default keeps it off, byte-identical streams).
+    seq.enable_mrls = std::env::var_os("AV2_MRL").is_some_and(|v| v != "0");
     let seq_obu = av2_bitstream::write_obu(av2_bitstream::ObuType::SequenceHeader, &seq.write()?);
     for obu in av2_bitstream::ObuIter::new(&seq_obu) {
         decoder.decode(&obu?)?;
@@ -73,8 +76,11 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         };
         let frame = av2_encoder::intra::Frame { y: &y, u: &u, v: &v, width, height };
         let (obu_type, payload) = if i == 0 {
-            // The first frame is a key frame with mode/partition/transform search.
-            let header = av2_encoder::key_header(&seq, width as u32, height as u32, qp, 0);
+            // The first frame is a key frame with mode/partition/transform search. Like
+            // AVM's `avmenc --end-usage=q --qp=<qp>`, a multi-frame clip codes the key at
+            // the kf-boosted qindex (lower than the qp); the inter frames below use the qp.
+            let key_q = av2_encoder::rate::key_frame_qindex(qp, width as u32, height as u32, count);
+            let header = av2_encoder::key_header(&seq, width as u32, height as u32, key_q, 0);
             let payload = match &mut forward {
                 Some(pass) => av2_encoder::encode_frame_on_gpu(&seq, &header, &frame, pass)?,
                 None => av2_encoder::encode_frame(
