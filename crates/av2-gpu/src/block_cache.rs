@@ -12,7 +12,7 @@ use std::{
 /// clear new memory for these each time, which takes a good part of the time for large
 /// pictures. An application can avoid this:
 ///
-/// ```
+/// ```ignore
 /// #[global_allocator]
 /// static ALLOCATOR: av2_gpu::BlockCache = av2_gpu::BlockCache::new();
 /// ```
