@@ -2,7 +2,10 @@
 //!
 //! Section numbers in comments refer to that document. Input is untrusted:
 //! every read is bounds checked and malformed data returns an [`Error`].
-#![forbid(unsafe_code)]
+//!
+//! The crate has no `unsafe` code except for the SSE2 instructions of the symbol decoder
+//! on x86-64, which every processor of that architecture provides.
+#![deny(unsafe_code)]
 
 mod bits;
 mod block;
@@ -25,16 +28,16 @@ pub mod tables;
 mod tile;
 mod tile_data;
 
-pub use bits::{leb128, BitReader};
+pub use bits::{BitReader, leb128};
 pub use block::*;
 pub use cdfs::Cdfs;
-pub use encode::{encode_tile, mv_answers, Encode, MvAnswer, TileEncoder};
+pub use encode::{Encode, MvAnswer, TileEncoder, encode_tile, mv_answers};
 pub use film_grain::{ChromaMix, FilmGrain, GrainModel, GrainPoints};
 pub use frame::*;
 pub use header_writer::{write_obu, write_tiles};
 pub use inter_header::*;
 pub use motion::*;
-pub use obu::{Obu, ObuHeader, ObuIter, ObuType, GLOBAL_XLAYER_ID};
+pub use obu::{GLOBAL_XLAYER_ID, Obu, ObuHeader, ObuIter, ObuType};
 pub use sequence::{
     ChromaFormat, DrlReorder, OpflRefine, SegmentationParams, SequenceHeader, SuperblockSize,
 };

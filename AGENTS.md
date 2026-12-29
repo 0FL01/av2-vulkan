@@ -7,8 +7,9 @@ bit-exactness with the AVM v1.0.0 reference decoder on the test streams. See
 
 ## Layout
 
-- `crates/av2-bitstream` — OBU/header/tile parsing, no unsafe. Feature `trace` prints every
-  symbol (for diffing against a traced AVM).
+- `crates/av2-bitstream` — OBU/header/tile parsing. The only unsafe code is the SSE2 symbol
+  decoder on x86-64 (`symbol.rs`). Feature `trace` prints every symbol (for diffing against
+  a traced AVM). The x86-64 targets build for x86-64-v3 (`.cargo/config.toml`).
 - `crates/av2-dsp` — scalar kernels that follow the spec literally. This is the model the
   shaders are tested against.
 - `crates/av2-decoder` — CPU decoder, written for clarity; it is the model the GPU decoder

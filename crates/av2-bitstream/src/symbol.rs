@@ -101,8 +101,9 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// Like the other code in [`SymbolDecoder::symbol`], but without branches that depend
-    /// on the symbol: every lane is computed the same way in plain loops, so that the
-    /// compiler can use SIMD instructions for them.
+    /// on the symbol: every lane is computed the same way, so that the compiler can use
+    /// SIMD instructions for them.
+    #[cfg(not(target_arch = "x86_64"))]
     #[inline]
     fn symbol_in_lanes<const LEN: usize>(&mut self, cdf: &mut [u16; LEN]) -> usize {
         let n = LEN - 1;
@@ -141,6 +142,65 @@ impl<'a> SymbolDecoder<'a> {
         }
         let previous = if symbol > 0 { start[symbol - 1].into() } else { self.range };
         self.narrow(previous, start[symbol].into());
+        symbol
+    }
+
+    /// The same on x86-64, with SSE2 instructions: the compiler vectorizes the lanes of
+    /// the larger alphabets on its own, but not those of the four-symbol alphabets, which
+    /// are the most frequent, because they have three live lanes only.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn symbol_in_lanes<const LEN: usize>(&mut self, cdf: &mut [u16; LEN]) -> usize {
+        use sse::Lanes;
+        let n = LEN - 1;
+        let value = (self.window >> 48) as u16;
+        let range = Lanes::splat((self.range & 0xff00) as u16);
+        // The lanes are the probabilities of the symbols and the rate slot, which is
+        // masked out; the lanes beyond the alphabet stay zero.
+        let p = Lanes::of_cdf(cdf);
+        let increments = Lanes::load(&INCREMENTS[n - 2]);
+        let used = Lanes::load(&USED[n - 1]);
+        let rest = Lanes::splat(32768).wrapping_sub(p);
+        // ((32768 - p) >> 7 << 4 + increment) << 1, zero in the lanes that are not
+        // probabilities: they then never start above the value.
+        let scaled = rest
+            .shift_right::<7>()
+            .shift_left::<5>()
+            .wrapping_add(increments.shift_left::<1>())
+            .and(used);
+        // Where the range of each symbol starts, without the final shift by 3:
+        // ((range >> 8) * scaled >> 8). A lane starts above the value when this is
+        // above the value shifted right by 3, since the start is at most 15 bits.
+        let start = range.multiply_high(scaled);
+        let above = start.unsigned_greater_than(Lanes::splat(value >> 3));
+        let symbol = above.count();
+        if self.update_cdfs {
+            let uses = cdf[n];
+            let interval = usize::from(uses > 15) + usize::from(uses > 31);
+            // The rate slot cdf[n - 1] is never adapted, so it stays below the table.
+            debug_assert!(usize::from(cdf[n - 1]) < PARA_ADJUSTMENT_LIST.len());
+            let adjustment = PARA_ADJUSTMENT_LIST[usize::from(cdf[n - 1])][interval];
+            let rate = (3 + interval as i32 + n.ilog2().min(2) as i32 + i32::from(adjustment)) & 15;
+            // A shift right by `rate` is a multiplication whose high half is taken.
+            let (less, more) = if rate == 0 {
+                (p, rest)
+            } else {
+                let factor = Lanes::splat(1u16 << (16 - rate));
+                (p.multiply_high(factor), rest.multiply_high(factor))
+            };
+            let change = more.and_not(above).wrapping_sub(less.and(above));
+            p.wrapping_add(change.and(used)).store_prefix(cdf);
+            cdf[n] = uses + u16::from(uses < 32);
+        }
+        // The symbol is the first lane that does not start above the value, and the one
+        // before it the last that does; each mask keeps one lane, whose value is the
+        // or of the lanes.
+        let below = above.not();
+        let current = start.and(below.and(above.lane_before())).or_reduce();
+        let previous = start.and(above.and(below.lane_after())).or_reduce();
+        // The first symbol takes the whole range before it.
+        let previous = if symbol == 0 { self.range } else { previous << 3 };
+        self.narrow(previous, current << 3);
         symbol
     }
 }
@@ -249,3 +309,178 @@ static INCREMENTS: [[u16; 8]; 7] = {
     }
     increments
 };
+
+/// Eight 16-bit lanes in one SSE2 register, for the symbol decoder on x86-64.
+///
+/// This is the only `unsafe` code of the crate. Every intrinsic needs SSE2, which is part
+/// of the x86-64 baseline, so there is nothing to detect at run time.
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[allow(clippy::missing_safety_doc)]
+mod sse {
+    use core::arch::x86_64::*;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Lanes(__m128i);
+
+    impl Lanes {
+        #[inline(always)]
+        pub(super) fn splat(value: u16) -> Self {
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            Self(unsafe { _mm_set1_epi16(value as i16) })
+        }
+
+        /// Eight values of a table.
+        #[inline(always)]
+        pub(super) fn load(values: &[u16; 8]) -> Self {
+            // SAFETY: SSE2 is part of the x86-64 baseline; `values` has eight elements.
+            Self(unsafe { _mm_loadu_si128(values.as_ptr().cast()) })
+        }
+
+        /// The first `LEN - 1` values of a CDF in the low lanes, the others zero: the
+        /// probabilities of the symbols and the rate slot. Nothing beyond the CDF is read.
+        #[inline(always)]
+        pub(super) fn of_cdf<const LEN: usize>(cdf: &[u16; LEN]) -> Self {
+            debug_assert!(LEN >= 5);
+            // SAFETY: SSE2 is part of the x86-64 baseline. The loads read at most LEN
+            // values: eight with `load` for LEN 9, and four with `loadl` otherwise, then
+            // single values.
+            unsafe {
+                let vector = match LEN {
+                    9 => _mm_loadu_si128(cdf.as_ptr().cast()),
+                    _ => {
+                        let mut vector = _mm_loadl_epi64(cdf.as_ptr().cast());
+                        if LEN >= 6 {
+                            vector = _mm_insert_epi16(vector, cdf[4] as i32, 4);
+                        }
+                        if LEN >= 7 {
+                            vector = _mm_insert_epi16(vector, cdf[5] as i32, 5);
+                        }
+                        if LEN >= 8 {
+                            vector = _mm_insert_epi16(vector, cdf[6] as i32, 6);
+                        }
+                        vector
+                    }
+                };
+                Self(vector)
+            }
+        }
+
+        #[inline(always)]
+        pub(super) fn wrapping_sub(self, other: Self) -> Self {
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            Self(unsafe { _mm_sub_epi16(self.0, other.0) })
+        }
+
+        #[inline(always)]
+        pub(super) fn wrapping_add(self, other: Self) -> Self {
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            Self(unsafe { _mm_add_epi16(self.0, other.0) })
+        }
+
+        #[inline(always)]
+        pub(super) fn and(self, other: Self) -> Self {
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            Self(unsafe { _mm_and_si128(self.0, other.0) })
+        }
+
+        /// The lanes of `self` where `mask` is all ones.
+        #[inline(always)]
+        pub(super) fn and_not(self, mask: Self) -> Self {
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            Self(unsafe { _mm_andnot_si128(mask.0, self.0) })
+        }
+
+        #[inline(always)]
+        pub(super) fn shift_right<const BITS: i32>(self) -> Self {
+            // SAFETY: SSE2 is part of the x86-64 baseline; the count is below 16.
+            Self(unsafe { _mm_srli_epi16(self.0, BITS) })
+        }
+
+        #[inline(always)]
+        pub(super) fn shift_left<const BITS: i32>(self) -> Self {
+            // SAFETY: SSE2 is part of the x86-64 baseline; the count is below 16.
+            Self(unsafe { _mm_slli_epi16(self.0, BITS) })
+        }
+
+        /// The high 16 bits of the products of the lanes.
+        #[inline(always)]
+        pub(super) fn multiply_high(self, other: Self) -> Self {
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            Self(unsafe { _mm_mulhi_epu16(self.0, other.0) })
+        }
+
+        /// All ones in the lanes that are greater than the lanes of `other`, as unsigned
+        /// values. The comparison instruction is signed, so both are biased first.
+        #[inline(always)]
+        pub(super) fn unsigned_greater_than(self, other: Self) -> Self {
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            unsafe {
+                let bias = _mm_set1_epi16(i16::MIN);
+                Self(_mm_cmpgt_epi16(_mm_xor_si128(self.0, bias), _mm_xor_si128(other.0, bias)))
+            }
+        }
+
+        /// All ones in the lanes that are all zeros.
+        #[inline(always)]
+        pub(super) fn not(self) -> Self {
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            Self(unsafe { _mm_xor_si128(self.0, _mm_set1_epi16(-1)) })
+        }
+
+        /// The mask shifted away from lane 0 by one lane, with lane 0 set: lane i then
+        /// tells whether the lane before i is set.
+        #[inline(always)]
+        pub(super) fn lane_before(self) -> Self {
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            unsafe {
+                let shifted = _mm_slli_si128(self.0, 2);
+                Self(_mm_or_si128(shifted, _mm_set_epi32(0, 0, 0, 0xffff)))
+            }
+        }
+
+        /// The mask shifted toward lane 0 by one lane, with lane 7 cleared: lane i then
+        /// tells whether the lane after i is set.
+        #[inline(always)]
+        pub(super) fn lane_after(self) -> Self {
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            Self(unsafe { _mm_srli_si128(self.0, 2) })
+        }
+
+        /// The or of all lanes, for a vector with at most one lane that is not zero.
+        #[inline(always)]
+        pub(super) fn or_reduce(self) -> u32 {
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            unsafe {
+                let halves = _mm_or_si128(self.0, _mm_unpackhi_epi64(self.0, self.0));
+                let pairs = _mm_or_si128(halves, _mm_srli_epi64(halves, 32));
+                let v = _mm_or_si128(pairs, _mm_srli_epi64(pairs, 16));
+                (_mm_cvtsi128_si32(v) & 0xffff) as u32
+            }
+        }
+
+        /// How many of the eight lanes are all ones.
+        #[inline(always)]
+        pub(super) fn count(self) -> usize {
+            // SAFETY: SSE2 is part of the x86-64 baseline.
+            unsafe {
+                let bytes = _mm_packs_epi16(self.0, _mm_setzero_si128());
+                (_mm_movemask_epi8(bytes) as u8).count_ones() as usize
+            }
+        }
+
+        /// Writes the first `LEN - 2` lanes, the probabilities, back to the CDF.
+        #[inline(always)]
+        pub(super) fn store_prefix<const LEN: usize>(self, cdf: &mut [u16; LEN]) {
+            cdf[..LEN - 2].copy_from_slice(&self.into_array()[..LEN - 2]);
+        }
+
+        #[inline(always)]
+        pub(super) fn into_array(self) -> [u16; 8] {
+            let mut lanes = [0u16; 8];
+            // SAFETY: SSE2 is part of the x86-64 baseline; `lanes` has eight elements.
+            unsafe { _mm_storeu_si128(lanes.as_mut_ptr().cast(), self.0) };
+            lanes
+        }
+    }
+}

@@ -25,7 +25,8 @@ scaled references, and all prediction tools for inter blocks.
 
 ## Layout
 
-- `crates/av2-bitstream`: parses headers and tile data. No unsafe code.
+- `crates/av2-bitstream`: parses headers and tile data. No unsafe code except for the
+  SSE2 instructions of its symbol decoder on x86-64, where SSE2 is part of the baseline.
 - `crates/av2-dsp`: scalar kernels that follow the specification literally. They
   are the model that the shaders are tested against.
 - `crates/av2-decoder`: the CPU decoder, which is the model for the GPU decoder.
@@ -45,6 +46,11 @@ scaled references, and all prediction tools for inter blocks.
 Needs Rust 1.95+ (`rust-version` in `Cargo.toml`; Cargo refuses older toolchains) and,
 for the GPU tests, a Vulkan 1.3 driver. A software driver such as
 lavapipe (`mesa-vulkan-drivers`) is enough to check correctness.
+
+The x86-64 targets are built for x86-64-v3 (`.cargo/config.toml`): the binaries need
+AVX2, BMI and FMA, which every x86-64 processor since about 2013 (Intel) or 2017 (AMD)
+has, and the parser and the DSP kernels are noticeably faster with them. A `RUSTFLAGS`
+environment variable replaces these flags.
 
     cargo test --workspace
 
@@ -168,8 +174,9 @@ tests need a Vulkan 1.3 device; lavapipe is enough for correctness).
 
 **What do I need to run it?**
 
-Rust for the CPU decoder. For the GPU path, any Vulkan 1.3 device; `AV2_GPU=<text>`
-picks the device whose name contains `<text>`.
+Rust for the CPU decoder, and on x86-64 a processor with AVX2 (see "Build and test").
+For the GPU path, any Vulkan 1.3 device; `AV2_GPU=<text>` picks the device whose name
+contains `<text>`.
 
 **How does it compare to dav2d?**
 
