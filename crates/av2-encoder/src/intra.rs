@@ -4,10 +4,13 @@
 //! to 16x16, plus HORZ/VERT with AV2_RECT_PART=1), a searched intra mode per block, a
 //! searched luma tx partition (the max tx, the 4-way square split at 32x32 and up, and
 //! with AV2_TX_PART the rect HORZ/VERT splits and splits at 16x16), quantized
-//! residuals. Frame width and height must be multiples of 64.
+//! residuals. The RDO compares distortion plus lambda times CDF-estimated bits (see
+//! [`crate::rate`]); AV2_RD_MODEL=0 restores fixed per-symbol costs. Frame width and
+//! height must be multiples of 64.
 //!
 //! The chooser drives the tile parser of av2-bitstream: it holds one answer per symbol
 //! or bit, in the order the parser asks for them.
+use crate::rate::{model_on, PartKind, RateModel};
 use av2_bitstream::{FrameHeader, Result, SequenceHeader, Symbols};
 use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
 use av2_dsp::plane::Plane;
@@ -421,6 +424,7 @@ fn plane_of(data: &[u8], width: usize, height: usize) -> Plane {
 /// NEARMV when it is zero), and either skip or coded residuals, whichever reconstructs
 /// better.
 pub fn inter_chooser_me(
+    seq: &SequenceHeader,
     width: usize,
     height: usize,
     cur: &Frame,
@@ -465,6 +469,7 @@ pub fn inter_chooser_me(
         })
     };
     let bit_depth = 8;
+    let rate = RateModel::new(seq, header);
     // The reference planes for subpel prediction, built once per frame.
     let ref_y = plane_of(reference.y, width, height);
     let ref_u = plane_of(reference.u, width / 2, height / 2);
@@ -478,6 +483,7 @@ pub fn inter_chooser_me(
             cur,
             reference,
             header,
+            rate.as_ref(),
             Some(results[i]),
             [0, 0],
             c * 64,
@@ -578,6 +584,7 @@ fn choose_inter_node(
     cur: &Frame,
     reference: &Frame,
     header: &FrameHeader,
+    rate: Option<&RateModel>,
     sb_me: Option<(i32, i32, i32)>,
     parent_mv8: [i32; 2],
     bx: usize,
@@ -589,7 +596,7 @@ fn choose_inter_node(
     ref_v: &Plane,
 ) -> InterNode {
     let leaf = eval_inter_leaf(
-        cur, reference, header, sb_me, parent_mv8, bx, by, w, h, ref_y, ref_u, ref_v,
+        cur, reference, header, rate, sb_me, parent_mv8, bx, by, w, h, ref_y, ref_u, ref_v,
     );
     let mut best = InterNode {
         bx,
@@ -617,29 +624,39 @@ fn choose_inter_node(
         _ => true,
     };
     let split_cost = scaled(SPLIT_COST);
-    if splits && best.error > split_cost {
-        // (kind, kid width, kid height) of every offered split. The 4-way square split
-        // codes two symbols per level, HORZ/VERT one, so with rect partitions the
-        // square split costs twice as much (as in the intra search).
-        let mut options: Vec<(InterPart, usize, usize)> = Vec::new();
-        if w == h && w > min_leaf && w >= 32 {
-            options.push((InterPart::Split, w / 2, h / 2));
+    // (kind, kid width, kid height) of every offered split. The 4-way square split
+    // codes two symbols per level, HORZ/VERT one, so with rect partitions the
+    // square split costs twice as much (as in the intra search).
+    let mut options: Vec<(InterPart, usize, usize)> = Vec::new();
+    if w == h && w > min_leaf && w >= 32 {
+        options.push((InterPart::Split, w / 2, h / 2));
+    }
+    if rect_at(w, h) {
+        if h >= 32 && h / 2 >= min_leaf {
+            options.push((InterPart::Horz, w, h / 2));
         }
-        if rect_at(w, h) {
-            if h >= 32 && h / 2 >= min_leaf {
-                options.push((InterPart::Horz, w, h / 2));
-            }
-            if w >= 32 && w / 2 >= min_leaf {
-                options.push((InterPart::Vert, w / 2, h));
-            }
+        if w >= 32 && w / 2 >= min_leaf {
+            options.push((InterPart::Vert, w / 2, h));
         }
+    }
+    // Only search splits when the leaf can lose: with the rate model, when its RD cost
+    // exceeds the cheapest split's symbol bits times the lambda.
+    let guard = match rate {
+        Some(rm) => options
+            .iter()
+            .map(|(k, _, _)| rm.rd(0, rm.partition_bits(sub_block(w, h), PartKind::from(*k))))
+            .min()
+            .unwrap_or(i64::MAX),
+        None => split_cost,
+    };
+    if splits && !options.is_empty() && best.error > guard {
         // Every option's kids start the MV search from the unsplit leaf's MV.
         let seed_mv = best.leaf.as_ref().unwrap().mv8;
         for &(kind, kw, kh) in &options {
-            let own = if rect.is_some() && kind == InterPart::Split {
-                2 * split_cost
-            } else {
-                split_cost
+            let own = match rate {
+                Some(rm) => rm.rd(0, rm.partition_bits(sub_block(w, h), PartKind::from(kind))),
+                None if rect.is_some() && kind == InterPart::Split => 2 * split_cost,
+                None => split_cost,
             };
             let offsets: &[(usize, usize)] = match kind {
                 InterPart::Split => &[(0, 0), (0, kw), (kh, 0), (kh, kw)],
@@ -654,6 +671,7 @@ fn choose_inter_node(
                     cur,
                     reference,
                     header,
+                    rate,
                     None,
                     seed_mv,
                     bx + dx,
@@ -682,6 +700,7 @@ fn eval_inter_leaf(
     cur: &Frame,
     reference: &Frame,
     header: &FrameHeader,
+    rate: Option<&RateModel>,
     sb_me: Option<(i32, i32, i32)>,
     parent_mv8: [i32; 2],
     bx: usize,
@@ -903,21 +922,92 @@ fn eval_inter_leaf(
             header,
             2,
         );
-    // Skip unless the residuals improve the error by more than their rough bit cost.
+    // Skip unless the residuals improve the RD cost by more than their bit cost: with
+    // the rate model, the estimated bits of the coded coefficients times the lambda;
+    // otherwise the historical rough per-nonzero cost scaled by the qp.
     let nonzero = ly.iter().chain(&lu).chain(&lv).filter(|&&l| l != 0).count() as i64;
     let rate_cost = nonzero * 16384 * i64::from(header.quant.base_q_idx.max(1)) / 100;
-    let mut skip = res_err + scaled(rate_cost) >= skip_err;
-    let mut error = if skip { skip_err } else { res_err };
+    let mut skip;
+    let mut error;
+    match rate {
+        Some(rm) => {
+            // The leaf's symbols: do_split=0, is_inter, skip, [segment], the mode and MV,
+            // then (unless skipped) the tx partition flag and the coefficients.
+            let bsize = sub_block(w, h);
+            let mv_precision = header.inter.as_ref().map_or(4, |i| i.mv_precision);
+            let mvd = [mv8[0] - parent_mv8[0], mv8[1] - parent_mv8[1]];
+            let new_mv = mvd != [0, 0];
+            let mut head = rm.partition_bits(bsize, PartKind::Leaf)
+                + rm.inter_mode_bits(new_mv)
+                + if new_mv { rm.mv_bits(mvd, mv_precision) } else { 0.0 };
+            if header.segmentation.is_some() {
+                // The segment context is approximated (the neighbor segments are not
+                // tracked per mi here); the coded value follows the predicted segment 0.
+                head += rm.seg_bits(0, 0);
+            }
+            let skip_rd = rm.rd(skip_err, head + rm.skip_bits(0, true));
+            let mut res_bits = head + rm.skip_bits(0, false) + rm.tx_part_bits(bsize, None, true);
+            res_bits += rm.coef_bits(0, y_tx, &ly, true, false, true)
+                + rm.coef_bits(1, uv_tx, &lu, true, false, true)
+                + rm.coef_bits(2, uv_tx, &lv, true, false, true);
+            let res_rd = rm.rd(res_err, res_bits);
+            skip = res_rd >= skip_rd;
+            error = if skip { skip_rd } else { res_rd };
+        }
+        None => {
+            skip = res_err + scaled(rate_cost) >= skip_err;
+            error = if skip { skip_err } else { res_err };
+        }
+    }
     // Lossless candidate (segment 1, qindex 0): inter blocks predict as a whole, and
     // lossless inter transforms are 4x4 IDTX — the raw residual as levels, no transform.
-    // It wins when its bit cost is below the chosen candidate's error.
+    // It wins when its RD cost is below the chosen candidate's.
     let mut seg = 0u8;
     if header.segmentation.is_some() {
         let raw_nonzero =
             ry.iter().chain(ru.iter()).chain(rv.iter()).filter(|&&r| r != 0).count() as i64;
         let txs = (w / 4 * h / 4) + 2 * (w / 8 * h / 8);
         let lossless_cost = scaled(raw_nonzero * 2 * SYM + txs as i64 * SYM);
-        if lossless_cost < error {
+        let lossless_rd = match rate {
+            Some(rm) => {
+                let bsize = sub_block(w, h);
+                let mv_precision = header.inter.as_ref().map_or(4, |i| i.mv_precision);
+                let mvd = [mv8[0] - parent_mv8[0], mv8[1] - parent_mv8[1]];
+                let new_mv = mvd != [0, 0];
+                let mut b = rm.partition_bits(bsize, PartKind::Leaf)
+                    + rm.inter_mode_bits(new_mv)
+                    + if new_mv { rm.mv_bits(mvd, mv_precision) } else { 0.0 }
+                    + rm.skip_bits(0, false)
+                    + rm.seg_bits(0, 1)
+                    + rm.lossless_tx_size_bits(bsize);
+                // The raw residual as 4x4 IDTX levels, per transform like the emitter
+                // (the raw residual is over the full plane, not the coded dims of ry).
+                let mut blk = [0i32; 16];
+                for plane in 0..3 {
+                    let (orig, stride, ox, oy, pred) = match plane {
+                        0 => (cur.y, width, bx, by, &pred_y[..]),
+                        1 => (cur.u, width / 2, bx / 2, by / 2, &pred_u[..]),
+                        _ => (cur.v, width / 2, bx / 2, by / 2, &pred_v[..]),
+                    };
+                    let (pw, ph) = if plane == 0 { (w, h) } else { (w / 2, h / 2) };
+                    for ty in 0..ph / 4 {
+                        for tx in 0..pw / 4 {
+                            for j in 0..4 {
+                                for i in 0..4 {
+                                    blk[j * 4 + i] = i32::from(
+                                        orig[(oy + ty * 4 + j) * stride + ox + tx * 4 + i],
+                                    ) - pred[(ty * 4 + j) * pw + tx * 4 + i];
+                                }
+                            }
+                            b += rm.coef_bits(plane, TxSize::TX_4X4, &blk, true, true, true);
+                        }
+                    }
+                }
+                rm.rd(0, b)
+            }
+            None => lossless_cost,
+        };
+        if lossless_rd < error {
             seg = 1;
             skip = false;
             // Raw residuals, row by row over each plane (4x4 transforms, IDTX).
@@ -939,7 +1029,7 @@ fn eval_inter_leaf(
             ly = raw(cur.y, width, bx, by, w, h, &pred_y);
             lu = raw(cur.u, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_u);
             lv = raw(cur.v, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_v);
-            error = lossless_cost;
+            error = lossless_rd;
         }
     }
     InterSb { mv8, skip, seg, ly, lu, lv, error }
@@ -1293,11 +1383,25 @@ const Y_MODES: [YMode; 29] = [
 const UV_MODES: [u8; 5] = [mode::DC, mode::SMOOTH, mode::SMOOTH_V, mode::SMOOTH_H, mode::PAETH];
 
 /// How many luma candidates are fully evaluated per block, after a cheap prediction-only
-/// pass ranks them. More when segmentation is off: at high qp the lossless segment competes
-/// with the quantized candidate, and a better quantized candidate makes lossless fire less
-/// often, which measured worse in PSNR-per-bit — keep the cheaper search there.
+/// pass ranks them (8 with the rate model: more candidates win on the bench clips at
+/// equal or fewer bits, e.g. gen512 qp100 6758 B / 30.85 dB vs 7723 B / 28.69 dB at 5).
+/// AV2_FULL_CANDIDATES / AV2_FULL_CANDIDATES_LOSSY override the two counts; the
+/// LOSSY one applies while segmentation is off (qp < 128).
 const FULL_CANDIDATES: usize = 3;
 const FULL_CANDIDATES_LOSSY: usize = 5;
+
+fn full_candidates(segmentation: bool) -> usize {
+    let (mut a, b) = if segmentation {
+        (FULL_CANDIDATES, "AV2_FULL_CANDIDATES")
+    } else {
+        (FULL_CANDIDATES_LOSSY, "AV2_FULL_CANDIDATES_LOSSY")
+    };
+    // The wider candidate set only pays off with the real rate model.
+    if model_on() {
+        a = 8;
+    }
+    std::env::var(b).ok().and_then(|s| s.parse().ok()).unwrap_or(a)
+}
 
 /// The cost of a SPLIT partition, in squared-error units, so splits only happen when they
 /// really help.
@@ -1337,12 +1441,15 @@ fn inter_rect_level() -> Option<u32> {
     }
 }
 
-/// AV2_RD_SCALE multiplies every per-symbol RD cost (partition splits, tx splits, the
-/// inter skip rate, the lossless threshold). Unset, the scale is 4.0 with the extended
-/// partition/tx search (AV2_TX_PART / AV2_INTER_RECT, on by default) and 1.0 with the
-/// plain search, which is what those costs were calibrated with; larger values make
-/// splits and residuals cost relatively more bits.
+/// AV2_RD_SCALE multiplies every per-symbol RD cost. With the rate model (the default,
+/// see [`crate::rate`]) it multiplies the lambda — unset then it is 1.0, AVM's own
+/// rdmult formula. Without the model (AV2_RD_MODEL=0) it multiplies the legacy fixed
+/// per-symbol costs, where the scale is 4.0 with the extended partition/tx search
+/// (AV2_TX_PART / AV2_INTER_RECT, on by default) and 1.0 with the plain search, which
+/// is what those costs were calibrated with; larger values make splits and residuals
+/// cost relatively more bits.
 fn scaled(cost: i64) -> i64 {
+    // Unused while the rate model is on; there AV2_RD_SCALE multiplies the lambda.
     let default = if tx_part_on() || inter_rect_level().is_some() { 4.0 } else { 1.0 };
     (cost as f64 * env_f64("AV2_RD_SCALE").unwrap_or(default)) as i64
 }
@@ -1490,6 +1597,7 @@ pub fn frame_chooser_with(
         mi_segs: vec![0; mi_rows * mi_cols],
         mi_cols,
         segmentation_enabled: header.segmentation.is_some(),
+        rate: RateModel::new(seq, header),
     };
     // Choose superblocks in wavefront diagonals: the superblocks of diagonal d = r + c
     // only depend on earlier diagonals (above and left), so they run in parallel, each
@@ -1784,9 +1892,34 @@ struct Cand {
     recon: Vec<u16>,
     /// The squared error of the reconstruction, for the search.
     error: i64,
+    /// The estimated bit cost of the candidate's symbols (tx partition and coefficients),
+    /// with the rate model; unused without it.
+    bits: f64,
     /// The decoded flags of the superblock after this block's transforms (SB-local,
     /// in 4x4 units of this plane; chroma uses the top-left 8x8).
     flags: SbFlags,
+}
+
+impl From<Part> for PartKind {
+    fn from(p: Part) -> Self {
+        match p {
+            Part::Leaf => PartKind::Leaf,
+            Part::Horz => PartKind::Horz,
+            Part::Vert => PartKind::Vert,
+            Part::Split => PartKind::Split,
+        }
+    }
+}
+
+impl From<InterPart> for PartKind {
+    fn from(p: InterPart) -> Self {
+        match p {
+            InterPart::Leaf => PartKind::Leaf,
+            InterPart::Horz => PartKind::Horz,
+            InterPart::Vert => PartKind::Vert,
+            InterPart::Split => PartKind::Split,
+        }
+    }
 }
 
 /// Decoded flags of one superblock, in 4x4 units of the plane (luma 16x16, chroma 8x8).
@@ -1864,6 +1997,8 @@ struct Shared<'a> {
     mi_cols: usize,
     /// Whether the frame header enables segmentation (per-block lossless).
     segmentation_enabled: bool,
+    /// The rate model of the frame, or None with AV2_RD_MODEL=0 (legacy fixed costs).
+    rate: Option<RateModel>,
 }
 
 /// The superblock-local state of one worker: its own reconstruction patch (the SB's
@@ -2006,80 +2141,97 @@ impl<'a> Ctx<'a> {
         pos: Pos,
     ) -> std::result::Result<Node, Box<dyn std::error::Error + Send + Sync>> {
         let leaf = self.eval_leaf(pos)?;
-        let error = leaf.y.error + leaf.u.error + leaf.v.error;
+        let error = match &self.sh.rate {
+            // With the rate model the leaf's error is its RD cost: distortion plus
+            // lambda times the estimated bits of all its symbols.
+            Some(rm) => rm.rd(
+                leaf.y.error + leaf.u.error + leaf.v.error,
+                leaf.y.bits + leaf.u.bits + leaf.v.bits,
+            ),
+            None => leaf.y.error + leaf.u.error + leaf.v.error,
+        };
         let mut best = Node { pos, kind: Part::Leaf, leaf: Some(leaf), kids: Vec::new(), error };
         // Splits are tried down to 16x16 leaves. The 4-way square split is always offered;
         // AV2_RECT_PART=1 also offers the 2-way HORZ/VERT splits (sub-blocks keep both
         // dimensions >= 16, so no implied rect types or chroma offsets arise).
         let (w, h) = (pos.size.width(), pos.size.height());
         let split_cost = scaled(SPLIT_COST);
-        if best.error > split_cost {
-            let mut options: Vec<(Part, av2_bitstream::BlockSize)> = Vec::new();
-            if w > 16 && h > 16 {
-                options.push((Part::Split, sub_block(w / 2, h / 2)));
+        let mut options: Vec<(Part, av2_bitstream::BlockSize)> = Vec::new();
+        if w > 16 && h > 16 {
+            options.push((Part::Split, sub_block(w / 2, h / 2)));
+        }
+        let rect_part = env_flag("AV2_RECT_PART");
+        if rect_part {
+            if h >= 32 {
+                options.push((Part::Horz, sub_block(w, h / 2)));
             }
-            let rect_part = env_flag("AV2_RECT_PART");
-            if rect_part {
-                if h >= 32 {
-                    options.push((Part::Horz, sub_block(w, h / 2)));
-                }
-                if w >= 32 {
-                    options.push((Part::Vert, sub_block(w / 2, h)));
-                }
+            if w >= 32 {
+                options.push((Part::Vert, sub_block(w / 2, h)));
             }
-            if !options.is_empty() {
-                // Every option is tried from the same clean pre-node state: a kid's
-                // prediction must see only the blocks the emitted stream will have
-                // before it, never the kids of a sibling option. The winner is then
-                // re-run from that state, so its kids commit for real.
-                let saved = self.save_sb_state(pos);
-                let offsets_of = |kind: Part| -> Vec<(usize, usize)> {
-                    let (h4, w4) = (pos.size.h4(), pos.size.w4());
-                    match kind {
-                        Part::Split => {
-                            vec![(0, 0), (0, w4 / 2), (h4 / 2, 0), (h4 / 2, w4 / 2)]
-                        }
-                        Part::Horz => vec![(0, 0), (h4 / 2, 0)],
-                        Part::Vert => vec![(0, 0), (0, w4 / 2)],
-                        Part::Leaf => unreachable!(),
+        }
+        // Only search splits when the leaf can lose: with the rate model, when its RD
+        // cost exceeds the cheapest split's symbol bits times the lambda.
+        let guard = match &self.sh.rate {
+            Some(rm) => options
+                .iter()
+                .map(|(k, _)| rm.rd(0, rm.partition_bits(pos.size, PartKind::from(*k))))
+                .min()
+                .unwrap_or(i64::MAX),
+            None => split_cost,
+        };
+        if !options.is_empty() && best.error > guard {
+            // Every option is tried from the same clean pre-node state: a kid's
+            // prediction must see only the blocks the emitted stream will have
+            // before it, never the kids of a sibling option. The winner is then
+            // re-run from that state, so its kids commit for real.
+            let saved = self.save_sb_state(pos);
+            let offsets_of = |kind: Part| -> Vec<(usize, usize)> {
+                let (h4, w4) = (pos.size.h4(), pos.size.w4());
+                match kind {
+                    Part::Split => {
+                        vec![(0, 0), (0, w4 / 2), (h4 / 2, 0), (h4 / 2, w4 / 2)]
                     }
-                };
-                let try_option = |this: &mut Self, kind, sub| {
-                    // Symbol cost of the option itself: the 4-way split codes two symbols
-                    // at this node plus one per half, HORZ/VERT two at this node. Without
-                    // AV2_RECT_PART only the split exists and keeps the historical cost.
-                    let own = if rect_part {
-                        match kind {
-                            Part::Split => 2 * split_cost,
-                            _ => split_cost,
-                        }
-                    } else {
-                        split_cost
-                    };
-                    let mut kids = Vec::with_capacity(4);
-                    let mut err = own;
-                    for (dr, dc) in offsets_of(kind) {
-                        let kid = this.choose(Pos { r: pos.r + dr, c: pos.c + dc, size: sub })?;
-                        err += kid.error;
-                        kids.push(kid);
-                    }
-                    Ok::<(Vec<Node>, i64), Box<dyn std::error::Error + Send + Sync>>((kids, err))
-                };
-                let mut winner: Option<(Part, av2_bitstream::BlockSize)> = None;
-                for &(kind, sub) in &options {
-                    self.restore_sb_state(pos, saved.clone());
-                    let (kids, err) = try_option(self, kind, sub)?;
-                    if err < best.error {
-                        best = Node { pos, kind, leaf: None, kids, error: err };
-                        winner = Some((kind, sub));
-                    }
+                    Part::Horz => vec![(0, 0), (h4 / 2, 0)],
+                    Part::Vert => vec![(0, 0), (0, w4 / 2)],
+                    Part::Leaf => unreachable!(),
                 }
-                self.restore_sb_state(pos, saved);
-                if let Some((kind, sub)) = winner {
-                    let (kids, err) = try_option(self, kind, sub)?;
-                    debug_assert_eq!(err, best.error);
+            };
+            let try_option = |this: &mut Self, kind, sub| {
+                // Symbol cost of the option itself: with the rate model, the estimated
+                // bits of the partition symbols this option emits times the lambda.
+                // Otherwise the historical cost: the 4-way split codes two symbols at
+                // this node plus one per half, HORZ/VERT two at this node.
+                let own = match &this.sh.rate {
+                    Some(rm) => rm.rd(0, rm.partition_bits(pos.size, PartKind::from(kind))),
+                    None if rect_part => match kind {
+                        Part::Split => 2 * split_cost,
+                        _ => split_cost,
+                    },
+                    None => split_cost,
+                };
+                let mut kids = Vec::with_capacity(4);
+                let mut err = own;
+                for (dr, dc) in offsets_of(kind) {
+                    let kid = this.choose(Pos { r: pos.r + dr, c: pos.c + dc, size: sub })?;
+                    err += kid.error;
+                    kids.push(kid);
+                }
+                Ok::<(Vec<Node>, i64), Box<dyn std::error::Error + Send + Sync>>((kids, err))
+            };
+            let mut winner: Option<(Part, av2_bitstream::BlockSize)> = None;
+            for &(kind, sub) in &options {
+                self.restore_sb_state(pos, saved.clone());
+                let (kids, err) = try_option(self, kind, sub)?;
+                if err < best.error {
                     best = Node { pos, kind, leaf: None, kids, error: err };
+                    winner = Some((kind, sub));
                 }
+            }
+            self.restore_sb_state(pos, saved);
+            if let Some((kind, sub)) = winner {
+                let (kids, err) = try_option(self, kind, sub)?;
+                debug_assert_eq!(err, best.error);
+                best = Node { pos, kind, leaf: None, kids, error: err };
             }
         }
         if best.kind == Part::Leaf {
@@ -2201,8 +2353,7 @@ impl<'a> Ctx<'a> {
         // square split at 32x32 and up; AV2_TX_PART=1 also the rect splits and 16x16.
         let tx_opts = tx_options(w, h);
         let mut cands: Vec<(YMode, TxPart)> = Vec::new();
-        let full =
-            if self.sh.segmentation_enabled { FULL_CANDIDATES } else { FULL_CANDIDATES_LOSSY };
+        let full = full_candidates(self.sh.segmentation_enabled);
         for &part in &tx_opts {
             for &(_, ym) in ranked.iter().take(full) {
                 cands.push((ym, part));
@@ -2212,20 +2363,24 @@ impl<'a> Ctx<'a> {
             let (ym, part) = cands[i];
             self.full_candidate(pos, 0, ym, part)
         });
+        let rm = self.sh.rate.as_ref();
         let tx_split_cost = scaled(TX_SPLIT_COST);
-        let mut y: Option<Cand> = None;
+        let mut y: Option<(i64, Cand)> = None;
         for (i, result) in results.into_iter().enumerate() {
             let cand = result?;
             let (_, part) = cands[i];
-            // A split costs two extra symbols, so it must really help.
-            let cost = if part == TxPart::None { 0 } else { tx_split_cost };
-            let best_cost =
-                y.as_ref().map_or(0, |b| if b.tx_part == TxPart::None { 0 } else { tx_split_cost });
-            if y.as_ref().is_none_or(|b| cand.error + cost < b.error + best_cost) {
-                y = Some(cand);
+            // A split costs extra symbols, so it must really help: with the rate model
+            // the candidate's cost is its RD cost, distortion plus lambda times the
+            // estimated bits of its symbols; otherwise the historical tx-split cost.
+            let cost = match rm {
+                Some(rm) => rm.rd(cand.error, cand.bits),
+                None => cand.error + if part == TxPart::None { 0 } else { tx_split_cost },
+            };
+            if y.as_ref().is_none_or(|(bc, _)| cost < *bc) {
+                y = Some((cost, cand));
             }
         }
-        let mut y = y.expect("at least one candidate");
+        let (_, mut y) = y.expect("at least one candidate");
         // The chroma mode is shared by U and V of this block.
         let uv_results = par_map(UV_MODES.len(), |i| {
             let uvmode = UV_MODES[i];
@@ -2234,22 +2389,74 @@ impl<'a> Ctx<'a> {
             let v = self.full_candidate(pos, 2, ym, TxPart::None)?;
             Ok::<(Cand, Cand), Box<dyn std::error::Error + Send + Sync>>((u, v))
         });
-        let mut uv: Option<(u8, Cand, Cand)> = None;
+        let mut uv: Option<(u8, i64, Cand, Cand)> = None;
         for (i, result) in uv_results.into_iter().enumerate() {
             let (u, v) = result?;
-            let err = u.error + v.error;
-            if uv.as_ref().is_none_or(|(_, bu, bv)| err < bu.error + bv.error) {
-                uv = Some((UV_MODES[i], u, v));
+            let cost = match rm {
+                Some(rm) => rm.rd(u.error + v.error, u.bits + v.bits),
+                None => u.error + v.error,
+            };
+            if uv.as_ref().is_none_or(|(_, bc, _, _)| cost < *bc) {
+                uv = Some((UV_MODES[i], cost, u, v));
             }
         }
-        let (uvmode, mut u, mut v) = uv.expect("at least one uv candidate");
+        let (uvmode, _, mut u, mut v) = uv.expect("at least one uv candidate");
+        // The bits of the mode and segment symbols, with the rate model: the luma mode
+        // symbols (with the neighbor joints as context), the uv mode symbol and, when
+        // segmentation is on, the segment-id symbol for segment 0 and for segment 1.
+        let mut ymode_bits = 0.0;
+        let mut uv_bits = 0.0;
+        let mut seg0_bits = 0.0;
+        let mut seg1_bits = 0.0;
+        if let Some(rm) = rm {
+            let h4 = pos.size.h4();
+            let w4 = pos.size.w4();
+            let neighbors = [
+                if pos.c > 0 {
+                    self.lc.mi_at(self.sh, (pos.r + h4 - 1) * self.sh.mi_cols + pos.c - 1).0
+                } else {
+                    0
+                },
+                if pos.r > 0 {
+                    self.lc.mi_at(self.sh, (pos.r - 1) * self.sh.mi_cols + pos.c + w4 - 1).0
+                } else {
+                    0
+                },
+            ];
+            let joint = joint_of(y.ymode);
+            let index = av2_bitstream::y_mode_index_of(joint, pos.size, neighbors)
+                .expect("every joint mode has an index");
+            // NON_DIRECTIONAL_MODES is 5: the directional joint modes start there.
+            let n_dir = neighbors.iter().filter(|&&j| j >= 5).count();
+            ymode_bits = rm.y_mode_bits(index, n_dir);
+            let uvi =
+                av2_bitstream::uv_mode_index_of(uvmode, y.ymode.mode).expect("in the uv list");
+            uv_bits = rm.uv_mode_bits(uvi, mode::is_directional(y.ymode.mode));
+            if self.sh.segmentation_enabled {
+                let (predicted, sctx) = seg_predict(
+                    |r: usize, c: usize| self.lc.mi_at(self.sh, r * self.sh.mi_cols + c).3,
+                    pos.r,
+                    pos.c,
+                );
+                seg0_bits = rm.seg_bits(sctx, usize::from(predicted != 0));
+                seg1_bits = rm.seg_bits(sctx, usize::from(predicted == 0));
+            }
+        }
         // Lossless candidate (segment 1, qindex 0): the residual of the chosen
         // prediction, forward-WHT coded per 4x4 transform, with zero reconstruction
-        // error but a bit cost. It wins when the quantized candidate's error exceeds
-        // that cost, in the same error units the split/tx-symbol costs use.
+        // error but a bit cost. It wins when its RD cost is below the quantized
+        // candidate's — with the rate model, lambda times the estimated bits of its
+        // symbols; otherwise the historical cost in the split-cost error units.
         let normal_error = y.error + u.error + v.error;
+        let normal_rd = match rm {
+            Some(rm) => {
+                rm.rd(normal_error, y.bits + u.bits + v.bits + ymode_bits + uv_bits + seg0_bits)
+            }
+            None => normal_error,
+        };
         let mut seg = 0u8;
         let mut lossless_levels = [Vec::new(), Vec::new(), Vec::new()];
+        let mut ll_coef_bits = 0.0;
         {
             let mut nonzero = 0i64;
             for plane in 0..3 {
@@ -2301,6 +2508,12 @@ impl<'a> Ctx<'a> {
                         // Lossless intra/chroma blocks are 4x4 DCT_DCT, which the decoder
                         // inverts with the 4x4 WHT: code the forward WHT of the residual.
                         let fwd = av2_dsp::transform::lossless_forward(&blk);
+                        if let Some(rm) = rm
+                            && self.sh.segmentation_enabled
+                        {
+                            ll_coef_bits +=
+                                rm.coef_bits(plane, TxSize::TX_4X4, &fwd[..], false, true, true);
+                        }
                         for j in 0..4 {
                             for i in 0..4 {
                                 lv[(ty * 4 + j) * pw + tx * 4 + i] = fwd[j * 4 + i];
@@ -2316,7 +2529,11 @@ impl<'a> Ctx<'a> {
             // quantized candidate degenerates to prediction-only (high qp on detailed
             // blocks), where its error exceeds this cost.
             let lossless_cost = scaled(nonzero * 2 * SYM + txs as i64 * SYM);
-            if self.sh.segmentation_enabled && lossless_cost < normal_error {
+            let lossless_rd = match rm {
+                Some(rm) => rm.rd(0, ll_coef_bits + seg1_bits + rm.dpcm_bits()),
+                None => lossless_cost,
+            };
+            if self.sh.segmentation_enabled && lossless_rd < normal_rd {
                 seg = 1;
                 for (plane, cand) in [(0usize, &mut y), (1, &mut u), (2, &mut v)] {
                     let (pw, ph) = if plane == 0 { (w, h) } else { (w / 2, h / 2) };
@@ -2331,8 +2548,20 @@ impl<'a> Ctx<'a> {
                             cand.recon[j * pw + i] = orig[(y0 + j) * stride + x + i] as u16;
                         }
                     }
-                    cand.error = lossless_cost / 3;
+                    cand.error = match rm {
+                        Some(_) => 0,
+                        None => lossless_cost / 3,
+                    };
                 }
+                if let Some(rm) = rm {
+                    // The whole lossless leaf's bits: its coefficients, the modes, the
+                    // segment-1 symbol and the two dpcm flags.
+                    y.bits += ymode_bits + seg1_bits + rm.dpcm_bits() + ll_coef_bits;
+                    u.bits += uv_bits;
+                }
+            } else if rm.is_some() {
+                y.bits += ymode_bits + seg0_bits;
+                u.bits += uv_bits;
             }
         }
         Ok(Leaf { pos, y, uvmode, u, v, seg })
@@ -2591,6 +2820,18 @@ impl<'a> Ctx<'a> {
         let mut levels = Vec::new();
         let mut recon = vec![0u16; w * h];
         let mut error = 0i64;
+        let mut bits = 0.0;
+        if let Some(rm) = self.sh.rate.as_ref()
+            && plane == 0
+        {
+            let sym = match tx_part {
+                TxPart::None => None,
+                TxPart::Split => Some(0),
+                TxPart::Horz => Some(1),
+                TxPart::Vert => Some(2),
+            };
+            bits += rm.tx_part_bits(pos.size, sym, false);
+        }
         for &(ttx, dx, dy) in &txs {
             let (tw, th) = ttx.dims();
             let (px, py) = (x + dx, y + dy);
@@ -2598,6 +2839,9 @@ impl<'a> Ctx<'a> {
             let r = residual_of_tx_at(orig, stride, px, py, ttx, &pred);
             let tquant = Quant::of(self.sh.header, plane, tw, th);
             let l = quantize_levels(&r, tquant, ttx);
+            if let Some(rm) = self.sh.rate.as_ref() {
+                bits += rm.coef_bits(plane, ttx, &l, false, false, txs.len() == 1);
+            }
             // Reconstruct the transform in the scratch tile, as the decoder will,
             // so the next transform's prediction sees it.
             let mut dequant = I32Buf::take(l.len());
@@ -2617,7 +2861,7 @@ impl<'a> Ctx<'a> {
             residual.extend_from_slice(&r);
             levels.extend_from_slice(&l);
         }
-        Ok(Cand { ymode: ym, tx_part, residual, levels, recon, error, flags })
+        Ok(Cand { ymode: ym, tx_part, residual, levels, recon, error, bits, flags })
     }
 
     /// The prediction of one transform block for one mode, exactly as the decoder
@@ -2792,6 +3036,37 @@ fn residual_of_tx_at(
 }
 
 /// The sample origin of a block of a plane: luma at (c*4, r*4), chroma at half that.
+/// The predicted segment id of the block at (`r`, `c`) in 4x4 units and the segment_id
+/// CDF context, from the above/left/above-left segments (get_segment_id()). `seg_at`
+/// reads the segment of the mi at (`r`, `c`).
+fn seg_predict(seg_at: impl Fn(usize, usize) -> u8, r: usize, c: usize) -> (u8, usize) {
+    let at = |r: isize, c: isize| -> Option<u8> {
+        (r >= 0 && c >= 0).then(|| seg_at(r as usize, c as usize))
+    };
+    let (up, left) = (at(r as isize - 1, c as isize), at(r as isize, c as isize - 1));
+    let up_left =
+        if up.is_some() && left.is_some() { at(r as isize - 1, c as isize - 1) } else { None };
+    let predicted = match (up, left) {
+        (None, l) => l.unwrap_or(0),
+        (Some(u), None) => u,
+        (Some(u), Some(l)) => {
+            if up_left == Some(u) {
+                u
+            } else {
+                l
+            }
+        }
+    };
+    let ctx = if up_left.is_none() {
+        0
+    } else if up_left == up && up_left == left {
+        2
+    } else {
+        usize::from(up_left == up || up_left == left || up == left)
+    };
+    (predicted, ctx)
+}
+
 fn sample_origin(pos: Pos, plane: usize) -> (usize, usize) {
     if plane == 0 { (pos.c * 4, pos.r * 4) } else { (pos.c * 2, pos.r * 2) }
 }

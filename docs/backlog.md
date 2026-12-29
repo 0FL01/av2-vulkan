@@ -22,17 +22,23 @@ Ordered by current plan.
 2. **Encoder: reach at least parity with AVM `avmenc` per bit.** PARTIAL: adaptive
    tile CDFs are on by default (25-39% fewer bits, bit-identical decode;
    `AV2_CDF_UPDATE=0` restores the old streams), `AV2_RECT_PART=1` opts into
-   HORZ/VERT partitions in the key-frame search, and the default search now also
-   offers inter HORZ/VERT partitions (`AV2_INTER_RECT`) and the extra luma tx
-   partitions (`AV2_TX_PART`), with the per-symbol RD costs at scale 4
-   (`AV2_RD_SCALE`). On the bench clips that is 91-95% smaller at +2 to +8 dB on
-   gen512 qp220/255 and 76-82% smaller at +1.8 to +5.8 dB on tex256 qp220/255
-   (table in docs/encoder.md); `AV2_TX_PART=0;AV2_INTER_RECT=0;AV2_RD_SCALE=1`
-   reproduces the previous default byte-for-byte. `av2enc` is still a simple RDO
-   and AVM full RDO is stronger per bit (gen512 at AVM qp220: 548 B at 34.3 dB vs
-   our 2616 B at 31.6 dB). Remaining ideas: a real rate model (CDF-estimated bits
-   and a quantizer-derived lambda instead of fixed SSE-per-symbol costs), more
-   intra modes/angles and non-DCT tx types for small blocks, CfL/palette/warp where
-   they win. Quarter-pel MVs (`AV2_MV_PRECISION=5`) measured slightly worse per
-   bit than the half-pel default and stay opt-in. Gate every change on
-   bit-identical streams + AVM SHA-256 equality.
+   HORZ/VERT partitions in the key-frame search, the default search offers inter
+   HORZ/VERT partitions (`AV2_INTER_RECT`) and the extra luma tx partitions
+   (`AV2_TX_PART`), and the RDO now uses a real rate model: bits estimated from the
+   default CDFs (coefficient set by qp, contexts approximated) times a lambda from
+   AVM's own rdmult formula (`rdmult/2048` SSE per bit, qp-scaled) — `AV2_RD_MODEL=0`
+   plus `AV2_FULL_CANDIDATES=3;AV2_FULL_CANDIDATES_LOSSY=5` reproduces the
+   pre-model default byte-for-byte; `AV2_RD_SCALE` multiplies the lambda (default 1.0)
+   or the legacy per-symbol costs. 8 luma candidates are fully evaluated per block
+   (default; `AV2_FULL_CANDIDATES*`). Effects (table in docs/encoder.md): tex256
+   qp64 and noise2f qp220/255 dominate the old default, gen512 qp64 +3.7 dB for
+   2.4x bits; at qp220/255 sizes now match AVM almost exactly (tex256 61 B vs AVM
+   59 B) but PSNR does not — the remaining gap is intra prediction/search depth
+   (prediction-only is ~17 dB on gen512 vs AVM's ~33 dB), not the rate model. AVM
+   full RDO is still stronger per bit (gen512 at AVM qp220: 548 B at 34.3 dB vs our
+   1558 B at 19.4 dB). Remaining ideas: more intra modes/angles (wide angles) and
+   deeper partitions at high qp where they win under the real lambda, non-DCT tx
+   types for small blocks, CfL/palette/warp where they win. Quarter-pel MVs
+   (`AV2_MV_PRECISION=5`) measured slightly worse per bit than the half-pel default
+   and stay opt-in. Gate every change on bit-identical streams + AVM SHA-256
+   equality.

@@ -8,6 +8,7 @@
 use av2_bitstream::*;
 
 pub mod intra;
+pub mod rate;
 
 /// Chooses the most probable symbol for everything.
 #[derive(Default)]
@@ -267,7 +268,8 @@ pub fn encode_inter_frame_me(
     reference: &intra::Frame,
     me: Option<&mut av2_gpu::MotionPass>,
 ) -> std::result::Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let chooser = intra::inter_chooser_me(frame.width, frame.height, frame, reference, header, me)?;
+    let chooser =
+        intra::inter_chooser_me(seq, frame.width, frame.height, frame, reference, header, me)?;
     let (tile, _ends) =
         encode_tile(seq, header, 0, true, TileEncoder::new(!header.disable_cdf_update, chooser))?;
     let mut payload = header.write_inter_frame(seq)?;

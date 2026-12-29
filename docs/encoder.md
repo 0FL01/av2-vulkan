@@ -33,12 +33,43 @@ are inter frames with integer + half-pel motion estimation against the previous
   search (not just the 4-way square split), down to 16-sample leaves. Much stronger at
   high qp (see the table below); it forces the CPU forward transform (the GPU pass
   only handles square transforms). Default off.
-- `AV2_RD_SCALE=<f>` — multiply every per-symbol RD cost (partition/tx splits, the
-  inter skip rate, the lossless threshold) by `<f>`. Default 4.0 with the extended
-  partition/tx search (`AV2_TX_PART` / `AV2_INTER_RECT`, on by default), 1.0 with the
-  plain search; the costs were calibrated at those scales.
+- `AV2_RD_MODEL=0` — disable the rate model (below) and use the legacy fixed
+  per-symbol RD costs again, byte-identical to the pre-model default together with
+  `AV2_FULL_CANDIDATES=3;AV2_FULL_CANDIDATES_LOSSY=5`.
+- `AV2_RD_SCALE=<f>` — multiply the lambda (with the rate model, the default) or every
+  legacy per-symbol RD cost (with `AV2_RD_MODEL=0`). Default 1.0 with the rate model —
+  AVM's own rdmult formula, so no fudge; 4.0 with the extended partition/tx search
+  (`AV2_TX_PART` / `AV2_INTER_RECT`, on by default) and 1.0 with the plain search in
+  the legacy mode, which is what those costs were calibrated with. Larger values make
+  splits and residuals cost relatively more bits.
+- `AV2_FULL_CANDIDATES=<n>` / `AV2_FULL_CANDIDATES_LOSSY=<n>` — how many luma mode
+  candidates are fully evaluated per block after the prediction-only ranking (default
+  8; the LOSSY one applies while segmentation is off, qp < 128).
 
 Frame sizes must be multiples of 64 (the superblock size used).
+
+## The rate model (default)
+
+The RDO compares `distortion + lambda * bits` instead of distortion plus fixed
+per-symbol costs (`crates/av2-encoder/src/rate.rs`):
+
+- **bits** are estimated from the *default CDFs* — the same tables the decoder starts
+  each frame from, with the coefficient set picked by `base_q_idx` exactly like
+  `Cdfs::new` — by walking the same symbols the emitter writes (partition, tx
+  partition, modes, segment, skip, MV, txb_skip/eob/tx type/base/br/sign/high-range)
+  and summing `-log2(p)` of each. Contexts that depend on earlier symbols of the tile
+  (the adapted CDFs, above/left coefficient levels of neighbouring transforms,
+  neighbor sizes and skip flags) are approximated: initial CDFs, zero above/left
+  outside the current transform, fixed neighbor contexts.
+- **lambda** comes from the frame's quantizer, AVM's `av2_compute_rd_mult_based_on_qindex`:
+  `rdmult = round_pow2(q_dc^2 * 84 / 32, 6)`, and since `RDCOST` is
+  `(bits << 9) * rdmult >> 9 + (SSE << 4) << 7`, one bit costs `rdmult / 2048`
+  squared-error units (e.g. ~79 at qp 64, ~635 at qp 100, ~650k at qp 220). The old
+  fixed costs did not depend on the quantizer at all.
+
+Costs stay integers (1/1024 RD units), so the stream is identical at any thread count
+(verified: `AV2_ENC_THREADS=1/3/default` give the same obu hash). `AV2_RD_MODEL=0`
+restores the legacy costs byte-for-byte.
 
 ## How it works
 
@@ -214,3 +245,41 @@ lossless behavior change: with the RD costs scaled, pure noise at qp 220/255 no
 longer wins the lossless segment (459 B / 80 B at 10.7 / 10.8 dB instead of
 58542 B lossless), matching AVM's lossy high-qp behavior (50 B at 10.8 dB);
 blocks that still win stay lossless.
+
+## Parity measurements, rate model (current default)
+
+The default now uses the rate model above (lambda from the quantizer, bits from the
+default CDFs) with 8 fully evaluated luma candidates per block. Every stream decodes
+bit-identically under `av2dec` and AVM's `avmdec` (SHA-256 equal, checked per row).
+"old" is the pre-model default at 16c41f2 (`AV2_RD_MODEL=0;
+AV2_FULL_CANDIDATES=3;AV2_FULL_CANDIDATES_LOSSY=5`, reproducible byte-for-byte);
+"AVM" is `avmenc --qp=<qp> --end-usage=q --cpu-used=8` (its `--qp` *is* the qindex,
+so these rows are directly comparable). Sizes in bytes, PSNR luma in dB, encode time
+in seconds on the shared 12-thread dev PC:
+
+| clip | qp | old size/PSNR | new default size/PSNR (time) | obu SHA-256 (new, 16 hex) | AVM size/PSNR |
+| --- | --- | --- | --- | --- | --- |
+| gen512 | 64 | 37142 / 30.81 | 87944 / 34.49 (9.8 s) | 66b567ee53855c11 | 78717 / 47.91 (1f) |
+| gen512 | 100 | 11842 / 31.45 | 6758 / 30.85 (9.2 s) | eb716b0051a2a24e | 14892 / 37.82 (1f) |
+| gen512 | 220 | 2616 / 31.65 | 1558 / 19.35 (10.1 s) | f55733e31727e119 | 159 / 33.38 (1f); 548 / 34.3 (10f) |
+| gen512 | 255 | 3018 / 26.28 | 1579 / 17.31 (9.8 s) | 5a4f3ccfdcb9a83d | 88 / 29.03 (1f); 273 / 28.4 (10f) |
+| tex256 | 64 | 7903 / 33.03 | 5451 / 33.20 (0.5 s) | 16a2f592727c52e7 | 10779 / 57.21 |
+| tex256 | 100 | 2811 / 32.80 | 1084 / 31.32 (0.8 s) | 461588974f21897e | 4951 / 51.69 |
+| tex256 | 220 | 172 / 25.22 | 61 / 12.08 (0.4 s) | 088162bbced3b112 | 59 / 27.17 |
+| tex256 | 255 | 116 / 24.99 | 53 / 11.74 (0.4 s) | bd3b3ca5cf7fc562 | 47 / 26.23 |
+| noise2f | 64 | 16871 / 12.45 | 36746 / 18.18 (0.3 s) | 22265db554ddc9f5 | 49074 / 49.28 |
+| noise2f | 100 | 11916 / 12.43 | 21536 / 14.14 (0.3 s) | 4941e2fc91697a73 | 36998 / 40.62 |
+| noise2f | 220 | 459 / 10.70 | 73 / 10.76 (0.3 s) | e237b48b607bd1fb | 3101 / 12.48 |
+| noise2f | 255 | 80 / 10.77 | 75 / 10.76 (0.3 s) | e1ce211d26cc8883 | 53 / 10.76 |
+
+Reading: the rate model is a clear win where the search can pay for its bits —
+tex256 qp64 dominates old (5451 B / 33.20 dB vs 7903 B / 33.03), noise2f qp220/255
+dominate (73/75 B at the same 10.76 dB as old's 459/80 B), and gen512 qp64 gains
++3.7 dB for 2.4x bits. At qp 220/255 the model matches AVM's *sizes* almost exactly
+(tex256 61 B vs AVM 59 B) but not its quality, because the remaining gap there is
+intra prediction/search depth (our prediction-only is ~17 dB on gen512 vs AVM's
+~33 dB), not the rate model: with residuals priced at AVM's lambda, coding them
+cannot pay on blocks our modes predict badly. `AV2_RD_SCALE` below 1 recovers some
+of that PSNR at high qp (e.g. tex256 qp220: 90 B / 23.1 dB at 0.05) at the cost of
+bits; the default stays at AVM's own 1.0. Encode time is ~1.3-1.5x the old default
+on 512x512 (the per-candidate bit walks).

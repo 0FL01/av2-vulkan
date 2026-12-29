@@ -1,0 +1,598 @@
+//! A rate model for the encoder's RDO: the actual bit cost of each coded symbol,
+//! estimated from the default CDFs (the tables the decoder starts each frame from,
+//! with the coefficient set picked by `base_q_idx` exactly like `Cdfs::new`), and a
+//! lambda derived from the frame's quantizer — AVM's `av2_compute_rd_mult_based_on_qindex`
+//! (rd.c): `rdmult = round_pow2(q_dc^2 * 84 / 32, 2 * QUANT_TABLE_BITS)`, and the RD cost
+//! is `distortion + (rdmult * bits) >> 6`, so one bit costs `rdmult / 64` squared-error
+//! units. The old fixed per-symbol costs (`SPLIT_COST`/`SYM` scaled by `AV2_RD_SCALE`)
+//! do not depend on the quantizer at all; `AV2_RD_MODEL=0` restores them byte-for-byte.
+//!
+//! With the model on, `AV2_RD_SCALE` multiplies the lambda (default 1.0, AVM's formula).
+//!
+//! The contexts that depend on earlier symbols of the same tile (the adapted CDFs, the
+//! above/left coefficient levels of neighbouring transforms, the neighbor block sizes
+//! and skip flags) are approximated: the model uses the initial CDFs, zero above/left
+//! levels outside the current transform, and fixed neighbor contexts. That is still a
+//! far better estimate than a flat per-symbol cost: it knows which symbols are cheap
+//! (a skip flag when the neighbors skip) and which are expensive (a large coefficient),
+//! and the lambda scales with the quantizer the way the real rate-distortion tradeoff
+//! does.
+use av2_bitstream::tables::cdf::{
+    CoefCdfs, DEFAULT_COEF_CDFS, DEFAULT_MODE_CDFS, DEFAULT_MV_CDFS, ModeCdfs,
+};
+use av2_bitstream::tables::lookup::{
+    SIG_REF_DIFF_OFFSET, SIZE_TO_TX_PART_GROUP_LOOKUP, SIZE_TO_TX_TYPE_GROUP_VERT_AND_HORZ,
+    TX_SIZE_SQR, TX_SIZE_SQR_UP,
+};
+use av2_bitstream::{BlockSize, FrameHeader, SequenceHeader};
+use av2_dsp::scan::{TxClass, scan};
+use av2_dsp::transform::TxSize;
+
+/// `-log2` of the probability of `sym` in a CDF array of `LEN = N + 1` entries (N - 1
+/// cumulative values, the rate and the count), with the decoder's convention:
+/// `P(sym <= s) = (32768 - cdf[s]) / 32768` for `s < N - 1`, so
+/// `P(sym = s) = (cdf[s] - cdf[s - 1]) / 32768` with `cdf[-1] = 0` and `cdf[N - 1] = 32768`.
+pub fn cdf_bits(cdf: &[u16], sym: usize) -> f64 {
+    let n = cdf.len() - 1;
+    let lo = if sym == 0 { 0 } else { u32::from(cdf[sym - 1]) };
+    let hi = if sym + 1 == n { 32768 } else { u32::from(cdf[sym]) };
+    let p = ((hi - lo) as f64 / 32768.0).max(1.0 / 32768.0);
+    -p.log2()
+}
+
+/// PARTITION_SIZE_ADJUST and PARTITION_SIZE_ADJUST_RECT_TYPE of tile_data::partition
+/// (specification tables; the do_split / rect_type context offsets of a block size).
+const PARTITION_SIZE_ADJUST: [u8; 29] =
+    [0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 0, 0, 0];
+const PARTITION_SIZE_ADJUST_RECT_TYPE: [u8; 29] = [
+    0, 0, 0, 0, 1, 2, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 13, 14, 13, 14, 0, 0, 0, 0,
+];
+
+/// A partition decision of one node, as the encoder's trees express it (the 4-way split
+/// is coded as HORZ then VERT inside each half below 128x128).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PartKind {
+    Leaf,
+    Horz,
+    Vert,
+    Split,
+}
+
+/// The rate model of one frame: the bit cost of symbols from the initial CDFs, and the
+/// lambda (squared-error units per bit) from the frame's quantizer.
+pub struct RateModel {
+    /// Distortion units (luma SSE) per bit, times AV2_RD_SCALE.
+    pub lambda: f64,
+    modes: ModeCdfs,
+    coefs: CoefCdfs,
+    mvs: av2_bitstream::tables::cdf::MvCdfs,
+    /// Whether the sequence header allows CfL (an is_cfl symbol before the uv mode).
+    cfl: bool,
+    /// Whether segment ids are coded with an extension flag first.
+    ext_seg: bool,
+}
+
+fn env_f64(name: &str) -> Option<f64> {
+    std::env::var(name).ok().and_then(|s| s.parse().ok())
+}
+
+/// Whether the rate model is on: AV2_RD_MODEL=0 restores the legacy fixed per-symbol
+/// costs (byte-identical streams to the pre-model default).
+pub fn model_on() -> bool {
+    std::env::var_os("AV2_RD_MODEL").is_some_and(|v| v != "0")
+}
+
+impl RateModel {
+    /// Builds the model of `header`, or `None` with `AV2_RD_MODEL=0` (the legacy fixed
+    /// per-symbol costs).
+    pub fn new(seq: &SequenceHeader, header: &FrameHeader) -> Option<Self> {
+        if !model_on() {
+            return None;
+        }
+        let scale = env_f64("AV2_RD_SCALE").unwrap_or(1.0);
+        // AVM's av2_compute_rd_mult_based_on_qindex for 8 bits: the luma DC quantizer q,
+        // rdmult = ROUND_POWER_OF_TWO_64(q^2 * 84 / 32, 6). RDCOST (rd.h) is
+        // (bits << 9) * rdmult >> 9 + (SSE << 4) << 7, so one bit costs rdmult / 2048
+        // squared-error units.
+        let q = header.quant.quantizer(header.qindex(0, None), header.quant.dc_delta[0]);
+        let rdmult = ((i64::from(q) * i64::from(q) * 84 / 32) + 32) & !63;
+        let lambda = (rdmult >> 11).max(1) as f64 * scale;
+        // The coefficient CDF set init_coeff_cdfs() picks by base_q_idx (Cdfs::new).
+        let set = match header.quant.base_q_idx {
+            ..=90 => 0,
+            91..=140 => 1,
+            141..=190 => 2,
+            _ => 3,
+        };
+        Some(Self {
+            lambda,
+            modes: DEFAULT_MODE_CDFS.clone(),
+            coefs: DEFAULT_COEF_CDFS[set].clone(),
+            mvs: DEFAULT_MV_CDFS.clone(),
+            cfl: seq.enable_cfl_intra,
+            ext_seg: seq.enable_ext_seg,
+        })
+    }
+
+    /// The RD cost in 1/1024 units: distortion (SSE) plus lambda * bits. Everything the
+    /// search compares stays an integer, so the stream does not depend on the threads.
+    #[inline]
+    pub fn rd(&self, dist: i64, bits: f64) -> i64 {
+        (dist as f64 * 1024.0 + self.lambda * bits * 1024.0) as i64
+    }
+
+    /// The bits of the partition symbols of one node. The above/left neighbor sizes of
+    /// the `edges` context are approximated as "not smaller" (edges = 0).
+    pub fn partition_bits(&self, size: BlockSize, kind: PartKind) -> f64 {
+        let m = &self.modes;
+        let adjust = usize::from(PARTITION_SIZE_ADJUST[size.index()]) * 4;
+        let adjust_rect = usize::from(PARTITION_SIZE_ADJUST_RECT_TYPE[size.index()]) * 4;
+        let flag = |cdf: &[u16; 3], v: bool| cdf_bits(cdf, usize::from(v));
+        match kind {
+            PartKind::Leaf => flag(&m.do_split[0][adjust], false),
+            PartKind::Horz => {
+                flag(&m.do_split[0][adjust], true) + flag(&m.rect_type[0][adjust_rect], false)
+            }
+            PartKind::Vert => {
+                flag(&m.do_split[0][adjust], true) + flag(&m.rect_type[0][adjust_rect], true)
+            }
+            PartKind::Split => {
+                // do_split + rect_type=HORZ here, then do_split + rect_type=VERT in each
+                // half (the halves are sub-blocks of (w, h/2)).
+                let (w, h) = (size.width(), size.height());
+                let half = block_of(w, h / 2);
+                let h_adjust = usize::from(PARTITION_SIZE_ADJUST[half.index()]) * 4;
+                let h_adjust_rect = usize::from(PARTITION_SIZE_ADJUST_RECT_TYPE[half.index()]) * 4;
+                flag(&m.do_split[0][adjust], true)
+                    + flag(&m.rect_type[0][adjust_rect], false)
+                    + 2.0
+                        * (flag(&m.do_split[0][h_adjust], true)
+                            + flag(&m.rect_type[0][h_adjust_rect], true))
+            }
+        }
+    }
+
+    /// The bits of the luma tx partition symbols of a block: `part_sym` is `None` for one
+    /// max-size transform, else the tx_partition_type symbol (0 = SPLIT, 1 = HORZ,
+    /// 2 = VERT). For every block the search offers, both split directions exist, so the
+    /// parser takes the vert-and-horz group of tx_partition_type.
+    pub fn tx_part_bits(&self, bsize: BlockSize, part_sym: Option<usize>, is_inter: bool) -> f64 {
+        let m = &self.modes;
+        let inter = usize::from(is_inter);
+        let group = usize::from(SIZE_TO_TX_PART_GROUP_LOOKUP[bsize.index()]);
+        let mut bits =
+            cdf_bits(&m.tx_do_partition[0][inter][group], usize::from(part_sym.is_some()));
+        if let Some(sym) = part_sym {
+            let gvh = usize::from(SIZE_TO_TX_TYPE_GROUP_VERT_AND_HORZ[bsize.index()]);
+            bits += cdf_bits(&m.tx_partition_type[0][inter][gvh], sym);
+        }
+        bits
+    }
+
+    /// The bits of the luma mode symbols: `index` is the joint mode index the encoder
+    /// computes with y_mode_index_of, `n_dir` how many neighbor joints are directional.
+    pub fn y_mode_bits(&self, index: usize, n_dir: usize) -> f64 {
+        let m = &self.modes;
+        let ctx = n_dir.min(2);
+        if index <= 12 {
+            let mut bits = cdf_bits(&m.y_mode_set, 0);
+            let s = index.min(7);
+            bits += cdf_bits(&m.y_mode_index[ctx], s);
+            if index > 6 {
+                bits += cdf_bits(&m.y_mode_offset[ctx], index - 7);
+            }
+            bits
+        } else {
+            cdf_bits(&m.y_mode_set, 1 + (index - 13) / 16) + 4.0
+        }
+    }
+
+    /// The bits of the uv mode symbols: `uvi` is uv_mode_index_of's result, `directional`
+    /// whether the luma mode is directional (it heads the uv list).
+    pub fn uv_mode_bits(&self, uvi: usize, directional: bool) -> f64 {
+        let m = &self.modes;
+        let mut bits = 0.0;
+        if self.cfl {
+            bits += cdf_bits(&m.is_cfl[0], 0); // the encoder never codes CfL
+        }
+        let d = usize::from(directional);
+        if uvi <= 6 {
+            bits + cdf_bits(&m.uv_mode_cfl_not_allowed[d], uvi)
+        } else {
+            bits + cdf_bits(&m.uv_mode_cfl_not_allowed[d], 7) + 3.0
+        }
+    }
+
+    /// The bits of the segment-id symbol: `ctx` as get_segment_id computes it from the
+    /// above/left/above-left segments, `diff` the coded difference.
+    pub fn seg_bits(&self, ctx: usize, diff: usize) -> f64 {
+        let m = &self.modes;
+        let mut bits = 0.0;
+        if self.ext_seg {
+            bits += cdf_bits(&m.seg_id_ext_flag[ctx], 0);
+        }
+        bits + cdf_bits(&m.segment_id[ctx], diff)
+    }
+
+    /// The bits of the two dpcm flags a lossless block reads (both coded "no").
+    pub fn dpcm_bits(&self) -> f64 {
+        cdf_bits(&self.modes.use_dpcm_y, 0) + cdf_bits(&self.modes.use_dpcm_uv, 0)
+    }
+
+    /// The bits of the lossless_tx_size flag an inter lossless block reads (TX_4X4).
+    pub fn lossless_tx_size_bits(&self, bsize: BlockSize) -> f64 {
+        let ctx = usize::from(av2_bitstream::tables::lookup::SIZE_GROUP[bsize.index()]);
+        cdf_bits(&self.modes.lossless_tx_size[ctx][1], 0)
+    }
+
+    /// The bits of the skip flag of an inter leaf, `n_skip` neighboring skipped blocks
+    /// (approximated by the caller).
+    pub fn skip_bits(&self, n_skip: usize, skip: bool) -> f64 {
+        cdf_bits(&self.modes.skip[n_skip.min(2)], usize::from(skip))
+    }
+
+    /// The bits of is_inter (all neighbors inter in this encoder, ctx 0), single_mode
+    /// (NEARMV = 0 / NEWMV = 2) and the drl flag.
+    pub fn inter_mode_bits(&self, new_mv: bool) -> f64 {
+        let m = &self.modes;
+        let mode_sym = if new_mv { 2 } else { 0 };
+        cdf_bits(&m.is_inter[0], 1)
+            + cdf_bits(&m.single_mode[0], mode_sym)
+            + cdf_bits(&m.drl_mode[0][usize::from(new_mv)], 0)
+    }
+
+    /// The bits of a motion vector difference, mirroring read_mv() with the default MV
+    /// CDFs (context 0). `mvd` is in 1/8 luma samples, `precision` the coded mv_precision.
+    pub fn mv_bits(&self, mvd: [i32; 2], precision: u8) -> f64 {
+        let c = &self.mvs;
+        let start_lsb = 6 - precision;
+        let sa = (mvd[0].unsigned_abs() >> start_lsb) as usize;
+        let sb = (mvd[1].unsigned_abs() >> start_lsb) as usize;
+        let index = sa + sb;
+        let class = if index < 2 { 0 } else { index.ilog2() as usize };
+        let base = if class == 0 { 0 } else { 1usize << class };
+        let offset = index - base;
+        let n0 = (11 + precision) as usize / 2;
+        let high = class >= n0;
+        let mut bits = cdf_bits(&c.joint_shell_set, usize::from(high));
+        let class_cdf: &[u16] = match (precision, high) {
+            (0, false) => &c.joint_shell0_class0,
+            (0, true) => &c.joint_shell0_class1,
+            (1, false) => &c.joint_shell1_class0,
+            (1, true) => &c.joint_shell1_class1,
+            (3, false) => &c.joint_shell3_class0,
+            (3, true) => &c.joint_shell3_class1,
+            (4, false) => &c.joint_shell4_class0,
+            (4, true) => &c.joint_shell4_class1,
+            (5, false) => &c.joint_shell5_class0,
+            (5, true) => &c.joint_shell5_class1,
+            (6, false) => &c.joint_shell6_class0,
+            _ => &c.joint_shell6_class1,
+        };
+        let class_sym = if class < n0 { class } else { class - n0 };
+        bits += cdf_bits(class_cdf, class_sym);
+        let mut cls = class;
+        if high {
+            cls += (11 + precision as usize) >> 1;
+        }
+        match cls {
+            0 | 1 => bits += cdf_bits(&c.shell_offset_low_class[cls], offset),
+            2 => {
+                // shell_offset_class2 flag, then a truncated unary of raw bits.
+                bits += cdf_bits(&c.shell_offset_class2, usize::from(offset >= 1));
+                if offset >= 1 {
+                    bits += (offset - 1).min(2) as f64;
+                }
+            }
+            _ => {
+                for i in 0..cls {
+                    bits += cdf_bits(&c.shell_offset_other_class[i], (offset >> i) & 1);
+                }
+            }
+        }
+        if index > 0 {
+            let max_pair = index >> 1;
+            let this_pair = if sb <= max_pair { sb } else { index - sb };
+            let coded = this_pair.min(2);
+            let max_bits = max_pair.min(2);
+            for i in 0..max_bits {
+                let v = usize::from(i < coded);
+                bits += cdf_bits(&c.col_mv_greater[i], v);
+                if v == 0 {
+                    break;
+                }
+            }
+            if max_pair > 2 && coded == 2 {
+                // ns(max_pair - 1): w - 1 or w raw bits, w = ilog2(max_pair - 1) + 1.
+                bits += (max_pair - 1).ilog2() as f64 + 1.0;
+            }
+            if !(this_pair == max_pair && index.is_multiple_of(2)) {
+                bits += cdf_bits(&c.col_mv_index[cls.min(3)], usize::from(sb > max_pair));
+            }
+        }
+        // The sign bits of the non-zero components.
+        if mvd[0] != 0 {
+            bits += 1.0;
+        }
+        if mvd[1] != 0 {
+            bits += 1.0;
+        }
+        bits
+    }
+
+    /// The bits of one transform block's coefficients, walking the same symbols
+    /// `tx_answers` writes (txb_skip, eob, the luma tx type, base/br, signs, high range)
+    /// and costing each with the initial coefficient CDFs. The above/left levels outside
+    /// the transform and the cross-block contexts are approximated with zero.
+    /// `block_is_tx`: whether the block is a single transform (the txb_skip context).
+    #[allow(clippy::too_many_arguments)]
+    pub fn coef_bits(
+        &self,
+        plane: usize,
+        size: TxSize,
+        levels: &[i32],
+        is_inter: bool,
+        lossless: bool,
+        block_is_tx: bool,
+    ) -> f64 {
+        let c = &self.coefs;
+        let m = &self.modes;
+        let (tw, th) = size.coded_dims();
+        let scan = scan(tw.ilog2(), th.ilog2(), TxClass::TwoD);
+        let area = tw * th;
+        let eob_cap = if area > 1024 { 1024 } else { area };
+        let eob = scan
+            .iter()
+            .rposition(|&pos| levels[usize::from(pos)] != 0)
+            .map_or(0, |i| i + 1)
+            .min(eob_cap);
+        let sqr = usize::from(TX_SIZE_SQR[size.index()]);
+        let size_ctx = (sqr + usize::from(TX_SIZE_SQR_UP[size.index()]) + 1) >> 1;
+        // txb_skip, with the above/left levels approximated as zero.
+        let mut bits = if plane == 0 {
+            // With the above/left levels approximated as zero, the split context is 1.
+            let ctx = if block_is_tx { 0 } else { 1 };
+            cdf_bits(&c.txb_skip[usize::from(is_inter)][size_ctx][ctx], usize::from(eob == 0))
+        } else if plane == 1 {
+            cdf_bits(&c.txb_skip[usize::from(is_inter)][size_ctx][6], usize::from(eob == 0))
+        } else {
+            // v_txb_skip: no above/left, the chroma block is the transform, no U eob yet.
+            cdf_bits(&c.v_txb_skip[0], usize::from(eob == 0))
+        };
+        if eob == 0 {
+            return bits;
+        }
+        // read_eob(), as tx_answers writes it.
+        let ctx = if plane > 0 { 2 } else { usize::from(is_inter) };
+        let class = if eob == 1 { 1 } else { (eob - 1).ilog2() + 2 } as usize;
+        let eob_cdf: &[u16] = match area.ilog2() {
+            4 => &c.eob_pt_16[ctx],
+            5 => &c.eob_pt_32[ctx],
+            6 => &c.eob_pt_64[ctx],
+            7 => &c.eob_pt_128[ctx],
+            8 => &c.eob_pt_256[ctx],
+            9 => &c.eob_pt_512[ctx],
+            _ => &c.eob_pt_1024[ctx],
+        };
+        if class <= 7 || area.ilog2() <= 7 {
+            bits += cdf_bits(eob_cdf, class - 1);
+        } else {
+            bits += cdf_bits(eob_cdf, 7) + if area == 256 { 1.0 } else { 2.0 };
+        }
+        if class >= 3 {
+            let base = (1usize << (class - 2)) + 1;
+            let rem = eob - base;
+            let extra = rem >> (class - 3);
+            bits += cdf_bits(&c.eob_extra, extra) + (class - 3) as f64;
+        }
+        // The luma tx type, as tx_answers writes it.
+        if plane == 0 {
+            let (w, h) = size.dims();
+            let up = usize::from(TX_SIZE_SQR_UP[size.index()]);
+            if is_inter {
+                if lossless {
+                    bits += cdf_bits(&m.lossless_inter_tx_type, 1); // IDTX at 4x4
+                } else {
+                    let (row, col) = ((eob - 1) / w.min(32), (eob - 1) % w.min(32));
+                    let ictx = match row + col {
+                        0 | 1 => 1,
+                        d if d > w.min(32) + h.min(32) - 4 => 2,
+                        _ => 0,
+                    };
+                    if sqr >= 3 && up >= 3 {
+                        if sqr == 3 && up == 3 {
+                            bits += cdf_bits(&m.inter_tx_type_set3[ictx][sqr], 1);
+                        } // else DCTONLY: no symbol
+                    } else if up == 4 {
+                        bits += cdf_bits(&m.inter_tx_type_long[ictx][sqr], 0);
+                    } else if up == 3 {
+                        bits += cdf_bits(&m.is_long_side_dct[1], 1)
+                            + cdf_bits(&m.inter_tx_type_long[ictx][sqr], 0);
+                    } else if sqr == 2 {
+                        bits += cdf_bits(&m.inter_tx_type_set2[ictx], 0)
+                            + cdf_bits(&m.inter_tx_type_index_set2[ictx], 3);
+                    } else {
+                        bits += cdf_bits(&m.inter_tx_type_set1[ictx][sqr], 0)
+                            + cdf_bits(&m.inter_tx_type_index_set1[ictx], 7);
+                    }
+                }
+            } else if !lossless && eob != 1 {
+                if sqr >= 3 && up >= 3 {
+                    // DCTONLY: no symbol.
+                } else if up >= 4 {
+                    bits += cdf_bits(&m.intra_tx_type_long[sqr], 0);
+                } else if up == 3 {
+                    bits += cdf_bits(&m.is_long_side_dct[0], 1)
+                        + cdf_bits(&m.intra_tx_type_long[sqr], 0);
+                } else {
+                    bits += cdf_bits(&m.intra_tx_type_set1[sqr], 0);
+                }
+            }
+        }
+        // The base/br pass, in reverse scan order, exactly as read_coeffs() walks it
+        // (TCQ and parity hiding are off in this encoder's headers).
+        let w_log2 = tw.ilog2();
+        let offsets = &SIG_REF_DIFF_OFFSET[TxClass::TwoD as usize];
+        let br_offsets = &offsets[..3];
+        const STRIDE: usize = 36;
+        let mut lv = [0u8; STRIDE * STRIDE + 1];
+        let sum = |lv: &[u8; STRIDE * STRIDE + 1],
+                   row: usize,
+                   col: usize,
+                   offs: &[[u8; 2]],
+                   max: u8|
+         -> usize {
+            offs.iter()
+                .map(|o| {
+                    usize::from(
+                        lv[(row + usize::from(o[0])) * STRIDE + col + usize::from(o[1])].min(max),
+                    )
+                })
+                .sum()
+        };
+        let mut found: Vec<(usize, i32, Option<u32>)> = Vec::new(); // (scan index, level, high)
+        for ci in (0..eob).rev() {
+            let pos = usize::from(scan[ci]);
+            let level = levels[pos].unsigned_abs() as usize;
+            let (row, col) = (pos >> w_log2, pos & (tw - 1));
+            let low = TxClass::TwoD.is_low_frequency(row, col, plane);
+            let is_eob_pos = ci == eob - 1;
+            let max_level = if plane == 0 {
+                if low { 8 } else { 6 }
+            } else if low {
+                5
+            } else {
+                6
+            };
+            let base_levels = if low { 4 } else { 2 };
+            let base_max = match (plane, low, is_eob_pos) {
+                (0, true, true) => 4,
+                (0, false, true) => 2,
+                (0, true, false) => 5,
+                (0, false, false) => 3,
+                (_, true, true) => 4,
+                (_, false, true) => 2,
+                (_, true, false) => 5,
+                (_, false, false) => 3,
+            };
+            let br_allowed = !(low && plane > 0);
+            let v = level.min(max_level);
+            let (sym, br): (usize, Option<usize>) = if is_eob_pos {
+                if v <= base_levels {
+                    (v - 1, None)
+                } else if br_allowed {
+                    let s = base_max.min(v - 1);
+                    (s, Some(v - 1 - s))
+                } else {
+                    (v - 1, None)
+                }
+            } else if v <= base_levels {
+                (v, None)
+            } else if br_allowed {
+                (base_levels + 1, Some(v - base_levels - 1))
+            } else {
+                (v, None)
+            };
+            // The base symbol's CDF, as coefs_of_kind() picks it.
+            if is_eob_pos {
+                let ectx = if ci == 0 {
+                    0
+                } else {
+                    1 + usize::from(ci > area / 8) + usize::from(ci > area / 4)
+                };
+                bits += match (plane > 0, low) {
+                    (true, true) => cdf_bits(&c.coeff_base_lf_eob_uv[ectx], sym),
+                    (true, false) => cdf_bits(&c.coeff_base_eob_uv[ectx], sym),
+                    (false, true) => cdf_bits(&c.coeff_base_lf_eob[size_ctx][ectx], sym),
+                    (false, false) => cdf_bits(&c.coeff_base_eob[size_ctx][ectx], sym),
+                };
+            } else {
+                let limit = if low { 5 } else { 3 };
+                let mag = if plane > 0 {
+                    sum(&lv, row, col, br_offsets, limit)
+                } else {
+                    sum(&lv, row, col, offsets, limit)
+                };
+                let ctx = (mag + 1) >> 1;
+                if plane > 0 {
+                    let uctx = ctx.min(3) + if plane == 1 { 0 } else { 4 };
+                    bits += if low {
+                        cdf_bits(&c.coeff_base_lf_uv[uctx], sym)
+                    } else {
+                        cdf_bits(&c.coeff_base_uv[uctx], sym)
+                    };
+                } else if low {
+                    let lctx = match row + col {
+                        _ if ci == 0 => ctx.min(8),
+                        0..2 => ctx.min(6) + 9,
+                        _ => ctx.min(4) + 16,
+                    };
+                    bits += cdf_bits(&c.coeff_base_lf[size_ctx][lctx][0], sym);
+                } else {
+                    let base = match row + col {
+                        ..6 => 0,
+                        6..8 => 5,
+                        _ => 10,
+                    };
+                    bits += cdf_bits(&c.coeff_base[size_ctx][ctx.min(4) + base][0], sym);
+                }
+            }
+            if let Some(br) = br {
+                let mag = ((sum(&lv, row, col, br_offsets, 5) + 1) >> 1).min(6);
+                bits += if plane > 0 {
+                    cdf_bits(&c.coeff_br_uv[mag.min(3)], br)
+                } else if low {
+                    let bctx = if pos == 0 { mag } else { mag + 7 };
+                    cdf_bits(&c.coeff_br_lf[bctx], br)
+                } else {
+                    cdf_bits(&c.coeff_br[mag], br)
+                };
+            }
+            lv[row * STRIDE + col] = v as u8;
+            if level != 0 {
+                let high = (level >= max_level).then_some((level - v) as u32);
+                found.push((ci, levels[pos], high));
+            }
+        }
+        // The sign and high-range pass, over the non-zero coefficients in the same order.
+        let mut average: u32 = 0;
+        for &(ci, level, high) in &found {
+            let pos = usize::from(scan[ci]);
+            let negative = level < 0;
+            if plane == 0 && pos == 0 {
+                // dc_sign, with the edge sign context approximated as "equal" (0).
+                bits += cdf_bits(&c.dc_sign[0][0][0], usize::from(negative));
+            } else {
+                bits += 1.0; // a raw sign bit
+            }
+            if let Some(high) = high {
+                bits += high_range_bits(high, average);
+                average = (high + average) >> 1;
+            }
+        }
+        bits
+    }
+}
+
+/// The Golomb code length of a high-range coefficient part, as write_high_range writes it.
+fn high_range_bits(high: u32, predicted: u32) -> f64 {
+    let m = predicted.max(1).ilog2().clamp(1, 6);
+    let max = (m + 4).min(6);
+    let q = high >> m;
+    if q < max {
+        (q + 1 + m) as f64
+    } else {
+        let r = high - (max << m);
+        let k = m + 1;
+        let l = (r + (1 << k)).ilog2() - k;
+        (max + l + 1 + (l + k)) as f64
+    }
+}
+
+/// The block size with these sample dimensions.
+fn block_of(w: usize, h: usize) -> BlockSize {
+    (0..BlockSize::COUNT as u8)
+        .filter_map(BlockSize::from_index)
+        .find(|s| s.width() == w && s.height() == h)
+        .expect("a block size")
+}
