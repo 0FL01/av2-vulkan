@@ -101,6 +101,10 @@ fn empty_picture() -> Av2Picture {
         transfer_characteristics: 2,
         matrix_coefficients: 2,
         full_range: 0,
+        sar_num: 0,
+        sar_den: 0,
+        time_scale: 0,
+        tick_units: 0,
     }
 }
 
@@ -112,7 +116,7 @@ fn drain(dec: *mut Av2Decoder, out: &mut Vec<u8>) {
             break;
         }
         assert_eq!(r, AV2_OK, "get: {}", err(dec));
-        assert!(pic.width > 0 && pic.height > 0 && (pic.bpc == 8 || pic.bpc == 10));
+        assert!(pic.width > 0 && pic.height > 0 && matches!(pic.bpc, 8 | 10 | 12));
         unsafe {
             raw_bytes(&pic, out);
             av2_picture_unref(&mut pic);
@@ -629,6 +633,10 @@ int main(void) {{
     assert(offsetof(Av2Picture, transfer_characteristics) == {pic_tc});
     assert(offsetof(Av2Picture, matrix_coefficients) == {pic_mc});
     assert(offsetof(Av2Picture, full_range) == {pic_fr});
+    assert(offsetof(Av2Picture, sar_num) == {pic_sar_num});
+    assert(offsetof(Av2Picture, sar_den) == {pic_sar_den});
+    assert(offsetof(Av2Picture, time_scale) == {pic_time_scale});
+    assert(offsetof(Av2Picture, tick_units) == {pic_tick_units});
 
     assert(sizeof(Av2Settings) == {set_size});
     assert(offsetof(Av2Settings, use_gpu) == {set_use_gpu});
@@ -661,6 +669,10 @@ int main(void) {{
         pic_tc = std::mem::offset_of!(Av2Picture, transfer_characteristics),
         pic_mc = std::mem::offset_of!(Av2Picture, matrix_coefficients),
         pic_fr = std::mem::offset_of!(Av2Picture, full_range),
+        pic_sar_num = std::mem::offset_of!(Av2Picture, sar_num),
+        pic_sar_den = std::mem::offset_of!(Av2Picture, sar_den),
+        pic_time_scale = std::mem::offset_of!(Av2Picture, time_scale),
+        pic_tick_units = std::mem::offset_of!(Av2Picture, tick_units),
         set_size = std::mem::size_of::<Av2Settings>(),
         set_use_gpu = std::mem::offset_of!(Av2Settings, use_gpu),
         set_gpu_name = std::mem::offset_of!(Av2Settings, gpu_name),
@@ -692,18 +704,23 @@ int main(void) {{
 
 #[test]
 fn content_interpretation_sets_picture_color() {
-    // OBU_CONTENT_INTERPRETATION: progressive(1), color_desc=1, csp/sar/timing=0, reserved=0,
-    // rice_golomb(k=2) value 2 (BT.2100 PQ: 9, 16, 9) = 0_10, full_range=1, ext=0, trailing=1.
+    // OBU_CONTENT_INTERPRETATION: progressive(1), color_desc=1, csp=0, sar=1, timing=1,
+    // reserved=0, rice_golomb(k=2) value 2 (BT.2100 PQ: 9, 16, 9), full_range=1,
+    // sar_idc=14 (4:3), timing 30000/1001, ext=0, trailing=1.
     let mut b = TestBits::default();
     b.f(2, 1); // scan_type_idc
     b.flag(true); // color_description_present_flag
     b.flag(false); // chroma_sample_position_present_flag
-    b.flag(false); // aspect_ratio_info_present_flag
-    b.flag(false); // timing_info_present_flag
+    b.flag(true); // aspect_ratio_info_present_flag
+    b.flag(true); // timing_info_present_flag
     b.f(2, 0); // reserved
     b.flag(false); // rice2 quotient 0
     b.f(2, 2); // rice2 remainder 2 -> idc = 2 (BT.2100 PQ)
     b.flag(true); // full_range
+    b.f(8, 14); // sar_idc = 14 -> 4:3
+    b.f(32, 1001); // num_units_in_display_tick
+    b.f(32, 30000); // time_scale
+    b.flag(false); // num_ticks_per_elemental_duration absent
     b.flag(false); // extension_present
     b.trailing_bits();
 
@@ -725,8 +742,98 @@ fn content_interpretation_sets_picture_color() {
     assert_eq!(pic.transfer_characteristics, 16);
     assert_eq!(pic.matrix_coefficients, 9);
     assert_eq!(pic.full_range, 1);
+    assert_eq!((pic.sar_num, pic.sar_den), (4, 3));
+    assert_eq!((pic.time_scale, pic.tick_units), (30000, 1001));
     unsafe {
         av2_picture_unref(&mut pic);
         av2_decoder_close(dec);
+    }
+}
+
+fn rewrite_seq_bit_depth_12(stream: &[u8]) -> Vec<u8> {
+    use av2_bitstream::{BitReader, ObuIter, ObuType, write_obu};
+    let mut out = Vec::with_capacity(stream.len() + 2);
+    for obu in ObuIter::new(stream) {
+        let obu = obu.unwrap();
+        if obu.header.obu_type != ObuType::SequenceHeader {
+            out.extend(write_obu(obu.header.obu_type, obu.payload));
+            continue;
+        }
+        let mut r = BitReader::new(obu.payload);
+        let _seq_header_id = r.uvlc().unwrap();
+        let _profile_idc = r.f(5).unwrap();
+        let single = r.flag().unwrap();
+        let level_idx = r.f(5).unwrap();
+        if level_idx > 3 && !single {
+            let _tier = r.flag().unwrap();
+        }
+        let _chroma_idc = r.uvlc().unwrap();
+        let idc_start = r.position();
+        let _old_idc = r.uvlc().unwrap();
+        let idc_end = r.position();
+
+        let mut bits = Vec::new();
+        let mut reader = BitReader::new(obu.payload);
+        for _ in 0..idc_start {
+            bits.push(reader.flag().unwrap());
+        }
+        bits.extend([false, true, true]); // uvlc(2) = 011
+        reader.skip(idc_end - idc_start).unwrap();
+        while reader.remaining() > 0 {
+            bits.push(reader.flag().unwrap());
+        }
+        while bits.last() == Some(&false) {
+            bits.pop();
+        }
+        while !bits.len().is_multiple_of(8) {
+            bits.push(false);
+        }
+        let mut payload = vec![0u8; bits.len() / 8];
+        for (i, b) in bits.into_iter().enumerate() {
+            if b {
+                payload[i / 8] |= 1 << (7 - i % 8);
+            }
+        }
+        out.extend(write_obu(ObuType::SequenceHeader, &payload));
+    }
+    out
+}
+
+#[test]
+fn twelve_bit_and_picture_outlives_decoder() {
+    let data = rewrite_seq_bit_depth_12(&std::fs::read(Path::new(DATA).join("10bit.obu")).unwrap());
+    let dec = open(0).unwrap();
+    let cpu_raw = decode(dec, &data, 4096).unwrap();
+    unsafe { av2_decoder_close(dec) };
+
+    let dec = open(0).unwrap();
+    assert_eq!(unsafe { av2_send_data(dec, data.as_ptr(), data.len()) }, AV2_OK);
+    assert_eq!(unsafe { av2_send_data(dec, ptr::null(), 0) }, AV2_OK);
+    let mut pic = empty_picture();
+    assert_eq!(unsafe { av2_get_picture(dec, &mut pic) }, AV2_OK);
+    assert_eq!(pic.bpc, 12);
+    // Close decoder before unref'ing picture to verify borrowed memory stays valid.
+    unsafe { av2_decoder_close(dec) };
+    let mut bytes = Vec::new();
+    unsafe {
+        raw_bytes(&pic, &mut bytes);
+        av2_picture_unref(&mut pic);
+    }
+    assert_eq!(bytes, cpu_raw);
+
+    if let Ok(gpu_dec) = open(2) {
+        assert_eq!(unsafe { av2_send_data(gpu_dec, data.as_ptr(), data.len()) }, AV2_OK);
+        assert_eq!(unsafe { av2_send_data(gpu_dec, ptr::null(), 0) }, AV2_OK);
+        let mut gpic = empty_picture();
+        assert_eq!(unsafe { av2_get_picture(gpu_dec, &mut gpic) }, AV2_OK);
+        assert_eq!(gpic.bpc, 12);
+        // Close GPU decoder before reading and unref'ing pooled HostPicture.
+        unsafe { av2_decoder_close(gpu_dec) };
+        let mut gbytes = Vec::new();
+        unsafe {
+            raw_bytes(&gpic, &mut gbytes);
+            av2_picture_unref(&mut gpic);
+        }
+        assert_eq!(gbytes, cpu_raw);
     }
 }

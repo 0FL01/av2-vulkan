@@ -148,16 +148,19 @@ cat > "$tmp/ff/avcodec.h" <<'EOF'
 #define AV_CODEC_ID_AV2 999
 #define AV_CODEC_CAP_DELAY 1
 #define AV_CODEC_CAP_DR1 2
+typedef struct AVRational { int num; int den; } AVRational;
 typedef struct AVFrame {
     uint8_t *data[4]; int linesize[4]; int width, height, format; int64_t pts;
     enum AVColorPrimaries color_primaries;
     enum AVColorTransferCharacteristic color_trc;
     enum AVColorSpace colorspace;
     enum AVColorRange color_range;
+    AVRational sample_aspect_ratio;
 } AVFrame;
 typedef struct AVPacket { const uint8_t *data; int size; int64_t pts; } AVPacket;
 typedef struct AVCodecContext {
     void *priv_data; enum AVPixelFormat pix_fmt; int width, height, coded_width, coded_height;
+    AVRational sample_aspect_ratio;
 } AVCodecContext;
 typedef struct AVCodec {
     const char *name; const char *long_name; int type; int id; int capabilities; const AVClass *priv_class;

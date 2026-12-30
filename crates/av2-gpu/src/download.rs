@@ -46,6 +46,7 @@ pub struct HostPicture {
     slot: Option<Slot>,
     pool: Pool,
     layouts: Vec<PlaneLayout>,
+    packed: bool,
     pub width: u32,
     pub height: u32,
     pub bit_depth: u8,
@@ -69,8 +70,19 @@ impl Downloader {
         Self { context: context.clone(), pool: Pool::default() }
     }
 
-    /// Starts to copy a picture. This does not wait for the device.
+    /// Starts to copy a picture, packing 8-bit samples to one byte each. This does not wait
+    /// for the device.
     pub fn start(&self, picture: &Arc<Picture>) -> Result<HostPicture> {
+        self.start_inner(picture, true)
+    }
+
+    /// Starts to copy a picture as raw 16-bit samples (two bytes per sample regardless of bit
+    /// depth), skipping the 8-bit packing compute shader. This does not wait for the device.
+    pub fn start_u16(&self, picture: &Arc<Picture>) -> Result<HostPicture> {
+        self.start_inner(picture, false)
+    }
+
+    fn start_inner(&self, picture: &Arc<Picture>, pack_8bit: bool) -> Result<HostPicture> {
         let context = &self.context;
         let free = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let mut slot = match free {
@@ -98,7 +110,7 @@ impl Downloader {
         slot.submission.reset()?;
         slot.copies.as_mut().map_or(Ok(()), Submission::reset)?;
         let samples = picture.layouts.last().map_or(0, |plane| plane.offset + plane.len);
-        let is_packed = picture.bit_depth <= 8;
+        let is_packed = pack_8bit && picture.bit_depth <= 8;
         // Queues that only copy need whole words. The planes contain pairs of samples.
         let size = (if is_packed { samples } else { samples * 2 }).next_multiple_of(4);
         let bytes = Buffer::reserve(&mut slot.bytes, context, size, MemoryUse::Readback)?.raw;
@@ -138,6 +150,7 @@ impl Downloader {
             slot: Some(slot),
             pool: self.pool.clone(),
             layouts: picture.layouts.clone(),
+            packed: is_packed,
             width: picture.width,
             height: picture.height,
             bit_depth: picture.bit_depth,
@@ -151,7 +164,7 @@ impl HostPicture {
     pub fn planes(&self) -> Result<Vec<HostPlane<'_>>> {
         let slot = self.slot.as_ref().expect("only drop() removes it");
         slot.wait()?;
-        let bytes = if self.bit_depth <= 8 { 1 } else { 2 };
+        let bytes = if self.packed { 1 } else { 2 };
         let count = self.layouts.last().map_or(0, |plane| plane.offset + plane.len) * bytes;
         let all = slot.bytes.as_ref().map_or(Ok(&[][..]), |buffer| buffer.slice(count))?;
         let plane = |layout: &PlaneLayout| {

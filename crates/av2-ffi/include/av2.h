@@ -61,6 +61,10 @@ typedef struct Av2Picture {
     uint8_t transfer_characteristics; /* CICP transfer characteristics (2 = unspecified) */
     uint8_t matrix_coefficients; /* CICP matrix coefficients (2 = unspecified) */
     uint8_t full_range;         /* 1 for full range, 0 for limited/video range */
+    uint32_t sar_num;           /* sample aspect ratio numerator (0 = unspecified) */
+    uint32_t sar_den;           /* sample aspect ratio denominator (0 = unspecified) */
+    uint32_t time_scale;        /* timing clock rate (0 = unspecified) */
+    uint32_t tick_units;        /* display tick units per frame (0 = unspecified) */
 } Av2Picture;
 
 /* Settings for av2_decoder_open(). Pass NULL or initialize with av2_default_settings(). */

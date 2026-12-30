@@ -151,6 +151,11 @@ static int libav2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
             frame->color_trc = (enum AVColorTransferCharacteristic)pic.transfer_characteristics;
             frame->colorspace = (enum AVColorSpace)pic.matrix_coefficients;
             frame->color_range = pic.full_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+            if (pic.sar_num > 0 && pic.sar_den > 0) {
+                AVRational sar = { (int)pic.sar_num, (int)pic.sar_den };
+                frame->sample_aspect_ratio = sar;
+                avctx->sample_aspect_ratio = sar;
+            }
             av2_picture_unref(&pic);
             return 0;
         }

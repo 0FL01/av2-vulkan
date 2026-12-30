@@ -108,6 +108,11 @@ static int UpdateFormat(decoder_t *dec, const Av2Picture *pic)
         default: v->space = COLOR_SPACE_UNDEF; break;
     }
     v->color_range = pic->full_range ? COLOR_RANGE_FULL : COLOR_RANGE_LIMITED;
+    if (pic->sar_num > 0 && pic->sar_den > 0)
+    {
+        v->i_sar_num = pic->sar_num;
+        v->i_sar_den = pic->sar_den;
+    }
     if (!v->i_sar_num || !v->i_sar_den)
     {
         v->i_sar_num = 1;
