@@ -1,7 +1,7 @@
 use crate::{
     Context, Error, FrameTimes, GrainPass, Picture, Result,
     filters::FilterPass,
-    frame::{PreparedFrame, SaveTask, Savers, Slot, Submissions},
+    frame::{PreparedFrame, Savers, Slot, Submissions},
     inter::{InterPass, RefinedMotion},
     predict::PredictPass,
     trace::Trace,
@@ -13,7 +13,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock,
-        mpsc::{Receiver, Sender, SyncSender, channel, sync_channel},
+        mpsc::{Receiver, SyncSender, channel, sync_channel},
     },
     thread::{JoinHandle, ScopedJoinHandle},
     time::{Duration, Instant},
@@ -247,7 +247,7 @@ impl<T> Drop for LineGuard<'_, T> {
 }
 
 impl Workshop {
-    fn run(&self, saver: &Sender<SaveTask>, only_key_frames: bool) {
+    fn run(&self, saver: &Savers, only_key_frames: bool) {
         // The threads for all frames take them in order, see FrameTask::run().
         while let Some(mut job) = self.jobs.next(only_key_frames) {
             match self.decode(&mut job, saver) {
@@ -257,7 +257,7 @@ impl Workshop {
         }
     }
 
-    fn decode(&self, job: &mut Job, saver: &Sender<SaveTask>) -> Result<()> {
+    fn decode(&self, job: &mut Job, saver: &Savers) -> Result<()> {
         let upload_turn = Turn::new(&self.uploads, job);
         let slot_turn = Turn::new(&self.slots, job);
         let task = job.task.take().ok_or(Error::Stopped)?;
@@ -443,11 +443,12 @@ impl Decoder {
         };
         let mut threads =
             vec![spawn("av2 parser", Box::new(parse))?, spawn("av2 output", Box::new(collect))?];
-        let savers = Arc::new(Savers::new(crate::env_usize("AV2_SAVERS", SAVE_THREADS).max(1))?);
+        let savers =
+            Arc::new(Savers::new(context, crate::env_usize("AV2_SAVERS", SAVE_THREADS).max(1))?);
         let key_frame_threads = crate::env_usize("AV2_KEY_FRAME_THREADS", KEY_FRAME_THREADS);
         for i in 0..frame_threads + key_frame_threads {
             let (workshop, savers) = (workshop.clone(), savers.clone());
-            let decode = move || workshop.run(savers.sender(), i >= frame_threads);
+            let decode = move || workshop.run(&savers, i >= frame_threads);
             threads.push(spawn("av2 frames", Box::new(decode))?);
         }
         Ok(Self { input: Some(input), output, threads, times })

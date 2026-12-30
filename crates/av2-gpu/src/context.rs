@@ -425,6 +425,48 @@ impl Context {
         (self.queues.len() > self.shader_queues).then_some(self.shader_queues)
     }
 
+    pub(crate) fn queue_count(&self) -> usize {
+        self.queues.len()
+    }
+
+    pub(crate) fn queue_timeline(&self, queue: usize) -> vk::Semaphore {
+        self.queues[queue].timeline
+    }
+
+    pub(crate) fn timeline_value(&self, queue: usize) -> Result<u64> {
+        let value =
+            unsafe { self.device.get_semaphore_counter_value(self.queues[queue].timeline)? };
+        Ok(value)
+    }
+
+    /// Waits until any of `semaphores` reaches its corresponding value in `values`.
+    pub(crate) fn wait_any(&self, semaphores: &[vk::Semaphore], values: &[u64]) -> Result<()> {
+        let info = vk::SemaphoreWaitInfo::default()
+            .flags(vk::SemaphoreWaitFlags::ANY)
+            .semaphores(semaphores)
+            .values(values);
+        unsafe { self.device.wait_semaphores(&info, u64::MAX)? };
+        Ok(())
+    }
+
+    pub(crate) fn create_timeline_semaphore(&self, initial: u64) -> Result<vk::Semaphore> {
+        let mut kind = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(initial);
+        let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+        Ok(unsafe { self.device.create_semaphore(&info, None)? })
+    }
+
+    pub(crate) fn signal_timeline(&self, semaphore: vk::Semaphore, value: u64) -> Result<()> {
+        let info = vk::SemaphoreSignalInfo::default().semaphore(semaphore).value(value);
+        unsafe { self.device.signal_semaphore(&info)? };
+        Ok(())
+    }
+
+    pub(crate) fn destroy_semaphore(&self, semaphore: vk::Semaphore) {
+        unsafe { self.device.destroy_semaphore(semaphore, None) };
+    }
+
     /// Waits until this submission and all before it on its queue are complete.
     pub(crate) fn wait(&self, point: Point) -> Result<()> {
         let (semaphores, values) = ([self.queues[point.queue].timeline], [point.number]);
@@ -622,8 +664,8 @@ impl Queue {
 /// The end of a submission.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Point {
-    queue: usize,
-    number: u64,
+    pub(crate) queue: usize,
+    pub(crate) number: u64,
 }
 
 /// Command buffers whose memory is used again when they are complete.
@@ -1005,10 +1047,10 @@ pub struct Buffer<T: Copy> {
     memory: vk::DeviceMemory,
     /// For [`Blocks::free`], if the memory is a part of a block
     part: Option<((MemoryKey, u64), (Memory, vk::MemoryPropertyFlags))>,
-    memory_use: MemoryUse,
+    pub(crate) memory_use: MemoryUse,
     coherent: bool,
     data: *mut T,
-    capacity: usize,
+    pub(crate) capacity: usize,
 }
 
 // The mapped memory belongs to the buffer. Writing to it needs a mutable reference.
@@ -1123,9 +1165,15 @@ impl<T: Copy> Buffer<T> {
     /// The first `len` values, which the device or the host must have written and a barrier
     /// made available to the host. The device must not write to them in the meantime.
     pub(crate) fn slice(&self, len: usize) -> Result<&[T]> {
-        assert!(!self.data.is_null() && len <= self.capacity);
+        self.slice_range(0..len)
+    }
+
+    /// A subrange of mapped values, after invalidating non-coherent memory if needed.
+    /// The device must not write to this range in the meantime.
+    pub(crate) fn slice_range(&self, range: Range<usize>) -> Result<&[T]> {
+        assert!(!self.data.is_null() && range.start <= range.end && range.end <= self.capacity);
         self.invalidate()?;
-        Ok(unsafe { std::slice::from_raw_parts(self.data, len) })
+        Ok(unsafe { std::slice::from_raw_parts(self.data.add(range.start), range.len()) })
     }
 
     /// Copies values from element `at` on to `out`. They must have been written by

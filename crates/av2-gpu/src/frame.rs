@@ -2,7 +2,7 @@
 use crate::{
     Buffer, Context, Error, MemoryUse, PlaneLayout, Result,
     bands::{Bands, Progress},
-    context::{ANY_ACCESS, HOST_READ, Point, SHADER_ACCESS, Submission, barrier},
+    context::{ANY_ACCESS, HOST_READ, Point, SHADER_ACCESS, SHADER_WRITE, Submission, barrier},
     filters::{FilterInput, FilterPass, final_rows, result_index},
     inter::{InterInput, InterPass, NeededRows, Reference, RefinedMotion, UsedReferences},
     predict::{PredictInput, PredictPass, PreparedBlocks, SharedBuffers},
@@ -263,7 +263,6 @@ impl Drop for MotionReadyGuard<'_> {
 
 /// Stores the motion vectors of a slice for later frames when the device has refined them.
 pub(crate) struct SaveTask {
-    context: Arc<Context>,
     frame: Arc<CodedFrame>,
     slice: usize,
     motion: Receiver<UnrefinedMotion>,
@@ -279,16 +278,22 @@ pub(crate) struct SaveTask {
 }
 
 impl SaveTask {
-    fn run(self) {
-        let Self { context, frame, slice, motion, submission, refined, time, trace, _guard } = self;
-        let complete = context.wait(submission);
+    fn finish(self, complete: Result<()>) {
+        let Self { frame, slice, motion, refined, time, trace, _guard, .. } = self;
         let start = Instant::now();
         let saved = complete.and_then(|()| {
             let motion = motion.recv().map_err(|_| Error::Stopped)?;
             let positions = motion.positions();
             let first = positions.start;
-            let refined = refined.read(positions)?;
-            Ok(motion.finish(&frame, |index| refined[index - first].map(|mv| mv.map(i32::from))))
+            refined.with_slice(positions, |slice| {
+                motion.finish(&frame, |index| {
+                    slice
+                        .get(index - first)
+                        .copied()
+                        .unwrap_or_default()
+                        .map(|mv| mv.map(i32::from))
+                })
+            })
         });
         *time.lock().unwrap_or_else(|e| e.into_inner()) += start.elapsed();
         // After an error of the device, submitting the next frame fails too.
@@ -447,7 +452,7 @@ struct Submitter<'a, 'd> {
     refined: &'a RefinedMotion,
     saved: &'a Arc<Mutex<Duration>>,
     saves: &'a Arc<SaveTracker>,
-    saver: &'a Sender<SaveTask>,
+    saver: &'a Savers,
     trace: &'a Option<Arc<Trace>>,
     inter: &'a mut Vec<InterPass>,
     references: &'a UsedReferences,
@@ -562,7 +567,7 @@ impl Submitter<'_, '_> {
             let point = self.submission.submit(Context::URGENT_QUEUE, after, |commands| {
                 // They write different samples.
                 inter.iter().for_each(|pass| pass.record(commands, samples));
-                barrier(&context.device, commands, SHADER_ACCESS, HOST_READ);
+                barrier(&context.device, commands, SHADER_WRITE, HOST_READ);
             })?;
             self.points.push((point, range));
             self.save(chunk_parts, point);
@@ -603,6 +608,7 @@ impl Submitter<'_, '_> {
         );
         let inter = &self.inter[inter];
         let (samples, transforms, last) = (self.shared[0], self.transforms, self.last);
+        let has_saves = parts.iter().any(|(_, saves)| !saves.is_empty());
         let is_whole = bands.count() == 1;
         let point = self.submission.submit(queue, after, |commands| {
             let write_timestamp = |index| {
@@ -623,7 +629,9 @@ impl Submitter<'_, '_> {
             wait(SHADER_ACCESS);
             write_timestamp(3);
             filters.record(commands, header, last, (bands, band), is_whole.then_some(4));
-            wait(HOST_READ);
+            if has_saves {
+                barrier(&context.device, commands, SHADER_WRITE, HOST_READ);
+            }
         })?;
         self.picture.progress.push(point);
         self.save(parts, point);
@@ -635,7 +643,6 @@ impl Submitter<'_, '_> {
         let submitted = Instant::now();
         for Save { slice, motion, derived } in parts.into_iter().flat_map(|(_, saves)| saves) {
             let task = SaveTask {
-                context: self.context.clone(),
                 frame: self.frame.clone(),
                 slice,
                 motion,
@@ -645,8 +652,7 @@ impl Submitter<'_, '_> {
                 trace: self.trace.clone().map(|trace| (trace, [derived, submitted])),
                 _guard: self.saves.enter(),
             };
-            // If the thread has stopped, the end of the frame tells the others so.
-            let _ = self.saver.send(task);
+            self.saver.send(task);
         }
     }
 }
@@ -731,7 +737,7 @@ impl Slot {
         reference: impl Fn(usize) -> Option<Arc<Picture>>,
         announce: impl FnOnce(&Arc<Picture>),
         last: Stage,
-        saver: &Sender<SaveTask>,
+        saver: &Savers,
         trace: &Option<Arc<Trace>>,
     ) -> Result<DecodedFrame> {
         let coded = frame.frame.clone();
@@ -753,7 +759,7 @@ impl Slot {
         reference: impl Fn(usize) -> Option<Arc<Picture>>,
         announce: impl FnOnce(&Arc<Picture>),
         last: Stage,
-        saver: &Sender<SaveTask>,
+        saver: &Savers,
         trace: &Option<Arc<Trace>>,
     ) -> Result<DecodedFrame> {
         let start = Instant::now();
@@ -988,43 +994,240 @@ impl Slot {
     }
 }
 
-/// Threads that run each [`SaveTask`] as soon as the device allows it.
+/// State shared between [`Savers::send`] and its timeline waiter thread.
+struct SaverState {
+    pending: Vec<SaveTask>,
+    closed: bool,
+    failed: bool,
+    wake_value: u64,
+}
+
+/// Wait-any timeline multiplexer that finishes [`SaveTask`]s in completion order
+/// instead of blocking worker threads FIFO on earlier submissions.
 pub(crate) struct Savers {
-    /// `None` when dropped
-    tasks: Option<Sender<SaveTask>>,
-    threads: Vec<JoinHandle<()>>,
+    context: Arc<Context>,
+    wake: ash::vk::Semaphore,
+    state: Arc<Mutex<SaverState>>,
+    waiter: Option<JoinHandle<()>>,
+    ready_tx: Option<Sender<SaveTask>>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl Savers {
-    pub fn new(count: usize) -> Result<Self> {
-        let (sender, tasks) = channel::<SaveTask>();
-        let tasks = Arc::new(Mutex::new(tasks));
-        let mut new = Self { tasks: Some(sender), threads: Vec::new() };
-        for _ in 0..count {
-            let tasks = tasks.clone();
-            let save = move || loop {
-                let next = tasks.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                let Ok(task) = next else { return };
-                task.run();
-            };
-            let thread = std::thread::Builder::new().name("av2 motion".into()).spawn(save);
-            new.threads.push(thread.map_err(Error::Thread)?);
+    pub fn new(context: &Arc<Context>, count: usize) -> Result<Self> {
+        let wake = context.create_timeline_semaphore(0)?;
+        let state = Arc::new(Mutex::new(SaverState {
+            pending: Vec::new(),
+            closed: false,
+            failed: false,
+            wake_value: 0,
+        }));
+        let (ready_tx, ready_rx) = channel::<SaveTask>();
+        let ready_rx = Arc::new(Mutex::new(ready_rx));
+        let worker_count = count.clamp(1, 4);
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let rx = ready_rx.clone();
+            let thread = std::thread::Builder::new().name("av2 motion".into()).spawn(move || {
+                loop {
+                    let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let Ok(task) = next else { return };
+                    task.finish(Ok(()));
+                }
+            });
+            match thread {
+                Ok(thread) => workers.push(thread),
+                Err(err) => {
+                    drop(ready_tx);
+                    for worker in workers {
+                        let _ = worker.join();
+                    }
+                    context.destroy_semaphore(wake);
+                    return Err(Error::Thread(err));
+                }
+            }
         }
-        Ok(new)
+        let waiter = {
+            let context = context.clone();
+            let state = state.clone();
+            let ready_tx = ready_tx.clone();
+            std::thread::Builder::new().name("av2 motion wait".into()).spawn(move || {
+                let queue_count = context.queue_count();
+                let mut counters = vec![0u64; queue_count];
+                let mut mins = vec![u64::MAX; queue_count];
+                let mut sems = Vec::with_capacity(queue_count + 1);
+                let mut vals = Vec::with_capacity(queue_count + 1);
+                let mut ready = Vec::new();
+                loop {
+                    let (seen_wake, empty, closed) = {
+                        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        mins.fill(u64::MAX);
+                        for task in &guard.pending {
+                            let q = task.submission.queue;
+                            mins[q] = mins[q].min(task.submission.number);
+                        }
+                        (guard.wake_value, guard.pending.is_empty(), guard.closed)
+                    };
+                    if empty {
+                        if closed {
+                            return;
+                        }
+                        if context.wait_any(&[wake], &[seen_wake + 1]).is_err() {
+                            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.failed = true;
+                            let failed = std::mem::take(&mut guard.pending);
+                            drop(guard);
+                            for task in failed {
+                                task.finish(Err(Error::Stopped));
+                            }
+                            return;
+                        }
+                        continue;
+                    }
+
+                    let mut any_ready = false;
+                    let mut failed = false;
+                    for q in 0..queue_count {
+                        if mins[q] == u64::MAX {
+                            continue;
+                        }
+                        match context.timeline_value(q) {
+                            Ok(val) => {
+                                counters[q] = val;
+                                if val >= mins[q] {
+                                    any_ready = true;
+                                }
+                            }
+                            Err(_) => {
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if !failed && !any_ready {
+                        sems.clear();
+                        vals.clear();
+                        sems.push(wake);
+                        vals.push(seen_wake + 1);
+                        for q in 0..queue_count {
+                            if mins[q] != u64::MAX {
+                                sems.push(context.queue_timeline(q));
+                                vals.push(mins[q]);
+                            }
+                        }
+                        if context.wait_any(&sems, &vals).is_err() {
+                            failed = true;
+                        } else {
+                            for q in 0..queue_count {
+                                if mins[q] == u64::MAX {
+                                    continue;
+                                }
+                                match context.timeline_value(q) {
+                                    Ok(val) => counters[q] = val,
+                                    Err(_) => {
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if failed {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.failed = true;
+                        let dropped = std::mem::take(&mut guard.pending);
+                        drop(guard);
+                        for task in dropped {
+                            task.finish(Err(Error::Stopped));
+                        }
+                        return;
+                    }
+
+                    ready.clear();
+                    {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut i = 0;
+                        while i < guard.pending.len() {
+                            let point = guard.pending[i].submission;
+                            if counters[point.queue] >= point.number {
+                                ready.push(guard.pending.swap_remove(i));
+                            } else {
+                                i += 1;
+                            }
+                        }
+                    }
+                    let mut iter = ready.drain(..);
+                    if let Some(first) = iter.next() {
+                        for task in iter {
+                            if let Err(err) = ready_tx.send(task) {
+                                err.0.finish(Ok(()));
+                            }
+                        }
+                        first.finish(Ok(()));
+                    }
+                }
+            })
+        };
+        let waiter = match waiter {
+            Ok(waiter) => waiter,
+            Err(err) => {
+                drop(ready_tx);
+                for worker in workers {
+                    let _ = worker.join();
+                }
+                context.destroy_semaphore(wake);
+                return Err(Error::Thread(err));
+            }
+        };
+        Ok(Self {
+            context: context.clone(),
+            wake,
+            state,
+            waiter: Some(waiter),
+            ready_tx: Some(ready_tx),
+            workers,
+        })
     }
 
-    pub fn sender(&self) -> &Sender<SaveTask> {
-        self.tasks.as_ref().expect("only drop() removes it")
+    pub fn send(&self, task: SaveTask) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.failed || guard.closed {
+            drop(guard);
+            task.finish(Err(Error::Stopped));
+            return;
+        }
+        guard.pending.push(task);
+        guard.wake_value += 1;
+        let value = guard.wake_value;
+        if self.context.signal_timeline(self.wake, value).is_err() {
+            guard.failed = true;
+            let failed = guard.pending.pop();
+            drop(guard);
+            if let Some(task) = failed {
+                task.finish(Err(Error::Stopped));
+            }
+        }
     }
 }
 
 impl Drop for Savers {
-    /// The threads end when there are no more senders.
     fn drop(&mut self) {
-        self.tasks = None;
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            guard.wake_value += 1;
+            let _ = self.context.signal_timeline(self.wake, guard.wake_value);
         }
+        if let Some(waiter) = self.waiter.take() {
+            let _ = waiter.join();
+        }
+        self.ready_tx = None;
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+        self.context.destroy_semaphore(self.wake);
     }
 }
 
@@ -1041,7 +1244,7 @@ impl FramePass {
     /// [`FramePass::start`] waits.
     pub fn new(context: &Arc<Context>, frames: usize) -> Result<Self> {
         let slots = (0..frames.max(1)).map(|_| Slot::new(context)).collect::<Result<_>>()?;
-        Ok(Self { slots, next: 0, times: FrameTimes::default(), savers: Savers::new(1)? })
+        Ok(Self { slots, next: 0, times: FrameTimes::default(), savers: Savers::new(context, 1)? })
     }
 
     /// The times of the last frame that is complete.
@@ -1073,8 +1276,7 @@ impl FramePass {
         frame.times.wait += start.elapsed();
         frame.upload(&mut slot.transform)?;
         let reference = |i: usize| Some(refs.get(i)?.as_ref()?.picture.clone());
-        let saver = self.savers.sender();
-        slot.start(frame, reference, |_| (), last, saver, &None)
+        slot.start(frame, reference, |_| (), last, &self.savers, &None)
     }
 
     /// Waits until all frames are complete.

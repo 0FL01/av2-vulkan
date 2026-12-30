@@ -14,7 +14,7 @@ use av2_dsp::{
 };
 use std::{
     ops::Range,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, RwLock},
 };
 
 /// Mirrors `Part` in shaders/parts.glsl.
@@ -218,27 +218,38 @@ const UNSCALED: [i32; 2] = [1 << 14; 2];
 /// The refined motion vectors of the last frame, for each 8x8 block: row and column for
 /// each reference. Another thread can read them, and all slices of a frame share them.
 #[derive(Clone, Default)]
-pub(crate) struct RefinedMotion(Arc<Mutex<Option<Buffer<RefinedMvs>>>>);
+pub(crate) struct RefinedMotion(Arc<RwLock<Option<Buffer<RefinedMvs>>>>);
 
 type RefinedMvs = [[i16; 2]; 2];
 
 impl RefinedMotion {
-    fn lock(&self) -> MutexGuard<'_, Option<Buffer<RefinedMvs>>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     fn reserve(&self, context: &Arc<Context>, count: usize) -> Result<()> {
-        Buffer::reserve(&mut self.lock(), context, count, MemoryUse::Readback)?;
+        {
+            let guard = self.0.read().unwrap_or_else(|e| e.into_inner());
+            if guard
+                .as_ref()
+                .is_some_and(|b| b.capacity >= count && b.memory_use == MemoryUse::Readback)
+            {
+                return Ok(());
+            }
+        }
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        Buffer::reserve(&mut guard, context, count, MemoryUse::Readback)?;
         Ok(())
     }
 
-    /// Those at some positions. The device must be done with them.
-    pub fn read(&self, positions: Range<usize>) -> Result<Vec<RefinedMvs>> {
-        let mut refined = vec![[[0; 2]; 2]; positions.len()];
-        if let Some(buffer) = &*self.lock() {
-            buffer.read(positions.start, &mut refined)?;
+    /// Borrows the refined motion vectors for `positions` without copying.
+    /// The device must be done writing them.
+    pub fn with_slice<T>(
+        &self,
+        positions: Range<usize>,
+        f: impl FnOnce(&[RefinedMvs]) -> T,
+    ) -> Result<T> {
+        let guard = self.0.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(buffer) => Ok(f(buffer.slice_range(positions)?)),
+            None => Ok(f(&[])),
         }
-        Ok(refined)
     }
 }
 
@@ -378,7 +389,7 @@ impl InterPass {
         if self.ends.iter().all(|&end| end == 0) {
             return;
         }
-        let refined = self.refined.lock();
+        let refined = self.refined.0.read().unwrap_or_else(|e| e.into_inner());
         let (Some(parts), Some(warps), Some(refined)) = (&self.parts, &self.warps, &*refined)
         else {
             panic!("prepare() comes first");
