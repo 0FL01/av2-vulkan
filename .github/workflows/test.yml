@@ -5,15 +5,18 @@ on:
   pull_request:
 permissions:
   contents: read
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers vulkan-validationlayers glslang-tools
-      - run: cargo build --workspace --all-targets
-      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p av2-player --no-default-features --all-targets -- -D warnings
+      - run: cargo test --release --workspace
         env:
           AV2_VALIDATION: 1
-      - run: cargo test -p av2-ffi --no-default-features
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --release -p av2-ffi --no-default-features
