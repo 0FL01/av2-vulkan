@@ -972,9 +972,7 @@ mod tests {
         }
         let code = new_idc + 1;
         let len = 32 - code.leading_zeros();
-        for _ in 0..len - 1 {
-            bits.push(false);
-        }
+        bits.extend(std::iter::repeat_n(false, len as usize - 1));
         for i in (0..len).rev() {
             bits.push((code >> i) & 1 != 0);
         }

@@ -259,3 +259,65 @@ fn twelve_bit_stream_matches_cpu_decoder() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert_eq!(context.validation_errors(), 0);
 }
+
+#[test]
+fn mutated_streams_do_not_panic_or_fail_validation() {
+    let corpus: Vec<Vec<u8>> = streams().into_iter().map(|p| std::fs::read(p).unwrap()).collect();
+    assert!(!corpus.is_empty());
+    let context = Context::new().expect("this test needs a Vulkan device");
+    let mut state = 0x517c_c1b7_2722_0a95u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    const MAX_PIXELS: u64 = 256 * 256;
+
+    for round in 0..25 {
+        let base = &corpus[round % corpus.len()];
+        let mut mutated = base.clone();
+        let edits = 1 + (next_u64() % 4) as usize;
+        for _ in 0..edits {
+            if mutated.is_empty() {
+                break;
+            }
+            match next_u64() % 5 {
+                0 => {
+                    let at = (next_u64() as usize) % mutated.len();
+                    mutated[at] ^= 1u8 << (next_u64() % 8);
+                }
+                1 => {
+                    let at = (next_u64() as usize) % mutated.len();
+                    mutated[at] = next_u64() as u8;
+                }
+                2 => {
+                    let len = (next_u64() as usize) % mutated.len();
+                    mutated.truncate(len);
+                }
+                3 => {
+                    let at = (next_u64() as usize) % mutated.len();
+                    mutated.remove(at);
+                }
+                _ => {
+                    let other = &corpus[(next_u64() as usize) % corpus.len()];
+                    if other.len() > 8 {
+                        let start = (next_u64() as usize) % (other.len() - 8);
+                        let at = (next_u64() as usize) % mutated.len();
+                        mutated.splice(at..at, other[start..start + 8].iter().copied());
+                    }
+                }
+            }
+        }
+
+        let mut decoder = Decoder::with_max_frame_pixels(&context, MAX_PIXELS).unwrap();
+        for obu in ObuIter::new(&mutated) {
+            let Ok(obu) = obu else { break };
+            if decoder.decode(&obu).is_err() {
+                break;
+            }
+        }
+        let _ = decoder.finish();
+    }
+    assert_eq!(context.validation_errors(), 0);
+}

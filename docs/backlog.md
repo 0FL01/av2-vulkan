@@ -33,6 +33,17 @@ Ordered by current plan.
    Next lever if pursued further: decouple motion-wait from `Slot` ownership so frames
    waiting on earlier frames' motion do not hold GPU slots idle.
 
+   Update 2 (2026-12-30): landed slice-0 motion pre-projection before GPU slot
+   acquisition (`bcef2e8`, dropping per-frame `device` wait to ~0.1 ms), plus
+   CPU-prep optimizations in `predict.rs` (pre-allocated dependency vectors, 4×4
+   `Writers::write` fast path, hoisted `row_start` in `Writers::find`, single-pass
+   `Blocks::runs`, per-band piece grouping), `filters.rs` (deduplicated/clamped
+   deblocking threshold tables and pre-allocated `side`), and `frame.rs` (skip
+   `all_band_blends` on key frames without intrabc). `bench_decode` on
+   `clips/tears1080.obu` (all 34 frames match CPU): key-frame `prep` 16.67→16.04 ms;
+   inter-frame `prep` trimmed across the clip (e.g. frame 2 1.35→1.22, frame 11
+   1.24→1.08, frame 12 1.11→0.83, frame 20 1.66→1.20 ms).
+
 2. **Encoder: reach at least parity with AVM `avmenc` per bit.** PARTIAL: adaptive
    tile CDFs are on by default (25-39% fewer bits, bit-identical decode;
    `AV2_CDF_UPDATE=0` restores the old streams), `AV2_RECT_PART=1` opts into
@@ -102,3 +113,9 @@ Ordered by current plan.
    bug (levels alpha x too small). AV2_FWD_CALIB=1 lands near AVM quality at comparable
    sizes (tex256 17598 B/51.50 dB, noise2f 49761 B/45.59 dB). High-qp gen512 remains
    prediction-dominated (AVM 723 B/34.16 vs our best 2378 B/32.63 at qp220).
+
+3. **FFmpeg integration & real-world transcode test.** Download and build FFmpeg
+   with our AV2 codec (`contrib/ffmpeg-av2/` decoder, plus an encoder wrapper once
+   encoder parity is ready), then select a few representative local movies and
+   transcode them to AV2 via FFmpeg with our codec to validate end-to-end encoding,
+   muxing, and playback.

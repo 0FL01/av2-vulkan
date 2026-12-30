@@ -59,9 +59,15 @@ environment variable replaces these flags.
 
     cargo test --workspace
 
-To decode a stream to raw planar video:
+To decode a stream (`.obu` or `.ivf`) to raw planar video or YUV4MPEG2 (`.y4m`):
 
     cargo run --release --bin av2dec -- input.obu output.yuv
+    cargo run --release --bin av2dec -- input.ivf output.y4m --info
+    cargo run --release --bin av2dec-gpu -- input.obu - --y4m | mpv -
+
+Both CLIs support `--y4m` (auto-enabled for `.y4m` outputs), `-` for stdout, `--null`
+to discard output, and `--info` for a summary on stderr; `av2dec-gpu` also takes
+`--gpu <name>`.
 
 - `AV2_GPU=<text>` selects the device whose name contains the text.
 - `AV2_WAIT=0` or `1` selects how blocks wait for their neighbours, see the prediction
@@ -109,15 +115,19 @@ docs/encoder.md.
   `use_gpu`, `gpu_name`, and `max_frame_pixels` (`0` = default 16384×9216); `Av2Picture`
   exposes `order_hint`, `pts`, `user_data`, and CICP color fields (`color_primaries`,
   `transfer_characteristics`, `matrix_coefficients`, `full_range`).
-- `cargo run --release -p av2-player -- clips/tears1080.obu` plays one of the bundled
-  sample clips (Tears of Steel, CC BY — see `clips/README.md`) in a window using
-  single-device zero-copy GPU presentation, letterboxing, and BT.601 / BT.709 / BT.2020 /
-  Identity / full-range color conversion. Supports `--fps N`, `--cpu`, `--loop`, Space to
-  pause/resume, and Q/Esc to quit.
+- `cargo run --release -p av2-player -- clips/tears1080.obu` plays `.obu` or `.ivf`
+  streams in a window using single-device zero-copy GPU presentation, letterboxing,
+  BT.601 / BT.709 / BT.2020 / Identity / full-range color conversion, and HDR PQ/HLG
+  tone-mapping with BT.2020→BT.709 gamut mapping. Auto-detects frame rate from `--fps`,
+  IVF headers, or `ContentInterpretation` timing OBUs (default 25 fps). Supports
+  `--fps N`, `--cpu`, `--loop`, `--uncapped`, `--gpu <name>`, Space to pause/resume,
+  `.`/Right to step one frame while paused, `R` to restart, `F`/`F11` to toggle
+  fullscreen, and Q/Esc to quit.
 - `contrib/vlc-av2/` has a VLC codec module (`av2.c`) and `contrib/ffmpeg-av2/` has an
   FFmpeg decoder wrapper (`libav2dec.c`), each with a README documenting integration.
-  Both preserve PTS and CICP color metadata and reuse the Vulkan context via
-  `av2_decoder_flush`.
+  Both support 8/10/12-bit layouts, preserve PTS and CICP color metadata, and reuse the
+  Vulkan context via `av2_decoder_flush`. `tools/check-contrib.sh` syntax-checks both
+  plugins and runs a C linkage smoke test against `libav2`.
 
 ## Performance
 
@@ -163,11 +173,13 @@ docs/encoder.md.
 The decoder handles everything the test streams exercise, and every output is
 bit-exact with AVM v1.0.0 (hashes in `crates/av2-decoder/tests/data/reference.txt`):
 
-- Formats: 8 and 10 bit; monochrome, 4:2:0, 4:2:2 and 4:4:4; any `profile_idc`.
+- Formats: 8, 10, and 12 bit (normative AV2 profiles are 8/10 bit; 12 bit matches
+  AVM's 12-bit path); monochrome, 4:2:0, 4:2:2 and 4:4:4; any `profile_idc`.
 - Frames and OBUs: closed- and open-loop key frames, intra-only, inter, switch,
-  bridge, TIP and RAS frames, show-existing-frame, multi-frame headers,
-  content-interpretation OBUs (CICP color/range, SAR, timing), film-grain OBUs,
-  tiles (tile rows, weighted tile corners).
+  bridge, TIP and RAS frames, show-existing-frame, multi-frame headers, repeated
+  frame headers across tile groups, content-interpretation OBUs (CICP color/range,
+  SAR, timing), film-grain OBUs, tiles (tile rows, weighted tile corners), and native
+  IVF container parsing in `av2dec`, `av2dec-gpu`, and `av2play`.
 - Coding tools: segmentation, delta-q, lossless, TCQ, deblocking, CDEF, CCSO,
   loop restoration (Wiener, per-channel Wiener, non-separable Wiener, switchable),
   film grain, palette, intra block copy, frame resizing and scaled references,
@@ -179,7 +191,6 @@ bit-exact with AVM v1.0.0 (hashes in `crates/av2-decoder/tests/data/reference.tx
 
 Not yet:
 
-- 12-bit streams (rejected with a clear error).
 - User-defined quantizer matrices (rejected; `avmenc` cannot produce them, so
   no test covers them).
 - The MSDO OBU type.
