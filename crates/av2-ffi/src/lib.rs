@@ -28,10 +28,13 @@
 //! }
 //! ```
 
-use av2_bitstream::{ChromaFormat, Error as StreamError, Obu, leb128};
+use av2_bitstream::{ChromaFormat, Error as StreamError, Obu, VisibleArea, leb128};
+
+mod encoder;
 #[cfg(feature = "gpu")]
 use av2_bitstream::{ColorInfo, TimingInfo};
 use av2_decoder::{Decoder as CpuDecoder, Frame, PacketMeta};
+pub use encoder::*;
 use std::{
     any::Any,
     collections::VecDeque,
@@ -61,16 +64,18 @@ pub const AV2_ERROR: c_int = -1;
 /// Sentinel timestamp value meaning "no timestamp provided".
 pub const AV2_NOPTS_VALUE: i64 = PacketMeta::NOPTS;
 
-/// A decoded picture. Samples are 16-bit, one per array element of `data`,
-/// even for 8-bit streams (the value then fits in a byte). `data[p]` points
-/// into read-only memory owned by the decoder until [`av2_picture_unref`];
+/// A decoded picture. When `sample_bytes` is `2` (default), samples are 16-bit,
+/// one per array element of `data`, even for 8-bit streams (the value then fits
+/// in a byte), and `stride[p]` is in 16-bit units (`bytes = 2 * stride`). When
+/// `sample_bytes` is `1` (requested via `Av2Settings::pack_8bit` for 8-bit
+/// streams), samples are packed as bytes and `stride[p]` is in bytes. `data[p]`
+/// points into read-only memory owned by the decoder until [`av2_picture_unref`];
 /// callers must not modify it because reference frames may be shared.
 #[repr(C)]
 pub struct Av2Picture {
-    /// Read-only plane data, in samples (16-bit units). NULL for the chroma
-    /// planes of a monochrome picture.
+    /// Read-only plane data. NULL for the chroma planes of a monochrome picture.
     pub data: [*mut c_void; 3],
-    /// Row stride of each plane, in samples (16-bit units). Bytes = 2 * stride.
+    /// Row stride of each plane, in units of `sample_bytes`.
     pub stride: [isize; 3],
     /// Visible size in luma samples.
     pub width: c_int,
@@ -106,6 +111,8 @@ pub struct Av2Picture {
     pub time_scale: u32,
     /// Display tick units per frame (`0` = unspecified).
     pub tick_units: u32,
+    /// Bytes per sample in `data[]`: `1` (packed 8-bit) or `2`.
+    pub sample_bytes: c_int,
 }
 
 /// Settings for [`av2_decoder_open`]. Pass NULL or initialize with [`av2_default_settings`].
@@ -119,10 +126,58 @@ pub struct Av2Settings {
     pub gpu_name: *const c_char,
     /// Maximum allowed luma pixels per frame; `0` uses the default limit.
     pub max_frame_pixels: u64,
+    /// `0` (default): 16-bit samples for all bit depths. Non-zero: pack 8-bit
+    /// pictures to 1 byte/sample (`sample_bytes == 1`).
+    pub pack_8bit: c_int,
+}
+
+struct PackedCpuPic {
+    planes: Vec<Vec<u8>>,
+    strides: [usize; 3],
+    area: VisibleArea,
+    coded_width: usize,
+    coded_height: usize,
+    bit_depth: u8,
+    chroma_format: ChromaFormat,
+    order_hint: i32,
+    color: av2_bitstream::ColorInfo,
+    timing: Option<av2_bitstream::TimingInfo>,
+    sar: Option<(u32, u32)>,
+}
+
+impl PackedCpuPic {
+    fn from_frame(frame: &Frame) -> Self {
+        let mut planes = Vec::with_capacity(frame.planes.len());
+        let mut strides = [0usize; 3];
+        for (i, plane) in frame.planes.iter().enumerate() {
+            let mut packed = Vec::with_capacity(plane.height * plane.width);
+            for y in 0..plane.height {
+                let row = plane.row(y);
+                packed.extend(row.iter().map(|&s| s as u8));
+            }
+            strides[i] = plane.width;
+            planes.push(packed);
+        }
+        let luma = frame.planes.first();
+        Self {
+            planes,
+            strides,
+            area: frame.visible(),
+            coded_width: luma.map_or(0, |p| p.width),
+            coded_height: luma.map_or(0, |p| p.height),
+            bit_depth: frame.bit_depth,
+            chroma_format: frame.chroma_format,
+            order_hint: frame.order_hint,
+            color: frame.color,
+            timing: frame.timing,
+            sar: frame.sar,
+        }
+    }
 }
 
 enum DecodedPic {
     Cpu(Arc<Frame>),
+    CpuPacked(Box<PackedCpuPic>),
     #[cfg(feature = "gpu")]
     Gpu {
         copy: Box<HostPicture>,
@@ -151,6 +206,7 @@ enum Backend {
     Cpu {
         decoder: Box<CpuDecoder>,
         max_frame_pixels: u64,
+        pack_8bit: bool,
     },
     #[cfg(feature = "gpu")]
     Gpu {
@@ -158,6 +214,7 @@ enum Backend {
         downloader: Downloader,
         decoder: Option<Box<GpuDecoder>>,
         max_frame_pixels: u64,
+        pack_8bit: bool,
     },
 }
 
@@ -169,15 +226,20 @@ impl Backend {
         ready: &mut VecDeque<(DecodedPic, PacketMeta)>,
     ) -> Result<(), String> {
         match self {
-            Backend::Cpu { decoder, .. } => {
+            Backend::Cpu { decoder, pack_8bit, .. } => {
                 for (frame, out_meta) in
                     decoder.decode_with_meta(obu, meta).map_err(|e| e.to_string())?
                 {
-                    ready.push_back((DecodedPic::Cpu(frame), out_meta));
+                    let pic = if *pack_8bit && frame.bit_depth <= 8 {
+                        DecodedPic::CpuPacked(Box::new(PackedCpuPic::from_frame(&frame)))
+                    } else {
+                        DecodedPic::Cpu(frame)
+                    };
+                    ready.push_back((pic, out_meta));
                 }
             }
             #[cfg(feature = "gpu")]
-            Backend::Gpu { context, downloader, decoder: slot, max_frame_pixels } => {
+            Backend::Gpu { context, downloader, decoder: slot, max_frame_pixels, pack_8bit } => {
                 let decoder = match slot {
                     Some(decoder) => decoder,
                     None => {
@@ -189,7 +251,12 @@ impl Backend {
                 for (picture, out_meta) in
                     decoder.decode_with_meta(obu, meta).map_err(|e| e.to_string())?
                 {
-                    let copy = downloader.start_u16(&picture).map_err(|e| e.to_string())?;
+                    let copy = if *pack_8bit {
+                        downloader.start(&picture)
+                    } else {
+                        downloader.start_u16(&picture)
+                    }
+                    .map_err(|e| e.to_string())?;
                     ready.push_back((
                         DecodedPic::Gpu {
                             copy: Box::new(copy),
@@ -208,18 +275,28 @@ impl Backend {
 
     fn flush(&mut self, ready: &mut VecDeque<(DecodedPic, PacketMeta)>) -> Result<(), String> {
         match self {
-            Backend::Cpu { decoder, .. } => {
+            Backend::Cpu { decoder, pack_8bit, .. } => {
                 for (frame, out_meta) in decoder.finish_with_meta().map_err(|e| e.to_string())? {
-                    ready.push_back((DecodedPic::Cpu(frame), out_meta));
+                    let pic = if *pack_8bit && frame.bit_depth <= 8 {
+                        DecodedPic::CpuPacked(Box::new(PackedCpuPic::from_frame(&frame)))
+                    } else {
+                        DecodedPic::Cpu(frame)
+                    };
+                    ready.push_back((pic, out_meta));
                 }
             }
             #[cfg(feature = "gpu")]
-            Backend::Gpu { downloader, decoder: slot, .. } => {
+            Backend::Gpu { downloader, decoder: slot, pack_8bit, .. } => {
                 if let Some(decoder) = slot.take() {
                     for (picture, out_meta) in
                         decoder.finish_with_meta().map_err(|e| e.to_string())?
                     {
-                        let copy = downloader.start_u16(&picture).map_err(|e| e.to_string())?;
+                        let copy = if *pack_8bit {
+                            downloader.start(&picture)
+                        } else {
+                            downloader.start_u16(&picture)
+                        }
+                        .map_err(|e| e.to_string())?;
                         ready.push_back((
                             DecodedPic::Gpu {
                                 copy: Box::new(copy),
@@ -239,7 +316,7 @@ impl Backend {
 
     fn reset(&mut self) {
         match self {
-            Backend::Cpu { decoder, max_frame_pixels } => {
+            Backend::Cpu { decoder, max_frame_pixels, .. } => {
                 let mut fresh = Box::<CpuDecoder>::default();
                 fresh.set_max_frame_pixels(*max_frame_pixels);
                 *decoder = fresh;
@@ -256,12 +333,13 @@ fn open_backend(
     use_gpu: c_int,
     _gpu_name: Option<String>,
     max_frame_pixels: u64,
+    pack_8bit: bool,
 ) -> Result<Backend, String> {
     match use_gpu {
         0 => {
             let mut cpu = Box::<CpuDecoder>::default();
             cpu.set_max_frame_pixels(max_frame_pixels);
-            return Ok(Backend::Cpu { decoder: cpu, max_frame_pixels });
+            return Ok(Backend::Cpu { decoder: cpu, max_frame_pixels, pack_8bit });
         }
         1 | 2 => {}
         _ => return Err("invalid use_gpu setting".into()),
@@ -277,6 +355,7 @@ fn open_backend(
                         downloader,
                         decoder: Some(Box::new(decoder)),
                         max_frame_pixels,
+                        pack_8bit,
                     });
                 }
                 Err(e) if use_gpu == 2 => return Err(e.to_string()),
@@ -292,7 +371,7 @@ fn open_backend(
     }
     let mut cpu = Box::<CpuDecoder>::default();
     cpu.set_max_frame_pixels(max_frame_pixels);
-    Ok(Backend::Cpu { decoder: cpu, max_frame_pixels })
+    Ok(Backend::Cpu { decoder: cpu, max_frame_pixels, pack_8bit })
 }
 
 fn set_error(decoder: &mut Av2Decoder, message: String) {
@@ -323,6 +402,7 @@ pub unsafe extern "C" fn av2_default_settings(settings: *mut Av2Settings) {
                     use_gpu: 1,
                     gpu_name: ptr::null(),
                     max_frame_pixels: 0,
+                    pack_8bit: 0,
                 });
             }
         }
@@ -345,8 +425,8 @@ pub unsafe extern "C" fn av2_decoder_open(
     }
     unsafe { *out = ptr::null_mut() };
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let (use_gpu, gpu_name, max_frame_pixels) = if settings.is_null() {
-            (1, None, 0)
+        let (use_gpu, gpu_name, max_frame_pixels, pack_8bit) = if settings.is_null() {
+            (1, None, 0, false)
         } else {
             let settings = unsafe { &*settings };
             let name = if settings.gpu_name.is_null() {
@@ -354,9 +434,9 @@ pub unsafe extern "C" fn av2_decoder_open(
             } else {
                 Some(unsafe { CStr::from_ptr(settings.gpu_name) }.to_string_lossy().into_owned())
             };
-            (settings.use_gpu, name, settings.max_frame_pixels)
+            (settings.use_gpu, name, settings.max_frame_pixels, settings.pack_8bit != 0)
         };
-        let backend = match open_backend(use_gpu, gpu_name, max_frame_pixels) {
+        let backend = match open_backend(use_gpu, gpu_name, max_frame_pixels, pack_8bit) {
             Ok(backend) => backend,
             Err(_) => return AV2_ERROR,
         };
@@ -562,55 +642,91 @@ pub unsafe extern "C" fn av2_get_picture(dec: *mut Av2Decoder, out: *mut Av2Pict
 fn fill_picture(decoded: &DecodedPic, meta: PacketMeta) -> Result<Av2Picture, String> {
     let mut data = [ptr::null_mut(); 3];
     let mut stride = [0; 3];
-    let (width, height, coded_width, coded_height, bpc, format, order_hint, color, timing, sar) =
-        match decoded {
-            DecodedPic::Cpu(frame) => {
-                let area = frame.visible();
-                for (i, plane) in frame.planes.iter().enumerate() {
-                    let ss = if i > 0 { frame.chroma_format.subsampling() } else { (0, 0) };
-                    let (start, _) = area.in_plane(ss, plane.stride);
-                    data[i] = plane.data[start..].as_ptr() as *mut c_void;
-                    stride[i] = plane.stride as isize;
-                }
-                let luma = frame.planes.first();
-                (
-                    area.width as c_int,
-                    area.height as c_int,
-                    luma.map_or(0, |p| p.width as c_int),
-                    luma.map_or(0, |p| p.height as c_int),
-                    frame.bit_depth as c_int,
-                    frame.chroma_format,
-                    frame.order_hint,
-                    frame.color,
-                    frame.timing,
-                    frame.sar,
-                )
+    let (
+        width,
+        height,
+        coded_width,
+        coded_height,
+        bpc,
+        format,
+        order_hint,
+        color,
+        timing,
+        sar,
+        sample_bytes,
+    ) = match decoded {
+        DecodedPic::Cpu(frame) => {
+            let area = frame.visible();
+            for (i, plane) in frame.planes.iter().enumerate() {
+                let ss = if i > 0 { frame.chroma_format.subsampling() } else { (0, 0) };
+                let (start, _) = area.in_plane(ss, plane.stride);
+                data[i] = plane.data[start..].as_ptr() as *mut c_void;
+                stride[i] = plane.stride as isize;
             }
-            #[cfg(feature = "gpu")]
-            DecodedPic::Gpu { copy, order_hint, color, timing, sar } => {
-                let planes = copy.planes().map_err(|e| e.to_string())?;
-                let area = copy.visible();
-                for (i, plane) in planes.iter().enumerate() {
-                    let ss = if i > 0 { copy.chroma_format.subsampling() } else { (0, 0) };
-                    let (start, _) = area.in_plane(ss, plane.stride / 2);
-                    data[i] = plane.data[2 * start..].as_ptr() as *mut c_void;
-                    stride[i] = (plane.stride / 2) as isize;
-                }
-                let luma = planes.first();
-                (
-                    area.width as c_int,
-                    area.height as c_int,
-                    luma.map_or(0, |p| p.width as c_int),
-                    luma.map_or(0, |p| p.height as c_int),
-                    copy.bit_depth as c_int,
-                    copy.chroma_format,
-                    *order_hint,
-                    *color,
-                    *timing,
-                    *sar,
-                )
+            let luma = frame.planes.first();
+            (
+                area.width as c_int,
+                area.height as c_int,
+                luma.map_or(0, |p| p.width as c_int),
+                luma.map_or(0, |p| p.height as c_int),
+                frame.bit_depth as c_int,
+                frame.chroma_format,
+                frame.order_hint,
+                frame.color,
+                frame.timing,
+                frame.sar,
+                2 as c_int,
+            )
+        }
+        DecodedPic::CpuPacked(pic) => {
+            let area = pic.area;
+            for (i, plane) in pic.planes.iter().enumerate() {
+                let ss = if i > 0 { pic.chroma_format.subsampling() } else { (0, 0) };
+                let (start, _) = area.in_plane(ss, pic.strides[i]);
+                data[i] = plane[start..].as_ptr() as *mut c_void;
+                stride[i] = pic.strides[i] as isize;
             }
-        };
+            (
+                area.width as c_int,
+                area.height as c_int,
+                pic.coded_width as c_int,
+                pic.coded_height as c_int,
+                pic.bit_depth as c_int,
+                pic.chroma_format,
+                pic.order_hint,
+                pic.color,
+                pic.timing,
+                pic.sar,
+                1 as c_int,
+            )
+        }
+        #[cfg(feature = "gpu")]
+        DecodedPic::Gpu { copy, order_hint, color, timing, sar } => {
+            let planes = copy.planes().map_err(|e| e.to_string())?;
+            let sb = if copy.is_packed() { 1 } else { 2 };
+            let area = copy.visible();
+            for (i, plane) in planes.iter().enumerate() {
+                let ss = if i > 0 { copy.chroma_format.subsampling() } else { (0, 0) };
+                let (start, _) = area.in_plane(ss, plane.stride / sb);
+                data[i] = plane.data[sb * start..].as_ptr() as *mut c_void;
+                stride[i] = (plane.stride / sb) as isize;
+            }
+            let luma = planes.first();
+            (
+                area.width as c_int,
+                area.height as c_int,
+                luma.map_or(0, |p| p.width as c_int),
+                luma.map_or(0, |p| p.height as c_int),
+                copy.bit_depth as c_int,
+                copy.chroma_format,
+                *order_hint,
+                *color,
+                *timing,
+                *sar,
+                sb as c_int,
+            )
+        }
+    };
     let layout = match format {
         ChromaFormat::Monochrome => AV2_PIXEL_LAYOUT_I400,
         ChromaFormat::Yuv420 => AV2_PIXEL_LAYOUT_I420,
@@ -643,6 +759,7 @@ fn fill_picture(decoded: &DecodedPic, meta: PacketMeta) -> Result<Av2Picture, St
         sar_den,
         time_scale,
         tick_units,
+        sample_bytes,
     })
 }
 

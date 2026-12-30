@@ -287,6 +287,97 @@ impl Writers {
         Self { ss, first: self.earlier, ..self }
     }
 
+    /// Adds the blocks that wrote a single row of units to `list` from `start` on.
+    #[inline]
+    fn find_row(
+        &self,
+        (list, start): (&mut Vec<u32>, usize),
+        plane: usize,
+        (x, y): (usize, usize),
+        w: usize,
+    ) {
+        let (units, stride) = (&self.units[plane], self.stride[plane]);
+        let end = (x + w).min(stride);
+        let row_start = y * stride;
+        if row_start + end > units.len() {
+            return;
+        }
+        let mut last = self.earlier;
+        if self.ends.is_empty() {
+            for &writer in &units[row_start + x.min(end)..row_start + end] {
+                if writer != last && writer > self.earlier {
+                    last = writer;
+                    let writer = writer - self.earlier - 1;
+                    if !list[start..].contains(&writer) {
+                        list.push(writer);
+                    }
+                }
+            }
+            return;
+        }
+        let mut column = x;
+        while column < end {
+            let writer = units[row_start + column];
+            let block = writer.wrapping_sub(self.first + 1) as usize;
+            let right = self.ends.get(block).map_or(0, |&(rx, _)| usize::from(rx));
+            column = right.max(column + 1);
+            if writer != last && writer > self.earlier {
+                last = writer;
+                let writer = writer - self.earlier - 1;
+                if !list[start..].contains(&writer) {
+                    list.push(writer);
+                }
+            }
+        }
+    }
+
+    /// Adds the blocks that wrote a single column of units to `list` from `start` on.
+    #[inline]
+    fn find_col(
+        &self,
+        (list, start): (&mut Vec<u32>, usize),
+        plane: usize,
+        (x, y): (usize, usize),
+        h: usize,
+    ) {
+        let (units, stride) = (&self.units[plane], self.stride[plane]);
+        if x >= stride {
+            return;
+        }
+        let mut last = self.earlier;
+        if self.ends.is_empty() {
+            for row in (y..y + h).take_while(|row| row * stride + x < units.len()) {
+                let writer = units[row * stride + x];
+                if writer != last && writer > self.earlier {
+                    last = writer;
+                    let writer = writer - self.earlier - 1;
+                    if !list[start..].contains(&writer) {
+                        list.push(writer);
+                    }
+                }
+            }
+            return;
+        }
+        let mut row = y;
+        while row < y + h {
+            let idx = row * stride + x;
+            if idx >= units.len() {
+                break;
+            }
+            let writer = units[idx];
+            let block = writer.wrapping_sub(self.first + 1) as usize;
+            let below = self.ends.get(block).map_or(0, |&(_, by)| usize::from(by));
+            if writer != last && writer > self.earlier {
+                last = writer;
+                let writer = writer - self.earlier - 1;
+                if !list[start..].contains(&writer) {
+                    list.push(writer);
+                }
+            }
+            row = below.max(row + 1);
+        }
+    }
+
     /// Adds the blocks that wrote a rectangle of units to those in `list` from `start` on.
     fn find(
         &self,
@@ -295,11 +386,17 @@ impl Writers {
         (x, y): (usize, usize),
         (w, h): (usize, usize),
     ) {
+        if h == 1 {
+            return self.find_row((list, start), plane, (x, y), w);
+        }
+        if w == 1 {
+            return self.find_col((list, start), plane, (x, y), h);
+        }
         let (units, stride) = (&self.units[plane], self.stride[plane]);
         let end = (x + w).min(stride);
+        let mut last = self.earlier;
         if self.ends.is_empty() {
             // Neighbors mostly have the same writer, so only changes need a search.
-            let mut last = self.earlier;
             for row in (y..y + h).take_while(|row| row * stride + end <= units.len()) {
                 for &writer in &units[row * stride + x.min(end)..row * stride + end] {
                     if writer != last && writer > self.earlier {
@@ -328,7 +425,8 @@ impl Writers {
                     self.ends.get(block).map_or((0, 0), |&(x, y)| (x.into(), y.into()));
                 column = right.max(column + 1);
                 next_row = next_row.min(below);
-                if writer > self.earlier {
+                if writer != last && writer > self.earlier {
+                    last = writer;
                     let writer = writer - self.earlier - 1;
                     if !list[start..].contains(&writer) {
                         list.push(writer);
@@ -428,14 +526,34 @@ impl Writers {
 
 impl Dependencies {
     fn new(writers: Writers, is_disjoint: bool, capacity: usize) -> Self {
+        let mut ends = Vec::with_capacity(capacity + 1);
+        ends.push(0);
         Self {
             writers,
             is_disjoint,
             levels: Vec::with_capacity(capacity),
-            ends: Vec::with_capacity(capacity),
+            ends,
             lists: Vec::with_capacity(capacity.saturating_mul(3)),
             around: Vec::new(),
         }
+    }
+
+    /// Adds a transform block directly into `self.lists`, avoiding the intermediate
+    /// `self.around` buffer.
+    fn add_tx(&mut self, plane: usize, site: &Site, reads: Reads, is_first: bool) {
+        let start = self.lists.len();
+        self.writers.find_read((&mut self.lists, start), plane, site, reads);
+        if !is_first {
+            let at = (site.x / 4, site.y / 4);
+            let size = (site.w / 4, site.h / 4);
+            self.writers.find((&mut self.lists, start), plane, at, size);
+        }
+        self.writers.write(self.levels.len() as u32, plane, (site.x, site.y), (site.w, site.h));
+        if self.is_disjoint {
+            let end = ((site.x + site.w) / 4, (site.y + site.h) / 4);
+            self.writers.ends.push((end.0 as u16, end.1 as u16));
+        }
+        self.end_list(start);
     }
 
     /// Lets the next blocks read what a block at `site` needs for its prediction.
@@ -487,6 +605,7 @@ impl Dependencies {
         self.writers.earlier += self.levels.len() as u32;
         self.levels.clear();
         self.ends.clear();
+        self.ends.push(0);
         self.lists.clear();
     }
 
@@ -527,10 +646,9 @@ impl Blocks {
     /// Adds a transform block.
     fn push_tx(&mut self, from: &Reconstruction, tx: &TxBlock, record: u32, reads: Reads) {
         let (site, plane) = (from.site(tx), usize::from(tx.plane));
-        self.dependencies.read(plane, &site, reads);
         // Only the steps of the same block write to the same samples.
         let is_first = self.last_blended != Some(tx.block);
-        self.dependencies.add(plane, (site.x, site.y), (site.w, site.h), is_first);
+        self.dependencies.add_tx(plane, &site, reads, is_first);
         self.records.push(record);
     }
 
@@ -575,10 +693,7 @@ impl Blocks {
     /// number of runs.
     fn runs(&self, order: &[u32]) -> (Vec<u32>, usize) {
         let Dependencies { ends, lists, .. } = &self.dependencies;
-        let list = |i: usize| {
-            let start = if i > 0 { ends[i - 1] } else { 0 };
-            &lists[start as usize..ends[i] as usize]
-        };
+        let list = |i: usize| &lists[ends[i] as usize..ends[i + 1] as usize];
         let count = self.records.len();
         let mut run_of = vec![0u32; count];
         // The last block and the length of each run
@@ -643,8 +758,9 @@ impl Blocks {
             // The other bits can be there already.
             waits[entry] |= self.records[i as usize];
             waits[entry + 1] = waits.len() as u32;
+            let my_run = run_of[i as usize];
             for &other in list(i as usize) {
-                if run_of[other as usize] != run_of[i as usize] {
+                if run_of[other as usize] != my_run {
                     let other = positions[other as usize];
                     waits.push(other);
                     waits[first_list + 2 * other as usize] |= AWAITED;

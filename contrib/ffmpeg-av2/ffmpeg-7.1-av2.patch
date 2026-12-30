@@ -1,12 +1,12 @@
 diff --git a/configure b/configure
-index f930f92..b6a47c4 100755
+index f930f92..fea10ae 100755
 --- a/configure
 +++ b/configure
 @@ -224,6 +224,7 @@ External library support:
    --enable-libcelt         enable CELT decoding via libcelt [no]
    --enable-libcdio         enable audio CD grabbing with libcdio [no]
    --enable-libcodec2       enable codec2 en/decoding using libcodec2 [no]
-+  --enable-libav2          enable AV2 decoding via av2-vulkan libav2 [no]
++  --enable-libav2          enable AV2 en/decoding via av2-vulkan libav2 [no]
    --enable-libdav1d        enable AV1 decoding via libdav1d [no]
    --enable-libdavs2        enable AVS2 decoding via libdavs2 [no]
    --enable-libdc1394       enable IIDC-1394 grabbing using libdc1394
@@ -18,15 +18,16 @@ index f930f92..b6a47c4 100755
      libdav1d
      libdc1394
      libflite
-@@ -3524,6 +3526,7 @@ libaribcaption_decoder_deps="libaribcaption"
+@@ -3524,6 +3526,8 @@ libaribcaption_decoder_deps="libaribcaption"
  libcelt_decoder_deps="libcelt"
  libcodec2_decoder_deps="libcodec2"
  libcodec2_encoder_deps="libcodec2"
 +libav2_decoder_deps="libav2"
++libav2_encoder_deps="libav2"
  libdav1d_decoder_deps="libdav1d"
  libdav1d_decoder_select="atsc_a53 dovi_rpudec"
  libdavs2_decoder_deps="libdavs2"
-@@ -6905,6 +6908,7 @@ enabled libcelt           && require libcelt celt/celt.h celt_decode -lcelt0 &&
+@@ -6905,6 +6909,7 @@ enabled libcelt           && require libcelt celt/celt.h celt_decode -lcelt0 &&
                                 die "ERROR: libcelt must be installed and version must be >= 0.11.0."; }
  enabled libcaca           && require_pkg_config libcaca caca caca.h caca_create_canvas
  enabled libcodec2         && require libcodec2 codec2/codec2.h codec2_create -lcodec2
@@ -35,26 +36,28 @@ index f930f92..b6a47c4 100755
  enabled libdavs2          && require_pkg_config libdavs2 "davs2 >= 1.6.0" davs2.h davs2_decoder_open
  enabled libdc1394         && require_pkg_config libdc1394 libdc1394-2 dc1394/dc1394.h dc1394_new
 diff --git a/libavcodec/Makefile b/libavcodec/Makefile
-index 9d1c1fc..6191dde 100644
+index 9d1c1fc..ab89e4c 100644
 --- a/libavcodec/Makefile
 +++ b/libavcodec/Makefile
-@@ -1120,6 +1120,7 @@ OBJS-$(CONFIG_LIBCELT_DECODER)            += libcelt_dec.o
+@@ -1120,6 +1120,8 @@ OBJS-$(CONFIG_LIBCELT_DECODER)            += libcelt_dec.o
  OBJS-$(CONFIG_LIBCODEC2_DECODER)          += libcodec2.o
  OBJS-$(CONFIG_LIBCODEC2_ENCODER)          += libcodec2.o
  OBJS-$(CONFIG_LIBDAV1D_DECODER)           += libdav1d.o av1_parse.o
 +OBJS-$(CONFIG_LIBAV2_DECODER)             += libav2dec.o
++OBJS-$(CONFIG_LIBAV2_ENCODER)             += libav2enc.o
  OBJS-$(CONFIG_LIBDAVS2_DECODER)           += libdavs2.o
  OBJS-$(CONFIG_LIBFDK_AAC_DECODER)         += libfdk-aacdec.o
  OBJS-$(CONFIG_LIBFDK_AAC_ENCODER)         += libfdk-aacenc.o
 diff --git a/libavcodec/allcodecs.c b/libavcodec/allcodecs.c
-index aa0fc47..897fba7 100644
+index aa0fc47..f99f259 100644
 --- a/libavcodec/allcodecs.c
 +++ b/libavcodec/allcodecs.c
-@@ -764,6 +764,7 @@ extern const FFCodec ff_libcelt_decoder;
+@@ -764,6 +764,8 @@ extern const FFCodec ff_libcelt_decoder;
  extern const FFCodec ff_libcodec2_encoder;
  extern const FFCodec ff_libcodec2_decoder;
  extern const FFCodec ff_libdav1d_decoder;
 +extern const FFCodec ff_libav2_decoder;
++extern const FFCodec ff_libav2_encoder;
  extern const FFCodec ff_libdavs2_decoder;
  extern const FFCodec ff_libfdk_aac_encoder;
  extern const FFCodec ff_libfdk_aac_decoder;
@@ -89,40 +92,43 @@ index 0a8d3be..c4bdbd7 100644
      /* various PCM "codecs" */
      AV_CODEC_ID_FIRST_AUDIO = 0x10000,     ///< A dummy id pointing at the start of audio codecs
 diff --git a/libavformat/Makefile b/libavformat/Makefile
-index 6b40465..444d93f 100644
+index 6b40465..f668683 100644
 --- a/libavformat/Makefile
 +++ b/libavformat/Makefile
-@@ -415,6 +415,7 @@ OBJS-$(CONFIG_NUT_DEMUXER)               += nutdec.o nut.o
+@@ -415,6 +415,8 @@ OBJS-$(CONFIG_NUT_DEMUXER)               += nutdec.o nut.o
  OBJS-$(CONFIG_NUT_MUXER)                 += nutenc.o nut.o
  OBJS-$(CONFIG_NUV_DEMUXER)               += nuv.o
  OBJS-$(CONFIG_AV1_DEMUXER)               += av1dec.o
 +OBJS-$(CONFIG_AV2OBU_DEMUXER)            += av2obu.o
++OBJS-$(CONFIG_AV2OBU_MUXER)              += rawenc.o
  OBJS-$(CONFIG_OBU_DEMUXER)               += av1dec.o
  OBJS-$(CONFIG_OBU_MUXER)                 += rawenc.o
  OBJS-$(CONFIG_OGG_DEMUXER)               += oggdec.o         \
 diff --git a/libavformat/allformats.c b/libavformat/allformats.c
-index 305fa46..18c7793 100644
+index 305fa46..869def4 100644
 --- a/libavformat/allformats.c
 +++ b/libavformat/allformats.c
-@@ -88,6 +88,7 @@ extern const FFOutputFormat ff_asf_stream_muxer;
+@@ -88,6 +88,8 @@ extern const FFOutputFormat ff_asf_stream_muxer;
  extern const FFInputFormat  ff_au_demuxer;
  extern const FFOutputFormat ff_au_muxer;
  extern const FFInputFormat  ff_av1_demuxer;
 +extern const FFInputFormat  ff_av2obu_demuxer;
++extern const FFOutputFormat ff_av2obu_muxer;
  extern const FFInputFormat  ff_avi_demuxer;
  extern const FFOutputFormat ff_avi_muxer;
  extern const FFOutputFormat ff_avif_muxer;
 diff --git a/libavformat/av2obu.c b/libavformat/av2obu.c
 new file mode 100644
-index 0000000..0ab8b65
+index 0000000..0386ab5
 --- /dev/null
 +++ b/libavformat/av2obu.c
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,262 @@
 +/*
 + * Raw length-delimited AV2 OBU demuxer (leb128 size-prefixed OBUs).
 + *
-+ * Emits packets retaining the leb128 length prefix so libav2dec.c can feed
-+ * them directly to av2_send_data_with_pts() with zero extra framing copies.
++ * Groups OBUs into Temporal Units using TemporalDelimiter (type 2) boundaries,
++ * or frame/sequence boundaries when TemporalDelimiter OBUs are absent, so
++ * FFmpeg sees one packet per shown Temporal Unit with proper keyframe flags.
 + *
 + * Copyright (c) 2026 av2-vulkan contributors
 + *
@@ -146,9 +152,124 @@ index 0000000..0ab8b65
 +#include <stdint.h>
 +#include <string.h>
 +
++#include "libavutil/mem.h"
++
 +#include "avformat.h"
 +#include "demux.h"
 +#include "internal.h"
++
++enum {
++    AV2_OBU_SEQUENCE_HEADER    = 1,
++    AV2_OBU_TEMPORAL_DELIMITER = 2,
++    AV2_OBU_CLOSED_LOOP_KEY    = 4,
++    AV2_OBU_OPEN_LOOP_KEY      = 5,
++    AV2_OBU_LEADING_TILE_GROUP = 6,
++    AV2_OBU_REGULAR_TILE_GROUP = 7,
++    AV2_OBU_SWITCH             = 10,
++    AV2_OBU_RAS_FRAME          = 21,
++};
++
++typedef struct Av2ObuDemuxContext {
++    uint8_t *pending;
++    int pending_size;
++    int pending_type;
++    int pending_is_first_tg;
++    int uses_td;
++} Av2ObuDemuxContext;
++
++static int is_frame_obu(int obu_type)
++{
++    return obu_type == AV2_OBU_CLOSED_LOOP_KEY ||
++           obu_type == AV2_OBU_OPEN_LOOP_KEY ||
++           obu_type == AV2_OBU_LEADING_TILE_GROUP ||
++           obu_type == AV2_OBU_REGULAR_TILE_GROUP ||
++           obu_type == AV2_OBU_SWITCH ||
++           obu_type == AV2_OBU_RAS_FRAME;
++}
++
++static int read_one_obu(AVIOContext *pb, uint8_t **out_buf, int *out_size,
++                        int *out_type, int *out_is_first_tg)
++{
++    uint8_t prefix[8];
++    int prefix_len = 0;
++    uint64_t obu_size = 0;
++    int total, n;
++    uint8_t *buf;
++    int hdr0, hdr_len;
++
++    for (;;) {
++        int b = avio_r8(pb);
++        if (b < 0 || avio_feof(pb)) {
++            if (prefix_len == 0)
++                return AVERROR_EOF;
++            return AVERROR_INVALIDDATA;
++        }
++        prefix[prefix_len] = (uint8_t)b;
++        obu_size |= (uint64_t)(b & 0x7f) << (prefix_len * 7);
++        prefix_len++;
++        if (!(b & 0x80))
++            break;
++        if (prefix_len == 8)
++            return AVERROR_INVALIDDATA;
++    }
++
++    if (obu_size == 0 || obu_size > (uint64_t)(INT32_MAX - prefix_len))
++        return AVERROR_INVALIDDATA;
++
++    total = prefix_len + (int)obu_size;
++    buf = av_malloc((size_t)total);
++    if (!buf)
++        return AVERROR(ENOMEM);
++
++    memcpy(buf, prefix, (size_t)prefix_len);
++    n = avio_read(pb, buf + prefix_len, (int)obu_size);
++    if (n != (int)obu_size) {
++        av_free(buf);
++        return n < 0 ? n : AVERROR_INVALIDDATA;
++    }
++
++    hdr0 = buf[prefix_len];
++    *out_type = (hdr0 >> 2) & 0x1f;
++    hdr_len = (hdr0 & 0x80) ? 2 : 1;
++    if (is_frame_obu(*out_type) && obu_size > (uint64_t)hdr_len)
++        *out_is_first_tg = (buf[prefix_len + hdr_len] & 0x80) != 0;
++    else
++        *out_is_first_tg = 1;
++
++    *out_buf = buf;
++    *out_size = total;
++    return 0;
++}
++
++static int append_bytes(uint8_t **tu, int *tu_size, int *tu_cap,
++                        const uint8_t *data, int size)
++{
++    int need;
++    uint8_t *grown;
++    int new_cap;
++
++    if (size > INT32_MAX - *tu_size)
++        return AVERROR_INVALIDDATA;
++    need = *tu_size + size;
++    if (need > *tu_cap) {
++        new_cap = *tu_cap ? *tu_cap : 4096;
++        while (new_cap < need) {
++            if (new_cap > INT32_MAX / 2) {
++                new_cap = need;
++                break;
++            }
++            new_cap *= 2;
++        }
++        grown = av_realloc(*tu, (size_t)new_cap);
++        if (!grown)
++            return AVERROR(ENOMEM);
++        *tu = grown;
++        *tu_cap = new_cap;
++    }
++    memcpy(*tu + *tu_size, data, (size_t)size);
++    *tu_size = need;
++    return 0;
++}
 +
 +static int av2obu_read_header(AVFormatContext *s)
 +{
@@ -163,54 +284,106 @@ index 0000000..0ab8b65
 +
 +static int av2obu_read_packet(AVFormatContext *s, AVPacket *pkt)
 +{
-+    uint8_t prefix[8];
-+    int prefix_len = 0;
-+    uint64_t obu_size = 0;
-+    int total, ret, n;
++    Av2ObuDemuxContext *c = s->priv_data;
++    uint8_t *tu = NULL;
++    int tu_size = 0;
++    int tu_cap = 0;
++    int has_frame = 0;
++    int is_key = 0;
++    int ret;
 +
 +    for (;;) {
-+        int b = avio_r8(s->pb);
-+        if (b < 0 || avio_feof(s->pb)) {
-+            if (prefix_len == 0)
++        uint8_t *obu_buf = NULL;
++        int obu_size = 0;
++        int obu_type = 0;
++        int is_first_tg = 1;
++
++        if (c->pending) {
++            obu_buf = c->pending;
++            obu_size = c->pending_size;
++            obu_type = c->pending_type;
++            is_first_tg = c->pending_is_first_tg;
++            c->pending = NULL;
++            c->pending_size = 0;
++            c->pending_type = 0;
++            c->pending_is_first_tg = 1;
++        } else {
++            ret = read_one_obu(s->pb, &obu_buf, &obu_size, &obu_type, &is_first_tg);
++            if (ret == AVERROR_EOF) {
++                if (tu_size > 0)
++                    break;
 +                return AVERROR_EOF;
-+            return AVERROR_INVALIDDATA;
++            }
++            if (ret < 0) {
++                av_free(tu);
++                return ret;
++            }
 +        }
-+        prefix[prefix_len] = (uint8_t)b;
-+        obu_size |= (uint64_t)(b & 0x7f) << (prefix_len * 7);
-+        prefix_len++;
-+        if (!(b & 0x80))
++
++        if (obu_type == AV2_OBU_TEMPORAL_DELIMITER) {
++            c->uses_td = 1;
++            if (tu_size > 0) {
++                c->pending = obu_buf;
++                c->pending_size = obu_size;
++                c->pending_type = obu_type;
++                c->pending_is_first_tg = is_first_tg;
++                break;
++            }
++        } else if (!c->uses_td && has_frame &&
++                   (obu_type == AV2_OBU_SEQUENCE_HEADER ||
++                    (is_frame_obu(obu_type) && is_first_tg))) {
++            c->pending = obu_buf;
++            c->pending_size = obu_size;
++            c->pending_type = obu_type;
++            c->pending_is_first_tg = is_first_tg;
 +            break;
-+        if (prefix_len == 8)
-+            return AVERROR_INVALIDDATA;
++        }
++
++        if (obu_type == AV2_OBU_CLOSED_LOOP_KEY || obu_type == AV2_OBU_OPEN_LOOP_KEY)
++            is_key = 1;
++        if (is_frame_obu(obu_type))
++            has_frame = 1;
++
++        ret = append_bytes(&tu, &tu_size, &tu_cap, obu_buf, obu_size);
++        av_free(obu_buf);
++        if (ret < 0) {
++            av_free(tu);
++            return ret;
++        }
 +    }
 +
-+    if (obu_size > (uint64_t)(INT32_MAX - prefix_len))
-+        return AVERROR_INVALIDDATA;
-+
-+    total = prefix_len + (int)obu_size;
-+    ret = av_new_packet(pkt, total);
-+    if (ret < 0)
++    ret = av_new_packet(pkt, tu_size);
++    if (ret < 0) {
++        av_free(tu);
 +        return ret;
-+
-+    memcpy(pkt->data, prefix, (size_t)prefix_len);
-+    n = avio_read(s->pb, pkt->data + prefix_len, (int)obu_size);
-+    if (n != (int)obu_size) {
-+        av_packet_unref(pkt);
-+        return n < 0 ? n : AVERROR_INVALIDDATA;
 +    }
++    memcpy(pkt->data, tu, (size_t)tu_size);
++    av_free(tu);
 +    pkt->stream_index = 0;
 +    pkt->pts = AV_NOPTS_VALUE;
 +    pkt->dts = AV_NOPTS_VALUE;
-+    return total;
++    if (is_key)
++        pkt->flags |= AV_PKT_FLAG_KEY;
++    return tu_size;
++}
++
++static int av2obu_read_close(AVFormatContext *s)
++{
++    Av2ObuDemuxContext *c = s->priv_data;
++    av_freep(&c->pending);
++    c->pending_size = 0;
++    return 0;
 +}
 +
 +const FFInputFormat ff_av2obu_demuxer = {
-+    .p.name       = "av2obu",
-+    .p.long_name  = NULL_IF_CONFIG_SMALL("Raw AV2 length-delimited OBU"),
-+    .p.extensions = "obu",
-+    .p.flags      = AVFMT_GENERIC_INDEX,
-+    .read_header  = av2obu_read_header,
-+    .read_packet  = av2obu_read_packet,
++    .p.name         = "av2obu",
++    .p.long_name    = NULL_IF_CONFIG_SMALL("Raw AV2 length-delimited OBU"),
++    .p.extensions   = "obu",
++    .p.flags        = AVFMT_GENERIC_INDEX,
++    .priv_data_size = sizeof(Av2ObuDemuxContext),
++    .read_header    = av2obu_read_header,
++    .read_packet    = av2obu_read_packet,
++    .read_close     = av2obu_read_close,
 +};
 diff --git a/libavformat/ivfenc.c b/libavformat/ivfenc.c
 index 9feaea3..361d49d 100644
@@ -246,6 +419,32 @@ index 9feaea3..361d49d 100644
      { AV_CODEC_ID_NONE, 0 }
  };
  
+diff --git a/libavformat/rawenc.c b/libavformat/rawenc.c
+index cf298d2..0626995 100644
+--- a/libavformat/rawenc.c
++++ b/libavformat/rawenc.c
+@@ -565,6 +565,21 @@ const FFOutputFormat ff_mpeg2video_muxer = {
+ };
+ #endif
+ 
++#if CONFIG_AV2OBU_MUXER
++const FFOutputFormat ff_av2obu_muxer = {
++    .p.name            = "av2obu",
++    .p.long_name       = NULL_IF_CONFIG_SMALL("Raw AV2 length-delimited OBU"),
++    .p.extensions      = "obu",
++    .p.audio_codec     = AV_CODEC_ID_NONE,
++    .p.video_codec     = AV_CODEC_ID_AV2,
++    .p.subtitle_codec  = AV_CODEC_ID_NONE,
++    .flags_internal    = FF_OFMT_FLAG_MAX_ONE_OF_EACH |
++                         FF_OFMT_FLAG_ONLY_DEFAULT_CODECS,
++    .write_packet      = ff_raw_write_packet,
++    .p.flags           = AVFMT_NOTIMESTAMPS,
++};
++#endif
++
+ #if CONFIG_OBU_MUXER
+ static int obu_check_bitstream(AVFormatContext *s, AVStream *st,
+                                const AVPacket *pkt)
 diff --git a/libavformat/riff.c b/libavformat/riff.c
 index ca81b48..35545d3 100644
 --- a/libavformat/riff.c

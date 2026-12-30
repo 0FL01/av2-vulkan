@@ -178,6 +178,11 @@ impl Encoder {
         Ok(())
     }
 
+    /// Makes the next picture a key frame.
+    pub fn force_key_frame(&mut self) {
+        self.position = 0;
+    }
+
     fn header(&self, is_key: bool) -> Result<FrameHeader> {
         let (seq, settings) = (&self.sequence, &self.settings);
         let mut header = if is_key {

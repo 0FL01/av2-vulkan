@@ -53,19 +53,44 @@ Ordered by current plan.
    (`device` wait 0.2 ms; inter `parse` e.g. frame 6 1.9→1.4, frame 12 3.0→1.9,
    frame 14 2.0→1.5 ms).
 
+   Update 4 (2026-12-30): in `predict.rs`, added leading-zero `Dependencies::ends`,
+   fused `Dependencies::add_tx` (avoiding `self.around` copies), specialized
+   `find_row`/`find_col` fast paths in `Writers::find`, and hoisted `my_run` in
+   `Blocks::runs`; in `frame.rs`, overlapped key-frame `FilterInput::new` with
+   `PredictInput::new` via `context.team.scope`. `bench_decode` (all 34
+   `tears1080` and 18 `tears4k` frames match CPU): key-frame `prep` dropped
+   16.04→14.39 ms on `clips/tears1080.obu` (under shared-PC load: 362.3/376.4 fps
+   1080p, 124.9/132.9 fps 4K).
+
+   **Remaining decoder GPU migration roadmap:**
+   - **Temporal motion-field projection & MV storage (`motion` + `save`):** move
+     the 8×8 projection (`motion/field.rs`) and refined-MV storage onto Vulkan
+     compute / keep MV fields resident in VRAM to break the CPU↔GPU motion-wait
+     ping-pong (~1.5–2.7 ms `motion` + ~0.5–0.8 ms `save` at 1080p; ~6–8 ms +
+     ~2–3 ms at 4K).
+   - **In-loop filter edge/parameter prep (`FilterInput`):** generate per-edge
+     deblocking levels and filter masks directly on the GPU from compact parsed
+     block records to trim CPU `prep`.
+
 2. **Encoder: reach at least parity with AVM `avmenc` per bit.** PARTIAL: at the fastest
    setting of AVM, luma needs 6 to 13% more data and chroma 48 to 92% on small parts of a
    film. Numbers and the next steps are in docs/encoder.md.
 
-3. **FFmpeg integration & real-world transcode test.** PARTIAL (decoder done):
+3. **FFmpeg integration & real-world transcode test.** DONE:
    FFmpeg 7.1 builds and links against `libav2` via
    `contrib/ffmpeg-av2/build-ffmpeg.sh` + `ffmpeg-7.1-av2.patch` (adds
-   `AV_CODEC_ID_AV2`, `AV02` IVF tags, `av2obu` demuxer, and `libav2dec.c`),
-   verified bit-exact vs `av2dec`/`av2dec-gpu` on `coarse.obu` (CPU & GPU) and
-   `clips/tears1080.obu` (33 shown frames on GPU with `-fps_mode passthrough`).
-   Still open: add an FFI encoder API + `libav2enc.c` wrapper once encoder parity
-   is ready, then transcode representative local movies to AV2 via FFmpeg with our
-   codec to validate end-to-end encoding, muxing, and playback.
+   `AV_CODEC_ID_AV2`, `AV02` IVF tags, Temporal-Unit-framed `av2obu` demuxer,
+   `av2obu` muxer, zero-copy `AVBufferRef` + packed 8-bit `libav2dec.c`, and
+   `libav2enc.c` wrapping `av2-ffi`'s `av2_encoder_*` API). Verified bit-exact
+   vs `av2dec`/`av2dec-gpu` on `coarse.obu` (CPU & GPU), `10bit.obu` (CPU & GPU),
+   `clips/tears1080.obu` (33 shown frames + remuxed `AV02` IVF), and 3
+   representative transcoded clips (H.264 1080p edge-padded `1920x800→1920x832`
+   to `.ivf`, HEVC 10-bit 4K HDR scaled to `1280x576` to `.ivf`, and animated
+   HEVC 10-bit 1080p scaled to `1280x704` to `.obu`; all 3 decode bit-exact
+   across FFmpeg GPU, FFmpeg CPU, and `av2dec-gpu`). Those clips came from the
+   encoder that `main` had before 31 December. The combined one passed the same check with
+   two small clips (contrib/ffmpeg-av2/README.md); real films are still to do, and so are
+   10 bits in the C encoder API and an AV2 parser for keyframe flags in IVF.
 
 ## Unexplained: driver resets on the Radeon 7900 XT
 

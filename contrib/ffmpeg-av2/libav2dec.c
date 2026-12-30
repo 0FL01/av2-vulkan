@@ -17,6 +17,7 @@
 
 #include <av2.h>
 
+#include "libavutil/buffer.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
 #include "libavutil/pixfmt.h"
@@ -64,30 +65,12 @@ static enum AVPixelFormat map_pix_fmt(const Av2Picture *pic)
     return AV_PIX_FMT_NONE;
 }
 
-static void copy_plane(AVFrame *dst, int plane, const Av2Picture *src,
-                       int width, int height)
+static void libav2_picture_unref_cb(void *opaque, uint8_t *data)
 {
-    if (!src->data[plane])
-        return;
-    const uint8_t *src_bytes = (const uint8_t *)src->data[plane];
-    const ptrdiff_t src_stride = src->stride[plane]; /* in 16-bit samples */
-    uint8_t *dst_bytes = dst->data[plane];
-    const ptrdiff_t dst_stride = dst->linesize[plane]; /* in bytes */
-
-    if (src->bpc == 8) {
-        for (int y = 0; y < height; y++) {
-            const uint16_t *row = (const uint16_t *)(src_bytes + (size_t)y * (size_t)src_stride * 2);
-            uint8_t *out = dst_bytes + (size_t)y * (size_t)dst_stride;
-            for (int x = 0; x < width; x++)
-                out[x] = (uint8_t)row[x];
-        }
-    } else {
-        for (int y = 0; y < height; y++) {
-            const uint16_t *row = (const uint16_t *)(src_bytes + (size_t)y * (size_t)src_stride * 2);
-            uint8_t *out = dst_bytes + (size_t)y * (size_t)dst_stride;
-            memcpy(out, row, (size_t)width * 2);
-        }
-    }
+    Av2Picture *pic = opaque;
+    (void)data;
+    av2_picture_unref(pic);
+    av_free(pic);
 }
 
 static av_cold int libav2_init(AVCodecContext *avctx)
@@ -99,6 +82,7 @@ static av_cold int libav2_init(AVCodecContext *avctx)
     settings.use_gpu = ctx->gpu;
     settings.gpu_name = ctx->gpu_name;
     settings.max_frame_pixels = ctx->max_frame_pixels > 0 ? (uint64_t)ctx->max_frame_pixels : 0;
+    settings.pack_8bit = 1;
 
     if (av2_decoder_open(&ctx->dec, &settings) != AV2_OK) {
         av_log(avctx, AV_LOG_ERROR, "Failed to open av2-vulkan decoder\n");
@@ -116,47 +100,68 @@ static int libav2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
         Av2Picture pic;
         int ret = av2_get_picture(ctx->dec, &pic);
         if (ret == AV2_OK) {
+            Av2Picture *pic_ref;
+            size_t buf_size;
+            int p;
             enum AVPixelFormat pix_fmt = map_pix_fmt(&pic);
-            if (pix_fmt == AV_PIX_FMT_NONE) {
+            if (pix_fmt == AV_PIX_FMT_NONE || (pic.sample_bytes != 1 && pic.sample_bytes != 2)) {
                 av2_picture_unref(&pic);
                 return AVERROR_INVALIDDATA;
             }
-            avctx->pix_fmt = pix_fmt;
-            avctx->width = pic.width;
-            avctx->height = pic.height;
-            avctx->coded_width = pic.coded_width;
-            avctx->coded_height = pic.coded_height;
-
-            ret = ff_get_buffer(avctx, frame, 0);
-            if (ret < 0) {
+            pic_ref = av_malloc(sizeof(*pic_ref));
+            if (!pic_ref) {
                 av2_picture_unref(&pic);
+                return AVERROR(ENOMEM);
+            }
+            *pic_ref = pic;
+
+            buf_size = (size_t)pic_ref->height * (size_t)pic_ref->stride[0] * (size_t)pic_ref->sample_bytes;
+            frame->buf[0] = av_buffer_create((uint8_t *)pic_ref->data[0], buf_size,
+                                             libav2_picture_unref_cb, pic_ref,
+                                             AV_BUFFER_FLAG_READONLY);
+            if (!frame->buf[0]) {
+                av2_picture_unref(pic_ref);
+                av_free(pic_ref);
+                return AVERROR(ENOMEM);
+            }
+
+            avctx->pix_fmt = pix_fmt;
+            avctx->width = pic_ref->width;
+            avctx->height = pic_ref->height;
+            avctx->coded_width = pic_ref->coded_width;
+            avctx->coded_height = pic_ref->coded_height;
+
+            for (p = 0; p < 3; p++) {
+                if (pic_ref->data[p]) {
+                    frame->data[p] = (uint8_t *)pic_ref->data[p];
+                    frame->linesize[p] = (int)(pic_ref->stride[p] * pic_ref->sample_bytes);
+                } else {
+                    frame->data[p] = NULL;
+                    frame->linesize[p] = 0;
+                }
+            }
+            frame->data[3] = NULL;
+            frame->linesize[3] = 0;
+
+            frame->width = pic_ref->width;
+            frame->height = pic_ref->height;
+            frame->format = pix_fmt;
+            ret = ff_decode_frame_props(avctx, frame);
+            if (ret < 0) {
+                av_frame_unref(frame);
                 return ret;
             }
 
-            copy_plane(frame, 0, &pic, pic.width, pic.height);
-            if (pic.layout != AV2_PIXEL_LAYOUT_I400) {
-                int ss_x = (pic.layout == AV2_PIXEL_LAYOUT_I420 || pic.layout == AV2_PIXEL_LAYOUT_I422);
-                int ss_y = (pic.layout == AV2_PIXEL_LAYOUT_I420);
-                int cw = (pic.width + ss_x) >> ss_x;
-                int ch = (pic.height + ss_y) >> ss_y;
-                copy_plane(frame, 1, &pic, cw, ch);
-                copy_plane(frame, 2, &pic, cw, ch);
-            }
-
-            frame->pts = (pic.pts != AV2_NOPTS_VALUE) ? pic.pts : AV_NOPTS_VALUE;
-            frame->width = pic.width;
-            frame->height = pic.height;
-            frame->format = pix_fmt;
-            frame->color_primaries = (enum AVColorPrimaries)pic.color_primaries;
-            frame->color_trc = (enum AVColorTransferCharacteristic)pic.transfer_characteristics;
-            frame->colorspace = (enum AVColorSpace)pic.matrix_coefficients;
-            frame->color_range = pic.full_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
-            if (pic.sar_num > 0 && pic.sar_den > 0) {
-                AVRational sar = { (int)pic.sar_num, (int)pic.sar_den };
+            frame->pts = (pic_ref->pts != AV2_NOPTS_VALUE) ? pic_ref->pts : AV_NOPTS_VALUE;
+            frame->color_primaries = (enum AVColorPrimaries)pic_ref->color_primaries;
+            frame->color_trc = (enum AVColorTransferCharacteristic)pic_ref->transfer_characteristics;
+            frame->colorspace = (enum AVColorSpace)pic_ref->matrix_coefficients;
+            frame->color_range = pic_ref->full_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+            if (pic_ref->sar_num > 0 && pic_ref->sar_den > 0) {
+                AVRational sar = { (int)pic_ref->sar_num, (int)pic_ref->sar_den };
                 frame->sample_aspect_ratio = sar;
                 avctx->sample_aspect_ratio = sar;
             }
-            av2_picture_unref(&pic);
             return 0;
         }
         if (ret == AV2_ERROR) {
@@ -245,6 +250,6 @@ const FFCodec ff_libav2_decoder = {
     .close          = libav2_close,
     .flush          = libav2_flush,
     FF_CODEC_RECEIVE_FRAME_CB(libav2_receive_frame),
-    .p.capabilities = AV_CODEC_CAP_DELAY | AV_CODEC_CAP_DR1,
+    .p.capabilities = AV_CODEC_CAP_DELAY,
     .p.priv_class   = &libav2_class,
 };

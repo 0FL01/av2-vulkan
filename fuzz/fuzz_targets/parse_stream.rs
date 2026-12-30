@@ -1,6 +1,6 @@
 #![no_main]
 
-use av2_bitstream::{ObuIter, StreamParser};
+use av2_bitstream::{ObuIter, StreamParser, parse_ivf};
 use av2_decoder::Decoder;
 use libfuzzer_sys::fuzz_target;
 
@@ -23,4 +23,17 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     let _ = decoder.finish();
+
+    if let Ok((_hdr, frames)) = parse_ivf(data) {
+        let mut ivf_dec = Decoder::default();
+        ivf_dec.set_max_frame_pixels(MAX_PIXELS);
+        'outer: for frame in frames {
+            for obu in ObuIter::new(frame.data) {
+                if ivf_dec.decode(&obu).is_err() {
+                    break 'outer;
+                }
+            }
+        }
+        let _ = ivf_dec.finish();
+    }
 });

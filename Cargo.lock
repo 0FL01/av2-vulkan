@@ -130,6 +130,8 @@ version = "0.1.0"
 dependencies = [
  "av2-bitstream",
  "av2-decoder",
+ "av2-dsp",
+ "av2-encoder",
  "av2-gpu",
 ]
 

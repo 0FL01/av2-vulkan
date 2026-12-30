@@ -176,7 +176,6 @@ impl PreparedFrame {
             Submissions::Split => Bands::of(&frame),
             Submissions::Frame => Bands::whole(&frame),
         };
-        let filters = FilterInput::new(&frame, &layouts);
         let mut band_steps = if header.inter.is_none() && !has_copies {
             vec![Vec::new(); bands.count()]
         } else {
@@ -188,7 +187,26 @@ impl PreparedFrame {
         let can_wait = context.runs_all_workgroups;
         let pool = &context.writers;
         let exact = !has_copies || header.inter.is_none();
-        let (predict, deferred) = if exact {
+        let (predict, deferred, filters) = if exact && header.inter.is_none() {
+            context.team.scope(|scope| {
+                let filters_handle = scope.spawn(|| FilterInput::new(&frame, &layouts));
+                let input = PredictInput::new(
+                    &frame,
+                    blocks,
+                    bands,
+                    |band| std::mem::take(&mut band_steps[band]),
+                    &layouts,
+                    can_wait,
+                    pool,
+                );
+                let filters = match filters_handle {
+                    Ok(h) => h.join().expect("filter preparation worker panicked"),
+                    Err(_) => FilterInput::new(&frame, &layouts),
+                };
+                (Some(input), None, filters)
+            })
+        } else if exact {
+            let filters = FilterInput::new(&frame, &layouts);
             let input = PredictInput::new(
                 &frame,
                 blocks,
@@ -198,9 +216,10 @@ impl PreparedFrame {
                 can_wait,
                 pool,
             );
-            (Some(input), None)
+            (Some(input), None, filters)
         } else {
-            (None, Some(blocks))
+            let filters = FilterInput::new(&frame, &layouts);
+            (None, Some(blocks), filters)
         };
         let times = FrameTimes { prepare: start.elapsed(), ..FrameTimes::default() };
         Self { frame, submissions, bands, layouts, transforms, predict, deferred, filters, times }

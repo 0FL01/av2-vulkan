@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds FFmpeg 7.1 with the av2-vulkan libav2 decoder integrated.
+# Builds FFmpeg 7.1 with the av2-vulkan libav2 decoder and encoder integrated.
 # Works on Linux and Windows (Git Bash + MinGW-w64 GCC + gmake/make).
 set -euo pipefail
 
@@ -26,10 +26,13 @@ if [ ! -d "$ffmpeg_dir/.git" ]; then
     git clone --depth 1 --branch release/7.1 https://github.com/FFmpeg/FFmpeg.git "$ffmpeg_dir"
 fi
 
-if ! git -C "$ffmpeg_dir" grep -q "AV_CODEC_ID_AV2" -- libavcodec/codec_id.h; then
-    git -C "$ffmpeg_dir" apply "$repo_root/contrib/ffmpeg-av2/ffmpeg-7.1-av2.patch"
-fi
+# Reset tracked files and remove previously added patch files so patch updates apply cleanly.
+git -C "$ffmpeg_dir" checkout -- .
+rm -f "$ffmpeg_dir/libavformat/av2obu.c"
+git -C "$ffmpeg_dir" apply "$repo_root/contrib/ffmpeg-av2/ffmpeg-7.1-av2.patch"
+
 cp -f "$repo_root/contrib/ffmpeg-av2/libav2dec.c" "$ffmpeg_dir/libavcodec/libav2dec.c"
+cp -f "$repo_root/contrib/ffmpeg-av2/libav2enc.c" "$ffmpeg_dir/libavcodec/libav2enc.c"
 if [ -f "$repo_root/target/release/av2.dll" ]; then
     cp -f "$repo_root/target/release/av2.dll" "$ffmpeg_dir/av2.dll"
 fi
@@ -41,11 +44,11 @@ cd "$ffmpeg_dir"
     --enable-ffmpeg --enable-ffprobe \
     --enable-protocol=file,pipe \
     --enable-demuxer=ivf,av2obu,rawvideo,yuv4mpegpipe,matroska,mov \
-    --enable-muxer=ivf,rawvideo,yuv4mpegpipe,null,framehash,md5,matroska,mp4 \
+    --enable-muxer=ivf,av2obu,rawvideo,yuv4mpegpipe,null,framehash,md5,matroska,mp4 \
     --enable-decoder=libav2,rawvideo,h264,hevc,av1,vp9 \
-    --enable-encoder=rawvideo,wrapped_avframe \
+    --enable-encoder=libav2,rawvideo,wrapped_avframe \
     --enable-parser=h264,hevc,av1,vp9 \
-    --enable-filter=scale,format,null,fps \
+    --enable-filter=scale,format,null,fps,psnr,ssim,crop,pad \
     --enable-bsf=extract_extradata \
     --enable-libav2 \
     --extra-cflags="-I$prefix_dir/include" \
