@@ -556,7 +556,7 @@ int paletteSample(int x, int y) {
 
 // ----- Changes of inter prediction -----
 
-int bawpAlpha, bawpBeta;
+shared int bawpAlpha, bawpBeta;
 
 // The product of values that are not negative, divided by a power of two.
 int mulShift(int a, int b, int shift) {
@@ -704,7 +704,7 @@ void waitForBlocks(uint id, uint index) {
             gl_SemanticsRelaxed) == 0) {}
     }
     controlBarrier(gl_ScopeWorkgroup, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
-        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+        gl_SemanticsAcquire | gl_SemanticsMakeVisible);
 }
 
 void completeBlock(uint id, uint index) {
@@ -715,10 +715,10 @@ void completeBlock(uint id, uint index) {
         return;
     }
     controlBarrier(gl_ScopeWorkgroup, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
-        gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+        gl_SemanticsRelease | gl_SemanticsMakeAvailable);
     if (id == 0) {
         atomicStore(complete[index], 1u, gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
-            gl_SemanticsRelease | gl_SemanticsMakeAvailable);
+            gl_SemanticsRelease);
     }
 }
 
@@ -835,13 +835,23 @@ void reconstruct(uint id) {
     barrier();
 
     if (kind == BAWP) {
-        Bawp bawp = bawps[block.map];
-        bawpAlpha = bawp.scale;
-        bawpModel(bawp, 0, bawpAlpha, bawpBeta);
-        if (planeIndex > 0) bawpModel(bawp, 1, bawpAlpha, bawpBeta);
+        if (id == 0) {
+            Bawp bawp = bawps[block.map];
+            int a = bawp.scale, b;
+            bawpModel(bawp, 0, a, b);
+            if (planeIndex > 0) bawpModel(bawp, 1, a, b);
+            bawpAlpha = a;
+            bawpBeta = b;
+        }
+        barrier();
     } else if (kind == COPY && block.alpha > 0) {
-        bawpAlpha = 0;
-        bawpModel(bawps[block.alpha - 1], 0, bawpAlpha, bawpBeta);
+        if (id == 0) {
+            int a = 0, b;
+            bawpModel(bawps[block.alpha - 1], 0, a, b);
+            bawpAlpha = a;
+            bawpBeta = b;
+        }
+        barrier();
     }
 
     // 3. Samples, in pairs
