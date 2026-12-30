@@ -169,7 +169,11 @@ impl PreparedFrame {
             Submissions::Frame => Bands::whole(&frame),
         };
         let filters = FilterInput::new(&frame, &layouts);
-        let mut band_steps = all_band_blends(&frame, &motion, bands);
+        let mut band_steps = if header.inter.is_none() && !has_copies {
+            vec![Vec::new(); bands.count()]
+        } else {
+            all_band_blends(&frame, &motion, bands)
+        };
         let blended = BlendedSet::from_bands(parsed.blocks.len(), &band_steps);
         let (blocks, transforms) =
             PreparedBlocks::new(&frame, &layouts, bands, &blended, &context.team);

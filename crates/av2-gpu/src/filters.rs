@@ -127,29 +127,43 @@ impl FilterInput {
         let tip = tip_output(h);
         let bit_depth = u32::from(seq.bit_depth);
         let (mi_rows, mi_cols) = (h.mi_rows as usize, h.mi_cols as usize);
-        let mut side = Vec::new();
+        let cell_cols = mi_cols.div_ceil(16);
+        let mut side = Vec::with_capacity(4 * 1024 + cell_cols * mi_rows.div_ceil(16) * 10 + 1024);
 
         // Deblocking thresholds: 512 pairs for each filter level.
+        let mut table_keys: [(i32, i32); 4] = [(0, 0); 4];
         for i in 0..4 {
             let plane = [0, 0, 1, 2][i];
-            for qindex in 0..512 {
-                let delta = h.quant.ac_delta[plane];
-                let q = if qindex == 0 && delta <= 0 {
-                    0
-                } else {
-                    (qindex + delta).clamp(1, h.quant.max_q)
-                };
-                // DF_DELTA_SCALE is 8.
-                let level = match tip {
-                    Some(_) => h.quant.base_q_idx + delta,
-                    None => q + 8 * h.deblock_delta_q[i],
-                };
+            let delta = h.quant.ac_delta[plane];
+            let key = (delta, h.deblock_delta_q[i]);
+            table_keys[i] = key;
+            if let Some(prev) = table_keys[..i].iter().position(|&k| k == key) {
+                side.extend_from_within(prev * 1024..(prev + 1) * 1024);
+                continue;
+            }
+            if tip.is_some() {
+                let level = h.quant.base_q_idx + delta;
                 let (q, s) = deblock::thresholds(level, h.quant.quantizer(level, 0), bit_depth);
-                side.extend([q, s]);
+                side.extend(std::iter::repeat_n([q, s], 512).flatten());
+                continue;
+            }
+            let max_q = h.quant.max_q;
+            let mut qindex = 0;
+            while qindex < 512 {
+                let q =
+                    if qindex == 0 && delta <= 0 { 0 } else { (qindex + delta).clamp(1, max_q) };
+                // DF_DELTA_SCALE is 8.
+                let level = q + 8 * key.1;
+                let (tq, ts) = deblock::thresholds(level, h.quant.quantizer(level, 0), bit_depth);
+                if qindex > 0 && qindex + delta >= max_q {
+                    side.extend(std::iter::repeat_n([tq, ts], (512 - qindex) as usize).flatten());
+                    break;
+                }
+                side.extend([tq, ts]);
+                qindex += 1;
             }
         }
 
-        let cell_cols = mi_cols.div_ceil(16);
         let cells = side.len();
         for row in (0..mi_rows).step_by(16) {
             for col in (0..mi_cols).step_by(16) {

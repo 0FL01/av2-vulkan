@@ -314,11 +314,15 @@ impl Writers {
             return;
         }
         let mut row = y;
-        while row < y + h && row * stride + end <= units.len() {
+        while row < y + h {
+            let row_start = row * stride;
+            if row_start + end > units.len() {
+                break;
+            }
             // Units of the same block give the same result, so they can be skipped.
             let (mut column, mut next_row) = (x, usize::MAX);
             while column < end {
-                let writer = units[row * stride + column];
+                let writer = units[row_start + column];
                 let block = writer.wrapping_sub(self.first + 1) as usize;
                 let (right, below) =
                     self.ends.get(block).map_or((0, 0), |&(x, y)| (x.into(), y.into()));
@@ -409,21 +413,27 @@ impl Writers {
 
     /// Notes that the block with this index in its band writes a rectangle of samples.
     fn write(&mut self, index: u32, plane: usize, (x, y): (usize, usize), (w, h): (usize, usize)) {
+        let value = self.earlier + index + 1;
+        let stride = self.stride[plane];
+        if w == 4 && h == 4 {
+            self.units[plane][y / 4 * stride + x / 4] = value;
+            return;
+        }
         for row in y / 4..(y + h) / 4 {
-            let start = row * self.stride[plane] + x / 4;
-            self.units[plane][start..start + w / 4].fill(self.earlier + index + 1);
+            let start = row * stride + x / 4;
+            self.units[plane][start..start + w / 4].fill(value);
         }
     }
 }
 
 impl Dependencies {
-    fn new(writers: Writers, is_disjoint: bool) -> Self {
+    fn new(writers: Writers, is_disjoint: bool, capacity: usize) -> Self {
         Self {
             writers,
             is_disjoint,
-            levels: Vec::new(),
-            ends: Vec::new(),
-            lists: Vec::new(),
+            levels: Vec::with_capacity(capacity),
+            ends: Vec::with_capacity(capacity),
+            lists: Vec::with_capacity(capacity.saturating_mul(3)),
             around: Vec::new(),
         }
     }
@@ -577,8 +587,26 @@ impl Blocks {
             let own = list(i as usize);
             // A block can only wait for its own and earlier runs. It is best in the last one
             // of these if it needs the end of that run.
-            let last = own.iter().map(|&other| run_of[other as usize]).max();
-            let run = last.filter(|&run| own.contains(&runs[run as usize].0));
+            let mut max_run: Option<u32> = None;
+            let mut needs_end = false;
+            for &other in own {
+                let r = run_of[other as usize];
+                match max_run {
+                    None => {
+                        max_run = Some(r);
+                        needs_end = other == runs[r as usize].0;
+                    }
+                    Some(cur) if r > cur => {
+                        max_run = Some(r);
+                        needs_end = other == runs[r as usize].0;
+                    }
+                    Some(cur) if r == cur && other == runs[r as usize].0 => {
+                        needs_end = true;
+                    }
+                    _ => {}
+                }
+            }
+            let run = max_run.filter(|_| needs_end);
             run_of[i as usize] = match run {
                 Some(run) => {
                     let (end, length) = &mut runs[run as usize];
@@ -1034,16 +1062,25 @@ impl PredictInput {
             first_blend: 0,
             blends: Vec::new(),
             bawps: Vec::new(),
-            dependencies: Dependencies::new(pool.take(layouts, ss), !frame.has_motion()),
+            dependencies: Dependencies::new(
+                pool.take(layouts, ss),
+                !frame.has_motion(),
+                parsed.tx_blocks.len(),
+            ),
             last_blended: None,
         };
+        let mut by_band = vec![Vec::new(); bands.count()];
+        for (idx, piece) in pieces.iter().enumerate() {
+            by_band[piece.band].push(idx);
+        }
         let bands = (0..bands.count()).map(|band| {
             let blends = blends(band);
             let mut blends = blends.iter().peekable();
-            let pieces = || pieces.iter().filter(|piece| piece.band == band);
-            blocks.first_blend = pieces().map(|piece| piece.blocks.len()).sum();
+            let band_pieces = &by_band[band];
+            blocks.first_blend = band_pieces.iter().map(|&i| pieces[i].blocks.len()).sum();
             let mut record = 0;
-            for piece in pieces() {
+            for &i in band_pieces {
+                let piece = &pieces[i];
                 let txs = &parsed.tx_blocks[piece.first..];
                 for (tx, reads) in txs.iter().zip(&piece.reads) {
                     while let Some(step) = blends.next_if(|step| step.block <= tx.block) {
