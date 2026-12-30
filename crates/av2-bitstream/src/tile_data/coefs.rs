@@ -74,15 +74,24 @@ impl Default for Levels {
 impl Levels {
     const STRIDE: usize = 32 + 4;
 
-    /// Sum of the neighbors at `offsets`, each limited to `max`.
-    #[inline]
-    fn sum(&self, row: usize, col: usize, offsets: &[[u8; 2]], max: u8) -> usize {
+    /// Sum of the neighbors at a fixed number of `offsets`, each limited to `max`.
+    #[inline(always)]
+    fn sum_fixed<const N: usize>(
+        &self,
+        row: usize,
+        col: usize,
+        offsets: &[[u8; 2]; N],
+        max: u8,
+    ) -> usize {
         // One check of the position is enough, because offsets are at most 4.
         let start = row * Self::STRIDE + col;
         let near: &[u8; 4 * Self::STRIDE + 1] =
             self.0[start..][..4 * Self::STRIDE + 1].try_into().expect("same length");
-        let at = |o: &[u8; 2]| near[usize::from(o[0]) * Self::STRIDE + usize::from(o[1])].min(max);
-        offsets.iter().map(at).sum::<u8>().into()
+        let mut sum = 0u8;
+        for o in offsets {
+            sum += near[usize::from(o[0]) * Self::STRIDE + usize::from(o[1])].min(max);
+        }
+        usize::from(sum)
     }
 
     /// Sum of the left and the above level, each limited to `max`.
@@ -577,8 +586,11 @@ impl<S: Symbols> TileParser<'_, S> {
         let split = |pos: u16| (usize::from(pos >> w_log2), usize::from(pos) & (tw - 1));
         let two_d = class == TxClass::TwoD;
         let offsets = &SIG_REF_DIFF_OFFSET[class as usize];
-        // The first offsets are the same for both kinds of context.
-        let br_offsets = &offsets[..if two_d || plane == 0 { 3 } else { 2 }];
+        // Fixed-size slices allow full unrolling in the hot coefficient loops.
+        let br_first2: &[[u8; 2]; 2] = offsets[..2].try_into().unwrap();
+        let br_first3: &[[u8; 2]; 3] = offsets[..3].try_into().unwrap();
+        let tail3: &[[u8; 2]; 3] = offsets[2..].try_into().unwrap();
+        let chroma_br_3 = two_d || plane == 0;
 
         let mut tcq_state = 0;
         let mut non_zero = 0;
@@ -603,12 +615,16 @@ impl<S: Symbols> TileParser<'_, S> {
                 let parity_coded = hidden && c == 0;
                 let limit = if low && !parity_coded { 5 } else { 3 };
                 let mag = if plane > 0 {
-                    level.sum(row, col, br_offsets, limit)
+                    if chroma_br_3 {
+                        level.sum_fixed(row, col, br_first3, limit)
+                    } else {
+                        level.sum_fixed(row, col, br_first2, limit)
+                    }
                 } else if two_d {
-                    level.sum(row, col, offsets, limit)
+                    level.sum_fixed(row, col, offsets, limit)
                 } else {
-                    level.sum(row, col, &offsets[..2], limit)
-                        + level.sum(row, col, &offsets[2..], 3)
+                    level.sum_fixed(row, col, br_first2, limit)
+                        + level.sum_fixed(row, col, tail3, 3)
                 };
                 let ctx = (mag + 1) >> 1;
                 let tcq = usize::from(tcq_state >> 1 & 1);
@@ -650,7 +666,12 @@ impl<S: Symbols> TileParser<'_, S> {
             } as u8;
             let base_levels = if low { LF_NUM_BASE_LEVELS } else { NUM_BASE_LEVELS };
             if value > base_levels && !(low && plane > 0) {
-                let mag = ((level.sum(row, col, br_offsets, 5) + 1) >> 1).min(6);
+                let sum = if chroma_br_3 {
+                    level.sum_fixed(row, col, br_first3, 5)
+                } else {
+                    level.sum_fixed(row, col, br_first2, 5)
+                };
+                let mag = ((sum + 1) >> 1).min(6);
                 value += if plane > 0 {
                     sym.symbol(&mut cdf.coeff_br_uv[mag.min(3)])
                 } else if low {

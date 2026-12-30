@@ -65,10 +65,12 @@ pub(super) struct Stack {
     pub global_mvs: [Mv; 2],
     pruning: Pruning,
     /// DerivedStackMv
-    derived: Vec<[Mv; 2]>,
+    derived: [[Mv; 2]; DERIVED_SIZE],
+    derived_len: usize,
     derived_pruning: Pruning,
     /// SingleRefFrame and SingleMv
-    singles: Vec<(i8, Mv)>,
+    singles: [(i8, Mv); DERIVED_SIZE],
+    singles_len: usize,
     single_pruning: Pruning,
 }
 
@@ -104,10 +106,11 @@ impl Stack {
     }
 
     fn add_derived(&mut self, mvs: [Mv; 2]) {
-        if self.derived_pruning.position(&self.derived, |&d| d == mvs).is_none()
-            && self.derived.len() < DERIVED_SIZE
+        if self.derived_pruning.position(&self.derived[..self.derived_len], |&d| d == mvs).is_none()
+            && self.derived_len < DERIVED_SIZE
         {
-            self.derived.push(mvs);
+            self.derived[self.derived_len] = mvs;
+            self.derived_len += 1;
         }
     }
 
@@ -116,7 +119,9 @@ impl Stack {
         if self.count >= max {
             return;
         }
-        for mvs in std::mem::take(&mut self.derived) {
+        let derived_len = std::mem::take(&mut self.derived_len);
+        for i in 0..derived_len {
+            let mvs = self.derived[i];
             let found = self.pruning.position(&self.candidates[..self.count], |c| c.mvs == mvs);
             if found.is_none() && self.count < max {
                 self.push(Candidate { mvs, ..Candidate::NONE });
@@ -195,9 +200,11 @@ impl BlockDeriver<'_, '_> {
             warp_count: 0,
             global_mvs: [self.global_mv(target, 0), [0; 2]],
             pruning: pruning(MAX_COMPARISONS),
-            derived: Vec::new(),
+            derived: [[[0; 2]; 2]; DERIVED_SIZE],
+            derived_len: 0,
             derived_pruning: pruning(MAX_DERIVED_COMPARISONS),
-            singles: Vec::new(),
+            singles: [(0, [0; 2]); DERIVED_SIZE],
+            singles_len: 0,
             single_pruning: pruning(MAX_DERIVED_COMPARISONS),
         };
         if compound {
@@ -594,7 +601,7 @@ impl BlockDeriver<'_, '_> {
                 if let (Some(theirs), [Some(a), Some(b)]) = (trajectory(refs[list]), ours) {
                     let mv = self.candidate_mv(at, list, None);
                     // Comparisons do not count if the stack is full.
-                    if stack.derived.len() < DERIVED_SIZE {
+                    if stack.derived_len < DERIVED_SIZE {
                         stack.add_derived([shift(mv, a, theirs), shift(mv, b, theirs)]);
                     }
                 }
@@ -603,17 +610,24 @@ impl BlockDeriver<'_, '_> {
         let Some(ours) = target.refs.iter().position(|r| refs.contains(r)) else { return };
         let list = usize::from(refs[0] != target.refs[ours]);
         let mv = self.candidate_mv(at, list, Some(stack.global_mvs[ours]));
-        if stack.derived.len() < DERIVED_SIZE {
-            let other = stack.singles.iter().find(|s| s.0 == target.refs[1 - ours]).copied();
+        if stack.derived_len < DERIVED_SIZE {
+            let other = stack.singles[..stack.singles_len]
+                .iter()
+                .find(|s| s.0 == target.refs[1 - ours])
+                .copied();
             if let Some((_, other)) = other {
                 stack.add_derived(if ours == 0 { [mv, other] } else { [other, mv] });
             }
         }
         let new = (target.refs[ours], mv);
-        if stack.single_pruning.position(&stack.singles, |&s| s == new).is_none()
-            && stack.singles.len() < DERIVED_SIZE
+        if stack
+            .single_pruning
+            .position(&stack.singles[..stack.singles_len], |&s| s == new)
+            .is_none()
+            && stack.singles_len < DERIVED_SIZE
         {
-            stack.singles.push(new);
+            stack.singles[stack.singles_len] = new;
+            stack.singles_len += 1;
         }
     }
 

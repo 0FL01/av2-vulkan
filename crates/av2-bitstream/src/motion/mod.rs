@@ -564,8 +564,8 @@ impl<'d, 'a> BlockDeriver<'d, 'a> {
             motion_mode::LOCALWARP => {
                 let mut params = [DEFAULT_WARP_PARAMS; 2];
                 for list in 0..1 + usize::from(compound) {
-                    let samples = self.warp_samples(&target, refs[list]);
-                    params[list] = warp::fit(&samples, area, mvs[list]);
+                    let (samples, len) = self.warp_samples(&target, refs[list]);
+                    params[list] = warp::fit(&samples[..len], area, mvs[list]);
                 }
                 Some(params)
             }
@@ -598,20 +598,22 @@ impl<'d, 'a> BlockDeriver<'d, 'a> {
     }
 
     /// Find warp samples process, section 7.12.3.
-    fn warp_samples(&self, target: &Target, reference: i8) -> Vec<warp::Sample> {
+    fn warp_samples(&self, target: &Target, reference: i8) -> ([warp::Sample; 8], usize) {
         let Area { row, col, size } = target.area;
         let (h4, w4) = (size.h4() as i32, size.w4() as i32);
         let border = row % self.sb4 as i32 == 0;
-        let mut samples = Vec::new();
+        let mut samples = [[[0; 2]; 2]; 8];
+        let mut len = 0usize;
         let mut add = |at: (i32, i32)| {
             let Some((index, near)) = self.decoded(target, at.0, at.1) else { return };
             for list in 0..2 {
-                if near.inter.ref_frame[list] == reference && samples.len() < 8 {
+                if near.inter.ref_frame[list] == reference && len < 8 {
                     let area =
                         Area { row: near.mi_row.into(), col: near.mi_col.into(), size: near.size };
                     let from = area.center().map(|v| v * 8);
                     let mv = self.motion.block(index).mvs[list];
-                    samples.push([from, [from[0] + mv[0], from[1] + mv[1]]]);
+                    samples[len] = [from, [from[0] + mv[0], from[1] + mv[1]]];
+                    len += 1;
                 }
             }
         };
@@ -649,7 +651,7 @@ impl<'d, 'a> BlockDeriver<'d, 'a> {
         if top_right && w4 <= 16 && above_stored(w4) {
             add((row - 1, col + w4));
         }
-        samples
+        (samples, len)
     }
 
     /// The extend warp estimation process, section 7.13.3.24.
