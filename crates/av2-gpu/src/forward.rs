@@ -24,6 +24,8 @@ pub struct ForwardBlock {
     pub cap: i32,
     /// log2 of the coded width and height of the block (3, 4 or 5).
     pub log2_n: u32,
+    /// What is added to a scaled coefficient before the division by `q`: up to `q / 2`.
+    pub rounding: i32,
 }
 
 /// The coded sizes a block can have, with their pipeline index in [`ForwardPass`].
@@ -34,14 +36,17 @@ pub fn coded(log2_n: u32) -> usize {
     1 << (2 * log2_n)
 }
 
-/// The shift of the forward DCT passes for a transform with these log2 dimensions:
-/// its row and column shifts, minus 11 (see the encoder's forward_dct).
-pub fn dct_shift(log2_n: u32) -> u32 {
+/// The right shifts after the row and after the column pass of the forward DCT. Both the forward
+/// and the inverse passes multiply by the kernel, which has 64 times the scale of an orthonormal
+/// one and a factor of the square root of the size, so that all their shifts together must
+/// divide by the square of `64 * 64 * size`.
+pub fn dct_shifts(log2_n: u32) -> (u32, u32) {
     let size = av2_dsp::transform::TxSize::all()
         .find(|s| s.log2_dims() == (log2_n, log2_n))
         .expect("a square size");
     let (row, col) = size.shifts();
-    row + col - 11
+    let sum = 2 * (2 * 6 + log2_n) - row - col;
+    (sum / 2, sum.div_ceil(2))
 }
 
 /// The forward transform and quantization pass of the encoder.
@@ -73,7 +78,7 @@ impl ForwardPass {
         let shader_list: Vec<_> =
             constants.iter().map(|c| (shader!("forward_transform"), &c[..])).collect();
         // Program::new compiles and adds them in order.
-        let program = Program::new(context, 4, 12, &shader_list)?;
+        let program = Program::new(context, 4, 16, &shader_list)?;
         Ok(Self {
             kernels: Buffer::from_slice(context, &kernel_table())?,
             shaders: [0, 1, 2],
@@ -128,11 +133,9 @@ impl ForwardPass {
                 }
                 let shader = self.shaders[(log2_n - LOG2_SIZES[0]) as usize];
                 self.program.bind(commands, shader);
-                self.program.push(
-                    commands,
-                    0,
-                    &[start as i32, count as i32, dct_shift(log2_n) as i32],
-                );
+                let (row_shift, col_shift) = dct_shifts(log2_n);
+                let constants = [start as i32, count as i32, row_shift as i32, col_shift as i32];
+                self.program.push(commands, 0, &constants);
                 self.program.dispatch(commands, (count, 1));
                 start += count;
             }

@@ -27,7 +27,8 @@ struct FwdBlock {
     int q;      // the quantizer
     uint shift; // dequantization shift
     int cap;    // level limit
-    uint flags; // unused so far
+    uint log2_n; // for the host
+    int rounding; // what is added before the division by q
 };
 
 layout(std430, binding = 0) readonly buffer Residuals { int residuals[]; };
@@ -38,7 +39,8 @@ layout(std430, binding = 3) buffer Levels { int levels[]; };
 layout(push_constant) uniform Push {
     uint first_block;
     uint block_count;
-    uint dct_shift;
+    uint row_shift;
+    uint col_shift;
 };
 
 shared int tmp[N];
@@ -67,10 +69,10 @@ void main() {
         for (uint j = 0; j < W; j++) {
             sum += tmp[cy * W + j] * kernels[kb + cx * W + j];
         }
-        rows[pos] = round2(sum, dct_shift);
+        rows[pos] = round2(sum, row_shift);
     }
     barrier();
-    // Column transform, then quantization: level = round(coef * 2^shift / q).
+    // Column transform, then quantization: |level| = (|coef| * 2^shift + rounding) / q.
     for (uint k = 0; k < ROUNDS; k++) {
         uint pos = gl_LocalInvocationID.x + k * GROUP;
         if (pos >= N) continue;
@@ -80,8 +82,8 @@ void main() {
         for (uint i = 0; i < W; i++) {
             sum += rows[i * W + cx] * kernels[kb + cy * W + i];
         }
-        int coef = round2(sum, dct_shift);
-        int level = ((coef << b.shift) + b.q / 2) / b.q;
-        levels[b.dst + pos] = clamp(level, -b.cap, b.cap);
+        int coef = round2(sum, col_shift);
+        int level = min(((abs(coef) << b.shift) + b.rounding) / b.q, b.cap);
+        levels[b.dst + pos] = coef < 0 ? -level : level;
     }
 }
