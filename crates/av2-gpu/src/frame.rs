@@ -6,7 +6,7 @@ use crate::{
     filters::{FilterInput, FilterPass, final_rows, result_index},
     inter::{InterInput, InterPass, NeededRows, Reference, RefinedMotion, UsedReferences},
     predict::{PredictInput, PredictPass, PreparedBlocks, SharedBuffers},
-    team::{Handle, Team},
+    team::Handle,
     trace::Trace,
     transform::{TransformBatch, TransformPass},
 };
@@ -152,7 +152,8 @@ impl PreparedFrame {
         let blended: std::collections::HashSet<u32> = (0..bands.count())
             .flat_map(|band| blends(band).into_iter().map(|step| step.block))
             .collect();
-        let (blocks, transforms) = PreparedBlocks::new(&frame, &layouts, bands, &blended);
+        let (blocks, transforms) =
+            PreparedBlocks::new(&frame, &layouts, bands, &blended, &context.team);
         let can_wait = context.runs_all_workgroups;
         let pool = &context.writers;
         let exact = !has_copies || header.inter.is_none();
@@ -652,7 +653,6 @@ pub(crate) struct Slot {
     /// Pictures that were returned. Their memory is used again when nothing else
     /// refers to them.
     pictures: Vec<Arc<Picture>>,
-    team: Team,
     /// Those of the last frame
     references: UsedReferences,
     /// For the steps after the inter prediction
@@ -683,7 +683,6 @@ impl Slot {
             filters: FilterPass::new(context)?,
             residuals: None,
             pictures: Vec::new(),
-            team: Team::default(),
             references: UsedReferences::default(),
             reference_table: Buffer::new(context, REFS_PER_FRAME, MemoryUse::Upload)?,
             saves: Arc::default(),
@@ -760,7 +759,6 @@ impl Slot {
             references,
             reference_table,
             pictures,
-            team,
             saves,
             submission,
             pending,
@@ -866,7 +864,7 @@ impl Slot {
             workers[slice % threads].slices.push(turn);
         }
         let (ready, deriver) = (&motion_ready, &deriver);
-        team.scope(|scope| {
+        context.team.scope(|scope| {
             let _ready_guard = MotionReadyGuard(&motion_ready);
             let (own_frame, own_layouts) = (&*frame, &*layouts);
             let (can_wait, pool) = (context.runs_all_workgroups, &context.writers);

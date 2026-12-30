@@ -95,6 +95,7 @@ pub struct Context {
     pub(crate) runs_all_workgroups: bool,
     /// Kept between frames
     pub(crate) writers: crate::predict::WriterPool,
+    pub(crate) team: crate::team::Team,
     pub(crate) device: ash::Device,
     /// Those for shaders, then perhaps one that only copies
     queues: Vec<Queue>,
@@ -199,6 +200,7 @@ impl Context {
             name: device_name(&properties),
             runs_all_workgroups: runs_all_workgroups(&properties),
             writers: Default::default(),
+            team: Default::default(),
             _entry: entry,
             instance,
             debug: None,
@@ -281,17 +283,34 @@ impl Context {
         if regions.is_empty() {
             return;
         }
-        barrier(&self.device, commands, ALL_WRITES, commands.any_access);
+        barrier(&self.device, commands, ALL_WRITES, COPY_ACCESS);
         unsafe { self.device.cmd_copy_buffer(commands.raw, from, to, &regions) };
-        barrier(&self.device, commands, ALL_WRITES, commands.any_access);
+        barrier(&self.device, commands, TRANSFER_WRITE, commands.any_access);
     }
 
-    /// Fills a buffer with zeros, after all earlier commands and before all later ones
-    /// on the device.
+    /// Copies the first `size` bytes from a device buffer to a host-readable buffer,
+    /// relying on [`Submission::submit`]'s leading barrier for prior writes.
+    pub(crate) fn copy_buffer_to_host(
+        &self,
+        commands: Commands,
+        from: vk::Buffer,
+        to: vk::Buffer,
+        size: u64,
+    ) {
+        if size == 0 {
+            return;
+        }
+        let regions = [vk::BufferCopy::default().size(size)];
+        unsafe { self.device.cmd_copy_buffer(commands.raw, from, to, &regions) };
+        barrier(&self.device, commands, TRANSFER_WRITE, HOST_READ);
+    }
+
+    /// Fills a buffer with zeros, after all earlier shader accesses and before all later
+    /// commands on the device.
     pub(crate) fn clear_buffer(&self, commands: Commands, buffer: vk::Buffer) {
-        barrier(&self.device, commands, ALL_WRITES, commands.any_access);
+        barrier(&self.device, commands, SHADER_ACCESS, TRANSFER_WRITE);
         unsafe { self.device.cmd_fill_buffer(commands.raw, buffer, 0, vk::WHOLE_SIZE, 0) };
-        barrier(&self.device, commands, ALL_WRITES, commands.any_access);
+        barrier(&self.device, commands, TRANSFER_WRITE, commands.any_access);
     }
 
     /// Records commands, submits them after `after`, and waits until they finish. Returns the
@@ -823,6 +842,12 @@ const COPY_ACCESS: Access = (
         vk::AccessFlags2::TRANSFER_READ.as_raw() | vk::AccessFlags2::TRANSFER_WRITE.as_raw(),
     ),
 );
+/// Writes of storage buffers by compute shaders.
+pub(crate) const SHADER_WRITE: Access =
+    (vk::PipelineStageFlags2::COMPUTE_SHADER, vk::AccessFlags2::SHADER_STORAGE_WRITE);
+/// Writes of transfer commands (copy, fill).
+pub(crate) const TRANSFER_WRITE: Access =
+    (vk::PipelineStageFlags2::ALL_TRANSFER, vk::AccessFlags2::TRANSFER_WRITE);
 /// The writes of all earlier commands, whatever wrote them, as the source of a barrier.
 /// ALL_COMMANDS is a valid stage on every queue family and access flags are not limited
 /// by the family, so this also makes the writes of compute shaders on other queues

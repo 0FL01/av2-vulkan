@@ -617,6 +617,7 @@ impl FilterPass {
             self.record_units(commands);
         }
         let tip = tip_output(h);
+        let result = result_index(h, last);
         let deblock = tip.map_or(h.deblock[0] || h.deblock[1], |tip| tip.deblock);
         if last >= Stage::Deblocking && deblock {
             for pass in 0..2 {
@@ -632,12 +633,12 @@ impl FilterPass {
                         );
                     }
                 }
-                wait();
+                if pass == 0 || result == 0 {
+                    wait();
+                }
             }
         }
         write_timestamp(0);
-
-        let result = result_index(h, last);
         if result >= 1 {
             copy(a, b, CDEF_MARGIN);
             if h.cdef.is_some() {

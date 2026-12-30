@@ -1,7 +1,7 @@
 //! Copies of decoded pictures in host memory.
 use crate::{
     Buffer, Context, MemoryUse, Picture, PlaneLayout, Result,
-    context::{ALL_WRITES, ANY_ACCESS, Commands, HOST_READ, Submission, barrier},
+    context::{Commands, HOST_READ, SHADER_WRITE, Submission, barrier},
     program::{Program, shader},
 };
 use av2_bitstream::ChromaFormat;
@@ -119,17 +119,14 @@ impl Downloader {
                     program.bind(commands, 0);
                     program.dispatch_range(commands, 0..samples.div_ceil(GROUP_SAMPLES));
                     if target == bytes {
-                        barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
+                        barrier(&context.device, commands, SHADER_WRITE, HOST_READ);
                     }
                 })?);
             source = target;
         }
         if source != bytes {
             let copy = |commands: Commands| {
-                context.copy_buffer(commands, source, bytes, size as u64);
-                // ALL_WRITES: on the queue that only copies, the source buffer's
-                // compute-shader writes are only made available by the wide source.
-                barrier(&context.device, commands, ALL_WRITES, HOST_READ);
+                context.copy_buffer_to_host(commands, source, bytes, size as u64);
             };
             match (&mut slot.copies, context.copy_queue()) {
                 (Some(copies), Some(queue)) => copies.submit(queue, after, copy)?,

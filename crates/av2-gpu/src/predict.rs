@@ -896,6 +896,7 @@ impl PreparedBlocks {
         layouts: &[PlaneLayout],
         bands: Bands,
         blended: &std::collections::HashSet<u32>,
+        team: &crate::team::Team,
     ) -> (Self, TransformBatch) {
         let CodedFrame { sequence: seq, header, parsed, .. } = frame;
         let reconstruction = Reconstruction::new(seq, header, parsed);
@@ -925,20 +926,30 @@ impl PreparedBlocks {
             crate::env_usize("AV2_INTRA_THREADS", INTRA_THREADS)
         } else {
             crate::env_usize("AV2_PREP_THREADS", 1)
-        };
-        let mut pieces = std::thread::scope(|scope| {
-            let mut shares = runs.chunks(runs.len().div_ceil(threads).max(1));
-            let own = shares.next().unwrap_or_default();
-            let others: Vec<_> = shares.map(|share| scope.spawn(|| prepare(share))).collect();
-            let mut pieces = prepare(own);
-            for other in others {
-                match other.join() {
-                    Ok(new) => pieces.extend(new),
-                    Err(panic) => std::panic::resume_unwind(panic),
+        }
+        .max(1);
+        let mut pieces = if threads <= 1 || runs.len() <= 1 {
+            prepare(&runs)
+        } else {
+            team.scope(|scope| {
+                let mut shares = runs.chunks(runs.len().div_ceil(threads).max(1));
+                let own = shares.next().unwrap_or_default();
+                let mut spawned = Vec::new();
+                let mut inline = Vec::new();
+                for share in shares {
+                    match scope.spawn(|| prepare(share)) {
+                        Ok(handle) => spawned.push(handle),
+                        Err(_) => inline.extend(prepare(share)),
+                    }
                 }
-            }
-            pieces
-        });
+                let mut pieces = prepare(own);
+                pieces.extend(inline);
+                for other in spawned {
+                    pieces.extend(other.join().expect("block preparation worker panicked"));
+                }
+                pieces
+            })
+        };
         let mut transforms = TransformBatch::with_parts(bands.count());
         transforms.reserve(parsed.coefs.len(), pieces.iter().map(|piece| &piece.transforms));
         let mut raw = Vec::with_capacity(pieces.iter().map(|piece| piece.raw.len()).sum());

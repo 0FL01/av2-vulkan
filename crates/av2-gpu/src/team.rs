@@ -48,14 +48,24 @@ impl Drop for Member {
     }
 }
 
-/// As many threads as were ever necessary at the same time.
-#[derive(Default)]
-pub(crate) struct Team(Vec<Member>);
+/// Shared worker threads that borrow data like those of [`std::thread::scope`], staying
+/// alive between uses up to `max_idle` because starting a thread takes long on some systems.
+pub(crate) struct Team {
+    idle: Mutex<Vec<Member>>,
+    max_idle: usize,
+}
+
+impl Default for Team {
+    fn default() -> Self {
+        let cores = std::thread::available_parallelism().map_or(4, usize::from);
+        Self { idle: Mutex::default(), max_idle: (2 * cores).clamp(8, 32) }
+    }
+}
 
 /// Where jobs can start that may borrow everything that lives for `'env`.
 pub(crate) struct Scope<'scope, 'env: 'scope> {
-    /// Idle threads and threads that currently have a job.
-    members: Mutex<(Vec<Member>, Vec<Member>)>,
+    pool: &'scope Team,
+    busy: Mutex<Vec<Member>>,
     /// Makes both lifetimes invariant, as in the standard library.
     scope: PhantomData<&'scope mut &'scope ()>,
     env: PhantomData<&'env mut &'env ()>,
@@ -85,9 +95,8 @@ impl<'scope> Scope<'scope, '_> {
         // panic, only when all jobs have ended and were dropped, so that nothing that they
         // borrow for 'scope is gone before.
         let job = unsafe { std::mem::transmute::<Job<'scope>, Job<'static>>(job) };
-        let mut members = self.members.lock().unwrap_or_else(|e| e.into_inner());
-        let (idle, busy) = &mut *members;
-        let member = match idle.pop() {
+        let member = self.pool.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let member = match member {
             Some(member) => member,
             None => Member::new().map_err(Error::Thread)?,
         };
@@ -97,7 +106,7 @@ impl<'scope> Scope<'scope, '_> {
         if jobs.send(job).is_err() {
             return Err(Error::Stopped);
         }
-        busy.push(member);
+        self.busy.lock().unwrap_or_else(|e| e.into_inner()).push(member);
         Ok(Handle(result))
     }
 }
@@ -105,21 +114,15 @@ impl<'scope> Scope<'scope, '_> {
 impl Team {
     /// Runs `run`, and waits for all jobs that it starts.
     pub fn scope<'env, T>(
-        &mut self,
+        &self,
         run: impl for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T,
     ) -> T {
-        let scope = Scope {
-            members: Mutex::new((std::mem::take(&mut self.0), Vec::new())),
-            scope: PhantomData,
-            env: PhantomData,
-        };
+        let scope =
+            Scope { pool: self, busy: Mutex::default(), scope: PhantomData, env: PhantomData };
         let result = catch_unwind(AssertUnwindSafe(|| run(&scope)));
         let mut healthy = Vec::new();
         loop {
-            let busy = {
-                let mut members = scope.members.lock().unwrap_or_else(|e| e.into_inner());
-                std::mem::take(&mut members.1)
-            };
+            let busy = std::mem::take(&mut *scope.busy.lock().unwrap_or_else(|e| e.into_inner()));
             if busy.is_empty() {
                 break;
             }
@@ -130,10 +133,16 @@ impl Team {
                 }
             }
         }
-        let mut idle =
-            std::mem::take(&mut scope.members.lock().unwrap_or_else(|e| e.into_inner()).0);
-        idle.extend(healthy);
-        self.0 = idle;
+        let excess = {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let room = self.max_idle.saturating_sub(idle.len());
+            let keep = healthy.len().min(room);
+            let excess = healthy.split_off(keep);
+            idle.extend(healthy);
+            excess
+        };
+        // Join excess threads outside the lock.
+        drop(excess);
         result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 }
@@ -141,10 +150,11 @@ impl Team {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn jobs_borrow_and_threads_stay() {
-        let mut team = Team::default();
+        let team = Team::default();
         for round in 0..3 {
             let mut values = vec![round; 3];
             let sum: i32 = team.scope(|scope| {
@@ -158,13 +168,13 @@ mod tests {
                 jobs.into_iter().map(|job| job.join().unwrap()).sum()
             });
             assert_eq!((sum, values), (3 * (round + 1), vec![round + 1; 3]));
-            assert_eq!(team.0.len(), 3);
+            assert_eq!(team.idle.lock().unwrap().len(), 3);
         }
     }
 
     #[test]
     fn jobs_end_before_a_panic_continues() {
-        let mut team = Team::default();
+        let team = Team::default();
         let mut value = 0;
         let result = catch_unwind(AssertUnwindSafe(|| {
             team.scope(|scope| {
@@ -185,7 +195,7 @@ mod tests {
 
     #[test]
     fn nested_spawn_does_not_deadlock() {
-        let mut team = Team::default();
+        let team = Team::default();
         let value = team.scope(|scope| {
             let outer = scope
                 .spawn(|| {
@@ -198,5 +208,25 @@ mod tests {
             7
         });
         assert_eq!(value, 7);
+    }
+
+    #[test]
+    fn concurrent_scopes_share_pool() {
+        let team = Arc::new(Team::default());
+        let handles: Vec<_> = (0..4)
+            .map(|id| {
+                let team = team.clone();
+                std::thread::spawn(move || {
+                    team.scope(|scope| {
+                        let jobs: Vec<_> =
+                            (0..3).map(|j| scope.spawn(move || id * 10 + j).unwrap()).collect();
+                        jobs.into_iter().map(|h| h.join().unwrap()).sum::<i32>()
+                    })
+                })
+            })
+            .collect();
+        let total: i32 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total, (0..4).flat_map(|i| (0..3).map(move |j| i * 10 + j)).sum::<i32>());
+        assert!(team.idle.lock().unwrap().len() <= team.max_idle);
     }
 }
