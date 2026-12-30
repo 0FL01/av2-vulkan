@@ -12,7 +12,7 @@ use ref_frame::{INTRA, NONE, TIP};
 pub(super) const MV_PRECISION_ONE_PEL: u8 = 3;
 const MV_PRECISION_HALF_PEL: u8 = 4;
 pub(super) const MV_PRECISION_QUARTER_PEL: u8 = 5;
-const MV_PRECISION_EIGHTH_PEL: u8 = 6;
+pub(crate) const MV_PRECISION_EIGHTH_PEL: u8 = 6;
 
 const AMVD_INDEX_TO_MVD: [i32; 8] = [2, 4, 6, 8, 16, 32, 64, 128];
 

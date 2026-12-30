@@ -10,8 +10,9 @@ mod partition;
 mod residual;
 mod tx_size;
 
-pub(crate) use coefs::{max_level, LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS};
-pub(crate) use modes::{intra_y_mode, DEFAULT_MODE_LIST_UV};
+pub(crate) use coefs::{LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS, max_level};
+pub(crate) use inter::MV_PRECISION_EIGHTH_PEL;
+pub(crate) use modes::{DEFAULT_MODE_LIST_UV, intra_y_mode};
 pub(crate) use partition::allowed_halves;
 
 use crate::block::*;

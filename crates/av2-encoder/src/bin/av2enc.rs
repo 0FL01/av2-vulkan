@@ -1,5 +1,7 @@
-//! Encodes a Y4M file with 4:2:0 chroma as key frames:
-//! `av2enc <input.y4m> <output.obu> <base_q_idx> [frames]`.
+//! Encodes a Y4M file with 4:2:0 chroma:
+//! `av2enc <input.y4m> <output.obu> <base_q_idx> [frames] [key frame interval]`.
+//! Without an interval, only the first frame is a key frame. `AV2_ENC_GPU=1` searches motion
+//! vectors on the GPU; the output is the same.
 use av2_dsp::plane::Plane;
 use av2_encoder::{Encoder, Picture, Settings};
 use std::fs::File;
@@ -60,14 +62,20 @@ fn read_picture(
 fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [input, output, q_index, rest @ ..] = &args[..] else {
-        return Err("usage: av2enc <input.y4m> <output.obu> <base_q_idx> [frames]".into());
+        return Err(
+            "usage: av2enc <input.y4m> <output.obu> <base_q_idx> [frames] [key interval]".into()
+        );
     };
     let limit = rest.first().map_or(Ok(usize::MAX), |frames| frames.parse())?;
     let mut input = BufReader::new(File::open(input)?);
     let mut output = BufWriter::new(File::create(output)?);
     let format @ (width, height, bit_depth) = read_header(&mut input)?;
-    let settings = Settings { q_index: q_index.parse()? };
+    let key_interval = rest.get(1).map_or(Ok(0), |interval| interval.parse())?;
+    let settings = Settings { q_index: q_index.parse()?, key_interval };
     let mut encoder = Encoder::new((width, height), bit_depth, settings)?;
+    if std::env::var_os("AV2_ENC_GPU").is_some_and(|v| v != "0") {
+        encoder.use_device(&av2_gpu::Context::new()?)?;
+    }
     let (mut count, mut bytes, mut time) = (0, 0, Duration::ZERO);
     while count < limit {
         let Some(picture) = read_picture(&mut input, format)? else { break };

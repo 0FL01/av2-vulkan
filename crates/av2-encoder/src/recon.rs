@@ -1,10 +1,12 @@
 //! Predicts blocks from decoded samples and quantizes the difference to the source.
-use crate::analysis::{prediction, residual, site, tx_size, Modes, Tree};
+use crate::SUPERBLOCK;
+use crate::analysis::{Choice, Inter, Modes, Tree, prediction, residual, site, tx_of, tx_size};
+use crate::motion::{self, Mv};
 use crate::transform::{coefficient_scale, forward_dct};
-use av2_bitstream::{BlockPartition, BlockSize, FrameHeader, TileSymbols};
-use av2_dsp::intra::{self, mode, Site};
+use av2_bitstream::{BlockPartition, BlockSize, FrameHeader, Motion, TileSymbols};
+use av2_dsp::intra::{self, Site, mode};
 use av2_dsp::plane::Plane;
-use av2_dsp::transform::{inverse_add, Tx1d, TxKind, TxSize};
+use av2_dsp::transform::{Tx1d, TxKind, TxSize, inverse_add};
 
 /// The quantizers of a frame.
 pub struct Quantizers {
@@ -14,10 +16,13 @@ pub struct Quantizers {
     /// How many squared errors a bit is worth
     pub lambda: f32,
     max: i32,
+    rounding: f32,
 }
 
-/// Levels are rounded down if the rest is less than this from the next one.
-const ROUNDING: f32 = 0.35;
+/// Levels are rounded up if the rest is at least one minus this. Residuals of inter prediction
+/// have more small coefficients that are not worth their bits.
+const INTRA_ROUNDING: f32 = 0.35;
+const INTER_ROUNDING: f32 = 0.25;
 
 impl Quantizers {
     pub fn new(header: &FrameHeader) -> Self {
@@ -27,8 +32,9 @@ impl Quantizers {
         // Coefficients of the specification have 8 times the size of orthonormal ones, and
         // steps 8 times that of coefficients.
         let step = steps[0][1] as f32 / 64.0;
+        let rounding = if header.inter.is_some() { INTER_ROUNDING } else { INTRA_ROUNDING };
         let bit_depth = if quant.max_q > 255 { 10 } else { 8 };
-        Self { steps, lambda: 0.12 * step * step, max: 1 << (7 + bit_depth) }
+        Self { steps, lambda: 0.12 * step * step, max: 1 << (7 + bit_depth), rounding }
     }
 
     fn shift(size: TxSize) -> u32 {
@@ -53,7 +59,7 @@ impl Quantizers {
         let mut last = 0;
         for (pos, coef) in coefs.iter().enumerate() {
             let step = steps[usize::from(pos > 0)];
-            let level = (coef.abs() / step + ROUNDING).floor();
+            let level = (coef.abs() / step + self.rounding).floor();
             if level > 0.0 {
                 let error = coef.abs() - level * step;
                 distortion += error * error - coef * coef;
@@ -66,17 +72,31 @@ impl Quantizers {
         distortion.max(0.0) + self.lambda * (bits + 0.3 * area as f32)
     }
 
+    /// [`Self::cost`], or that without coefficients if it is less, and whether it is.
+    pub fn coded_cost(&self, plane: usize, size: TxSize, residual: &[f32]) -> (f32, bool) {
+        let coded = self.cost(plane, size, residual, &forward_dct(size, residual));
+        let empty = residual.iter().map(|v| v * v).sum::<f32>() + self.lambda;
+        (coded.min(empty), empty <= coded)
+    }
+
     fn quantize(&self, plane: usize, size: TxSize, coefs: &[f32]) -> Vec<i32> {
         let steps = self.orthonormal_steps(plane, size);
         let quantize = |(pos, coef): (usize, &f32)| {
-            let level = (coef.abs() / steps[usize::from(pos > 0)] + ROUNDING).floor() as i32;
-            if *coef < 0.0 {
-                -level
-            } else {
-                level
-            }
+            let level = (coef.abs() / steps[usize::from(pos > 0)] + self.rounding).floor() as i32;
+            if *coef < 0.0 { -level } else { level }
         };
         coefs.iter().enumerate().map(quantize).collect()
+    }
+
+    /// The levels of a residual, unless zeros are better.
+    fn levels(&self, plane: usize, size: TxSize, residual: &[f32]) -> Option<Vec<i32>> {
+        let coefs = forward_dct(size, residual);
+        let empty = residual.iter().map(|v| v * v).sum::<f32>() + self.lambda;
+        if empty <= self.cost(plane, size, residual, &coefs) {
+            return None;
+        }
+        let levels = self.quantize(plane, size, &coefs);
+        levels.iter().any(|&level| level != 0).then_some(levels)
     }
 
     /// The dequantization of section 7.14.4.
@@ -98,6 +118,10 @@ struct Coded {
     joint_mode: u8,
     y_smooth: bool,
     uv_smooth: bool,
+    /// Of a block with inter prediction
+    mv: Option<Mv>,
+    /// Where the block starts
+    x: usize,
 }
 
 /// Codes the superblocks of a tile in order.
@@ -111,6 +135,8 @@ pub struct Coder<'a> {
     /// For each 4x4 unit of the luma and the chroma planes
     is_coded: [Vec<bool>; 2],
     columns: usize,
+    inter: Option<&'a Inter<'a>>,
+    mv_precision: u8,
 }
 
 fn is_smooth(mode: u8) -> bool {
@@ -130,13 +156,31 @@ fn joint_mode(modes: &Modes) -> u8 {
 }
 
 impl<'a> Coder<'a> {
-    pub fn new(source: &'a [Plane; 3], bit_depth: u32, quant: &'a Quantizers) -> Self {
+    pub fn new(
+        source: &'a [Plane; 3],
+        bit_depth: u32,
+        quant: &'a Quantizers,
+        inter: Option<&'a Inter<'a>>,
+        header: &FrameHeader,
+    ) -> Self {
+        let mv_precision = header.inter.as_ref().map_or(0, |inter| inter.mv_precision);
         let planes = std::array::from_fn(|i| Plane::new(source[i].width, source[i].height));
         let (columns, rows) = (source[0].width / 8, source[0].height / 8);
         let coded = vec![Coded::default(); columns * rows];
         let is_coded = [0, 1].map(|i| vec![false; source[i].width / 4 * (source[i].height / 4)]);
         let symbols = TileSymbols::default();
-        Self { source, planes, bit_depth, quant, symbols, coded, is_coded, columns }
+        Self {
+            source,
+            planes,
+            bit_depth,
+            quant,
+            symbols,
+            coded,
+            is_coded,
+            columns,
+            inter,
+            mv_precision,
+        }
     }
 
     pub fn finish(self) -> (TileSymbols, [Plane; 3]) {
@@ -149,9 +193,19 @@ impl<'a> Coder<'a> {
                 self.symbols.partition(*size, *partition);
                 parts.iter().for_each(|part| self.superblock(part));
             }
-            &Tree::Block { at, size, modes } => {
+            &Tree::Block { at, size, choice } => {
                 self.symbols.partition(size, BlockPartition::None);
-                self.block(at, size, &modes);
+                let coded = match (choice, self.inter) {
+                    (Choice::Inter(mv), Some(inter)) => self.inter_block(inter, at, size, mv),
+                    (Choice::Inter(_), None) => unreachable!("motion without a reference"),
+                    (Choice::Intra(modes), inter) => {
+                        if inter.is_some() {
+                            self.symbols.is_inter(false);
+                        }
+                        self.intra_block(at, size, &modes)
+                    }
+                };
+                self.finish_block(at, size, coded);
             }
         }
     }
@@ -164,7 +218,7 @@ impl<'a> Coder<'a> {
         }
     }
 
-    fn block(&mut self, (x, y): (usize, usize), size: BlockSize, modes: &Modes) {
+    fn intra_block(&mut self, (x, y): (usize, usize), size: BlockSize, modes: &Modes) -> Coded {
         let (w, h) = (size.width(), size.height());
         let (left, above) = (x.checked_sub(1), y.checked_sub(1));
         let near = [self.coded_at(left, Some(y + h - 1)), self.coded_at(Some(x + w - 1), above)];
@@ -188,11 +242,18 @@ impl<'a> Coder<'a> {
             self.transform_block(plane, &chroma, (modes.uv_mode, delta), smooth);
         }
 
-        let coded = Coded {
+        Coded {
             joint_mode,
             y_smooth: is_smooth(modes.y_mode),
             uv_smooth: is_smooth(modes.uv_mode),
-        };
+            mv: None,
+            x,
+        }
+    }
+
+    /// Keeps what later blocks need to know about this one.
+    fn finish_block(&mut self, (x, y): (usize, usize), size: BlockSize, coded: Coded) {
+        let (w, h) = (size.width(), size.height());
         for row in self.coded.chunks_mut(self.columns).skip(y / 8).take(h / 8) {
             row[x / 8..][..w / 8].fill(coded);
         }
@@ -202,6 +263,124 @@ impl<'a> Coder<'a> {
                 row[(x >> ss) / 4..][..(w >> ss) / 4].fill(true);
             }
         }
+    }
+
+    /// The first two motion vectors of the stack of section 7.12.2, for a sequence with one
+    /// reference frame and without the optional candidates.
+    fn mv_candidates(&self, (x, y): (usize, usize), size: BlockSize) -> [Mv; 2] {
+        // In 4x4 units
+        let (row, col) = ((y / 4) as i32, (x / 4) as i32);
+        let (w4, h4) = ((size.width() / 4) as i32, (size.height() / 4) as i32);
+        let (rows, columns) = (self.source[0].height as i32 / 4, self.source[0].width as i32 / 4);
+        let is_border = y.is_multiple_of(SUPERBLOCK);
+        let border = i32::from(is_border);
+        let at = |row: i32, col: i32| {
+            let inside = (0..rows).contains(&row) && (0..columns).contains(&col);
+            let (row, col) = (row as usize, col as usize);
+            (inside && self.is_coded[0][row * columns as usize + col])
+                .then(|| self.coded[row / 2 * self.columns + col / 2])
+        };
+        let mut found: Vec<Mv> = Vec::with_capacity(2);
+        let mut scan = |row_offset: i32, col_offset: i32| {
+            let mut col = col + col_offset;
+            if row_offset < 0 && is_border {
+                col &= !1;
+            }
+            let mv = at(row + row_offset, col).and_then(|coded| coded.mv);
+            if let Some(mv) = mv.filter(|mv| found.len() < 2 && !found.contains(mv)) {
+                found.push(mv);
+            }
+        };
+        scan(h4 - 1, -1);
+        scan(-1, w4 - 1 - border);
+        scan(0, -1);
+        if w4 >= 4 || !is_border {
+            scan(-1, 0);
+        }
+        scan(h4, -1);
+        scan(-1, w4);
+        scan(-1, -1 - border);
+        // Another block to the left, behind the one next to this
+        for offset in [h4 - 1, 0] {
+            if let (Some(far), Some(near)) = (at(row + offset, col - 3), at(row + offset, col - 1))
+                && far.x != near.x
+            {
+                scan(offset, -3);
+            }
+        }
+        if !found.contains(&[0; 2]) {
+            found.push([0; 2]);
+        }
+        let limit = |v: i32, at: i32, size: i32, end: i32| {
+            v.clamp(-(at + size) * 32 - 128, (end - at) * 32 + 128)
+        };
+        let candidate = |i: usize| {
+            let [y, x] = found[i.min(found.len() - 1)];
+            [limit(y, row, h4, rows), limit(x, col, w4, columns)]
+        };
+        [candidate(0), candidate(1)]
+    }
+
+    fn inter_block(&mut self, inter: &Inter, at: (usize, usize), size: BlockSize, mv: Mv) -> Coded {
+        let area = (at, (size.width(), size.height()));
+        let candidates = self.mv_candidates(at, size);
+        let quant = self.quant;
+        let cost = |mv: Mv| {
+            let residuals = inter.residuals(self.source, self.bit_depth, area, mv);
+            let cost = |(plane, residual): (usize, &Vec<f32>)| {
+                quant.coded_cost(plane, tx_of(area.1, plane > 0), residual).0
+            };
+            (residuals.iter().enumerate().map(cost).sum::<f32>(), residuals)
+        };
+        // The vectors of the blocks around take fewer bits.
+        let difference = |i: usize| [0, 1].map(|c| mv[c] - candidates[i][c]);
+        let bits = |i: usize| 1.0 + motion::bits(difference(i));
+        let new = if bits(1) < bits(0) { 1 } else { 0 };
+        let mut best = (f32::INFINITY, Motion::Near { candidate: 0 }, mv, Default::default());
+        if !candidates.contains(&mv) {
+            let (cost, residuals) = cost(mv);
+            let motion = Motion::New { candidate: new, difference: difference(new) };
+            best = (cost + quant.lambda * bits(new), motion, mv, residuals);
+        }
+        for candidate in 0..if candidates[0] == candidates[1] { 1 } else { 2 } {
+            let mv = candidates[candidate];
+            let (cost, residuals) = cost(mv);
+            let cost = cost + quant.lambda * (1.0 + candidate as f32 * 0.5);
+            if cost < best.0 {
+                best = (cost, Motion::Near { candidate }, mv, residuals);
+            }
+        }
+        let (_, motion, mv, residuals) = best;
+
+        let levels: [_; 3] = std::array::from_fn(|plane| {
+            quant.levels(plane, tx_of(area.1, plane > 0), &residuals[plane])
+        });
+        let skip = levels.iter().all(|levels| levels.is_none());
+        self.symbols.is_inter(true);
+        self.symbols.skip(skip);
+        self.symbols.motion(motion, self.mv_precision);
+        for (plane, levels) in levels.iter().enumerate() {
+            let ss = usize::from(plane > 0);
+            let ((x, y), (w, h)) = area;
+            let area @ ((x, y), (w, h)) = ((x >> ss, y >> ss), (w >> ss, h >> ss));
+            let target = &mut self.planes[plane];
+            inter.with_prediction(plane, self.bit_depth, area, mv, |samples, stride| {
+                for row in 0..h {
+                    let samples = &samples[row * stride..][..w];
+                    target.block_mut(x, y + row)[..w].copy_from_slice(samples);
+                }
+            });
+            if !skip {
+                self.coefs(
+                    true,
+                    plane,
+                    (x, y),
+                    tx_of((size.width(), size.height()), plane > 0),
+                    levels,
+                );
+            }
+        }
+        Coded { mv: Some(mv), x: at.0, ..Default::default() }
     }
 
     fn transform_block(
@@ -214,21 +393,25 @@ impl<'a> Coder<'a> {
         let target = &mut self.planes[plane];
         intra::predict(target, site, &prediction(site, plane > 0, mode, delta, smooth));
         let size = tx_size(site);
-        let coefs = forward_dct(size, &residual(&self.source[plane], target, site));
-        let levels = self.quant.quantize(plane, size, &coefs);
-        self.symbols.coefs(plane > 0, size, &levels);
-        if levels.iter().any(|&level| level != 0) {
-            let coefs = self.quant.dequantize(plane, size, &levels);
-            let kind = TxKind::Lossy { row: Tx1d::Dct, col: Tx1d::Dct };
-            let stride = target.stride;
-            inverse_add(
-                size,
-                kind,
-                self.bit_depth,
-                &coefs,
-                target.block_mut(site.x, site.y),
-                stride,
-            );
-        }
+        let levels = self.quant.levels(plane, size, &residual(&self.source[plane], target, site));
+        self.coefs(false, plane, (site.x, site.y), size, &levels);
+    }
+
+    /// Codes the levels of a block and adds the residual to the prediction.
+    fn coefs(
+        &mut self,
+        is_inter: bool,
+        plane: usize,
+        (x, y): (usize, usize),
+        size: TxSize,
+        levels: &Option<Vec<i32>>,
+    ) {
+        let Some(levels) = levels else { return self.symbols.no_coefs() };
+        self.symbols.coefs(is_inter, plane > 0, size, levels);
+        let coefs = self.quant.dequantize(plane, size, levels);
+        let kind = TxKind::Lossy { row: Tx1d::Dct, col: Tx1d::Dct };
+        let target = &mut self.planes[plane];
+        let stride = target.stride;
+        inverse_add(size, kind, self.bit_depth, &coefs, target.block_mut(x, y), stride);
     }
 }

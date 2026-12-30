@@ -1,13 +1,16 @@
 //! Turns the decisions of an encoder into the symbols of a tile, and these into its data.
-use crate::block::BlockSize;
+use crate::block::{
+    BlockSize,
+    inter_mode::{NEARMV, NEWMV},
+};
 use crate::symbol_writer::Replay;
 use crate::tile_data::{
-    allowed_halves, intra_y_mode, max_level, parse_tile, TileContext, DEFAULT_MODE_LIST_UV,
-    LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS,
+    DEFAULT_MODE_LIST_UV, LF_NUM_BASE_LEVELS, MV_PRECISION_EIGHTH_PEL, NUM_BASE_LEVELS,
+    TileContext, allowed_halves, intra_y_mode, max_level, parse_tile,
 };
 use crate::{Cdfs, FrameHeader, ParsedFrame, RefSlots, Result, SequenceHeader};
 use av2_dsp::intra::mode;
-use av2_dsp::scan::{scan, TxClass};
+use av2_dsp::scan::{TxClass, scan};
 use av2_dsp::transform::TxSize;
 use std::sync::Arc;
 
@@ -26,6 +29,15 @@ pub enum BlockPartition {
     Horz,
     /// A left and a right half
     Vert,
+}
+
+/// How a block gets its motion vector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Motion {
+    /// That of a candidate from the blocks around
+    Near { candidate: usize },
+    /// The sum of a candidate and a difference in units of 1/8 sample: row, column
+    New { candidate: usize, difference: [i32; 2] },
 }
 
 impl TileSymbols {
@@ -81,10 +93,100 @@ impl TileSymbols {
         }
     }
 
+    /// Whether a block of an inter frame without skip mode uses inter prediction.
+    pub fn is_inter(&mut self, is_inter: bool) {
+        self.push(is_inter.into());
+    }
+
+    /// Whether an inter block has no coefficients.
+    pub fn skip(&mut self, skip: bool) {
+        self.push(skip.into());
+    }
+
+    /// The motion vector of a block that refers to one frame. Needs a frame with one reference
+    /// and without warped motion, whose blocks choose one of two candidates.
+    pub fn motion(&mut self, motion: Motion, precision: u8) {
+        match motion {
+            Motion::Near { candidate } => {
+                self.push(0);
+                self.push(candidate);
+            }
+            Motion::New { candidate, difference } => {
+                self.push(usize::from(NEWMV - NEARMV));
+                self.push(candidate);
+                self.mv_difference(difference, precision);
+            }
+        }
+    }
+
+    /// The counterpart of read_mv() and of the signs in assign_mv()
+    fn mv_difference(&mut self, difference: [i32; 2], precision: u8) {
+        let shift = MV_PRECISION_EIGHTH_PEL - precision;
+        let [row, col] = difference.map(|v| (v.unsigned_abs() >> shift) as usize);
+        debug_assert!(difference.iter().all(|v| v % (1 << shift) == 0));
+        // The sum tells the shell, whose size doubles from class to class.
+        let sum = row + col;
+        let class = sum.max(1).ilog2() as usize;
+        let low_classes = usize::from(11 + precision) >> 1;
+        match class.checked_sub(low_classes) {
+            None => {
+                self.push(0);
+                self.push(class);
+            }
+            Some(high) => {
+                self.push(1);
+                if precision == MV_PRECISION_EIGHTH_PEL && high >= 7 {
+                    self.push(7);
+                    self.push(high - 7);
+                } else {
+                    self.push(high);
+                }
+            }
+        }
+        let offset = if class == 0 { sum } else { sum - (1 << class) };
+        match class {
+            0 | 1 => self.push(offset),
+            2 => self.unary(offset, 3),
+            _ => (0..class).for_each(|bit| self.push(offset >> bit & 1)),
+        }
+        if sum > 0 {
+            // The smaller component, then whether it is that of the columns
+            let (max_pair, pair) = (sum / 2, row.min(col));
+            self.unary(pair.min(2), max_pair.min(2));
+            if max_pair > 2 && pair >= 2 {
+                self.non_symmetric(max_pair as u32 - 1, pair as u32 - 2);
+            }
+            if row != col {
+                self.push(usize::from(col > row));
+            }
+        }
+        for value in difference {
+            if value != 0 {
+                self.push(usize::from(value < 0));
+            }
+        }
+    }
+
+    /// As many ones as `value`, and a zero if it is less than `max`
+    fn unary(&mut self, value: usize, max: usize) {
+        (0..max.min(value + 1)).for_each(|i| self.push(usize::from(value > i)));
+    }
+
+    /// The counterpart of ns(): `value` is less than `n`.
+    fn non_symmetric(&mut self, n: u32, value: u32) {
+        let bits = n.ilog2() + 1;
+        let short = (1 << bits) - n;
+        if value < short {
+            self.literal(bits - 1, value);
+        } else {
+            self.literal(bits, value + short);
+        }
+    }
+
     /// The quantized coefficients of a DCT, in the layout of [`TxSize::coded_dims`]. Needs a
-    /// frame without a choice of transform types, trellis coded quantization and parity
-    /// hiding.
-    pub fn coefs(&mut self, chroma: bool, size: TxSize, coefs: &[i32]) {
+    /// frame with only the DCT for intra blocks (reduced_tx_set = 2), without trellis coded
+    /// quantization and parity hiding.
+    pub fn coefs(&mut self, is_inter: bool, chroma: bool, size: TxSize, coefs: &[i32]) {
         let (w, h) = size.coded_dims();
         assert_eq!(coefs.len(), w * h);
         let scan = scan(w.ilog2(), h.ilog2(), TxClass::TwoD);
@@ -92,6 +194,9 @@ impl TileSymbols {
         self.push(usize::from(last.is_none()));
         let Some(last) = last else { return };
         self.eob(last + 1, w * h);
+        if is_inter && !chroma {
+            self.inter_dct(size);
+        }
 
         let is_low =
             |pos: usize| TxClass::TwoD.is_low_frequency(pos / w, pos % w, usize::from(chroma));
@@ -117,6 +222,26 @@ impl TileSymbols {
                 self.high_range(high, average);
                 average = (high + average) >> 1;
             }
+        }
+    }
+
+    /// A transform block without coefficients.
+    pub fn no_coefs(&mut self) {
+        self.push(1);
+    }
+
+    /// The choice of the DCT in both directions for a luma block with inter prediction
+    fn inter_dct(&mut self, size: TxSize) {
+        let (w, h) = size.dims();
+        match (w.min(h), w.max(h)) {
+            (32, 32) => self.push(1),
+            (32.., _) => {}
+            (_, 64) => self.push(0),
+            (_, 32) => {
+                self.push(1);
+                self.push(0);
+            }
+            _ => self.push(1),
         }
     }
 
@@ -156,7 +281,7 @@ impl TileSymbols {
         self.literal(length, rest - (1 << length));
     }
 
-    /// Returns the data of a tile of a key frame, and what a decoder reads from it. `tile`
+    /// Returns the data of a tile of a frame that depends on no CDFs of others, and what a decoder reads from it. `tile`
     /// counts in raster order.
     pub fn encode(
         &self,

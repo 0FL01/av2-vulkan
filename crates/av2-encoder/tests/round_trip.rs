@@ -1,0 +1,142 @@
+//! Encodes and decodes pictures.
+use av2_bitstream::ObuIter;
+use av2_decoder::{Decoder, Stage};
+use av2_dsp::plane::Plane;
+use av2_encoder::{Encoder, Picture, Settings};
+
+/// Waves, edges and noise
+fn picture(width: usize, height: usize, bit_depth: u8) -> Picture {
+    let mut state = 1u32;
+    let plane = |i: usize| {
+        let ss = usize::from(i > 0);
+        let mut plane = Plane::new(width.div_ceil(1 << ss), height.div_ceil(1 << ss));
+        for y in 0..plane.height {
+            for x in 0..plane.width {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                let (fx, fy) = ((x << ss) as f32, (y << ss) as f32);
+                let wave = (fx / 17.0 + fy / 31.0 + i as f32).sin() * 40.0;
+                let edge =
+                    if ((fx * 2.0 + fy) as usize / 90).is_multiple_of(2) { 30.0 } else { -20.0 };
+                let noise = if x < plane.width / 2 { (state >> 24) as f32 / 16.0 } else { 0.0 };
+                let value = 110.0 + wave + edge + noise;
+                let row = &mut plane.block_mut(0, y)[x];
+                *row = (value * (1u32 << (bit_depth - 8)) as f32) as u16;
+            }
+        }
+        plane
+    };
+    Picture { width, height, planes: [0, 1, 2].map(plane) }
+}
+
+/// A part of `picture` that moves, and a square that moves in the other direction
+fn moved(picture: &Picture, (width, height): (usize, usize), i: usize) -> Picture {
+    let planes = [0, 1, 2].map(|plane| {
+        let ss = usize::from(plane > 0);
+        let source = &picture.planes[plane];
+        let mut target = Plane::new(width.div_ceil(1 << ss), height.div_ceil(1 << ss));
+        for y in 0..target.height {
+            for x in 0..target.width {
+                let square = (100..130).contains(&((x << ss) + 6 * i)) && (y << ss) < 50;
+                let step = if square { 0 } else { i };
+                target.block_mut(x, y)[0] = source.at(x + 5 * step / (1 + ss), y + 2 * step) as u16;
+            }
+        }
+        target
+    });
+    Picture { width, height, planes }
+}
+
+/// Checks that the decoder reconstructs what the encoder expects.
+fn check(size: (usize, usize), bit_depth: u8, pictures: &[Picture], key_interval: u32) {
+    for q_index in [1, 40, 110, 160, 230] {
+        let settings = Settings { q_index, key_interval };
+        let mut encoder = Encoder::new(size, bit_depth, settings).unwrap();
+        let mut decoder = Decoder::default();
+        for (i, picture) in pictures.iter().enumerate() {
+            let encoded = encoder.encode(picture).unwrap();
+            let is_key = i == 0 || key_interval > 0 && i % key_interval as usize == 0;
+            assert_eq!(encoded.is_key, is_key);
+            let mut count = 0;
+            for obu in ObuIter::new(&encoded.data) {
+                let inspect = &mut |_: &_, stage: Stage, planes: &[Plane]| {
+                    if stage != Stage::Reconstruction {
+                        return;
+                    }
+                    count += 1;
+                    for (plane, expected) in encoded.planes.iter().enumerate() {
+                        for y in 0..expected.height {
+                            let rows = (planes[plane].row(y), expected.row(y));
+                            let x = (0..expected.width).find(|&x| rows.0[x] != rows.1[x]);
+                            let context = format!("{size:?} q {q_index} picture {i} plane {plane}");
+                            assert_eq!(x, None, "{context} row {y}");
+                        }
+                    }
+                };
+                decoder.decode_with(&obu.unwrap(), inspect).unwrap();
+            }
+            assert_eq!(count, 1);
+        }
+    }
+}
+
+#[test]
+fn key_frames() {
+    for (width, height, bit_depth) in [(64, 64, 8), (200, 136, 8), (322, 190, 10)] {
+        let picture = picture(width, height, bit_depth);
+        check((width, height), bit_depth, &[picture.clone(), picture], 1);
+    }
+}
+
+#[test]
+fn inter_frames() {
+    for (size @ (width, height), bit_depth) in [((200, 136), 8), ((131, 67), 10)] {
+        let large = picture(width + 40, height + 20, bit_depth);
+        let pictures: Vec<_> = (0..6).map(|i| moved(&large, size, i)).collect();
+        check(size, bit_depth, &pictures, 0);
+        check(size, bit_depth, &pictures[..4], 2);
+    }
+}
+
+#[test]
+fn more_frames_than_order_hints() {
+    let size = (64, 64);
+    let large = picture(104, 84, 8);
+    let settings = Settings { q_index: 200, key_interval: 0 };
+    let mut encoder = Encoder::new(size, 8, settings).unwrap();
+    for i in 0..300 {
+        encoder.encode(&moved(&large, size, i % 7)).unwrap();
+    }
+}
+
+#[test]
+fn the_device_finds_the_same_vectors() {
+    let context = av2_gpu::Context::new().expect("this test needs a Vulkan device");
+    let size = (200, 136);
+    let large = picture(240, 156, 8);
+    let settings = Settings { q_index: 120, key_interval: 0 };
+    let mut encoders = [0, 1].map(|_| Encoder::new(size, 8, settings).unwrap());
+    encoders[1].use_device(&context).unwrap();
+    for i in 0..4 {
+        // The last one is flat, so that all vectors are as good.
+        let mut picture = moved(&large, size, i);
+        if i == 3 {
+            picture.planes[0].data.fill(90);
+        }
+        let [a, b] = encoders.each_mut().map(|encoder| encoder.encode(&picture).unwrap().data);
+        assert!(a == b, "picture {i}");
+    }
+    assert_eq!(context.validation_errors(), 0);
+}
+
+#[test]
+fn rejects_what_it_cannot_encode() {
+    let new = |size, bit_depth, q_index| {
+        Encoder::new(size, bit_depth, Settings { q_index, key_interval: 0 }).is_ok()
+    };
+    assert!(new((64, 64), 8, 255));
+    assert!(!new((64, 64), 8, 0));
+    assert!(!new((64, 64), 8, 256));
+    assert!(new((64, 64), 10, 303));
+    assert!(!new((64, 64), 12, 100));
+    assert!(!new((0, 64), 8, 100));
+}

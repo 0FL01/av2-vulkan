@@ -79,7 +79,7 @@ pub fn satd(residual: &[f32], w: usize) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use av2_dsp::transform::{inverse_add, TxKind};
+    use av2_dsp::transform::{TxKind, inverse_add};
 
     #[test]
     fn the_decoder_undoes_the_transform() {

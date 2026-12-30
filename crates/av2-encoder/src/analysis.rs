@@ -1,9 +1,11 @@
 //! Chooses the blocks of a superblock and their modes, with predictions from the source.
+use crate::SUPERBLOCK;
+use crate::motion::{self, Mv, Search};
 use crate::recon::Quantizers;
 use crate::transform::{forward_dct, satd};
-use crate::SUPERBLOCK;
-use av2_bitstream::{BlockPartition, BlockSize};
-use av2_dsp::intra::{self, mode, Directional, Prediction, Site};
+use av2_bitstream::{BlockPartition, BlockSize, UNSCALED};
+use av2_dsp::inter::{self, Bounds, Position, Precision};
+use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
 use av2_dsp::plane::Plane;
 use av2_dsp::transform::TxSize;
 use std::collections::HashMap;
@@ -17,13 +19,21 @@ pub struct Modes {
     pub uv_mode: u8,
 }
 
+/// How a block is predicted.
+#[derive(Clone, Copy, Debug)]
+pub enum Choice {
+    Intra(Modes),
+    /// From the last frame
+    Inter(Mv),
+}
+
 /// A part of a superblock. Positions are in luma samples.
 #[derive(Clone, Debug)]
 pub enum Tree {
     Block {
         at: (usize, usize),
         size: BlockSize,
-        modes: Modes,
+        choice: Choice,
     },
     /// An upper and a lower half, or a left and a right half
     Halves {
@@ -43,6 +53,12 @@ const MIN_BLOCK: usize = 8;
 
 pub fn tx_size(site: &Site) -> TxSize {
     TxSize::all().find(|tx| tx.dims() == (site.w, site.h)).expect("4 to 64")
+}
+
+/// The transform size of a plane, for a block of this size in luma samples
+pub fn tx_of((w, h): (usize, usize), chroma: bool) -> TxSize {
+    let ss = usize::from(chroma);
+    TxSize::all().find(|tx| tx.dims() == (w >> ss, h >> ss)).expect("4 to 64")
 }
 
 /// Whether the blocks of a superblock that are coded in z order reach the 4x4 unit `a`
@@ -145,13 +161,24 @@ fn halves(size: BlockSize, partition: BlockPartition) -> Option<(BlockSize, (usi
     Some((half, offset))
 }
 
-/// The best way to code each area: its cost, how it is divided, and the modes if it is a block.
-type Known = HashMap<(usize, usize, usize), (f32, BlockPartition, Modes)>;
+/// How many bits more an intra block takes in an inter frame
+const INTRA_BITS: f32 = 2.0;
+
+/// A block with inter prediction
+struct Block {
+    cost: f32,
+    mv: Mv,
+    /// Whether there are no coefficients
+    skip: bool,
+}
+
+/// The best way to code each area: its cost, how it is divided, and the prediction if it is a block.
+type Known = HashMap<(usize, usize, usize), (f32, BlockPartition, Choice)>;
 
 fn extract(known: &Known, at: (usize, usize), size: BlockSize) -> Tree {
-    let (_, partition, modes) = known[&(at.0, at.1, size.index())];
+    let (_, partition, choice) = known[&(at.0, at.1, size.index())];
     match halves(size, partition) {
-        None => Tree::Block { at, size, modes },
+        None => Tree::Block { at, size, choice },
         Some((half, offset)) => {
             let second = (at.0 + offset.0, at.1 + offset.1);
             let parts = Box::new([at, second].map(|at| extract(known, at, half)));
@@ -164,17 +191,82 @@ pub struct Analysis<'a> {
     source: &'a [Plane; 3],
     bit_depth: u32,
     quant: &'a Quantizers,
+    /// For inter frames
+    inter: Option<&'a Inter<'a>>,
+}
+
+/// What inter prediction needs.
+pub struct Inter<'a> {
+    pub search: Search<'a>,
+    /// The planes of the last frame
+    pub planes: &'a [Plane],
+}
+
+impl Inter<'_> {
+    /// The difference between the source and the prediction of each plane, with the transform
+    /// sizes.
+    pub fn residuals(
+        &self,
+        source: &[Plane; 3],
+        bit_depth: u32,
+        (at, size): ((usize, usize), (usize, usize)),
+        mv: Mv,
+    ) -> [Vec<f32>; 3] {
+        std::array::from_fn(|plane| {
+            let ss = usize::from(plane > 0);
+            let ((x, y), (w, h)) = ((at.0 >> ss, at.1 >> ss), (size.0 >> ss, size.1 >> ss));
+            let source = &source[plane];
+            let rows = source.data[y * source.stride + x..].chunks(source.stride).take(h);
+            let mut residual = Vec::with_capacity(w * h);
+            self.with_prediction(plane, bit_depth, ((x, y), (w, h)), mv, |samples, stride| {
+                for (a, b) in rows.zip(samples.chunks(stride)) {
+                    let pairs = a[..w].iter().zip(&b[..w]);
+                    residual.extend(pairs.map(|(&a, &b)| f32::from(a) - f32::from(b)));
+                }
+            });
+            residual
+        })
+    }
+
+    /// Calls `f` with the predicted samples and their stride. The position and the size are in
+    /// samples of the plane.
+    pub fn with_prediction(
+        &self,
+        plane: usize,
+        bit_depth: u32,
+        (at, size): ((usize, usize), (usize, usize)),
+        mv: Mv,
+        f: impl FnOnce(&[u16], usize),
+    ) {
+        if plane == 0 {
+            let (samples, stride) = self.search.reference.block(at, mv);
+            return f(samples, stride);
+        }
+        let plane = &self.planes[plane];
+        let position = Position::new(at, inter::displacement(mv, (1, 1)), [UNSCALED; 2]);
+        let bounds = Bounds::of(plane);
+        let samples = inter::translate(plane, &bounds, &position, size, 0, Precision::Single);
+        let max = (1 << bit_depth) - 1;
+        let samples: Vec<u16> = samples.into_iter().map(|v| v.clamp(0, max) as u16).collect();
+        f(&samples, size.0);
+    }
 }
 
 impl<'a> Analysis<'a> {
-    pub fn new(source: &'a [Plane; 3], bit_depth: u32, quant: &'a Quantizers) -> Self {
-        Self { source, bit_depth, quant }
+    pub fn new(
+        source: &'a [Plane; 3],
+        bit_depth: u32,
+        quant: &'a Quantizers,
+        inter: Option<&'a Inter<'a>>,
+    ) -> Self {
+        Self { source, bit_depth, quant, inter }
     }
 
     /// `scratch` is a copy of the source, which stays the same.
     pub fn superblock(&self, scratch: &mut [Plane; 3], at: (usize, usize)) -> Tree {
         let mut known = HashMap::new();
-        self.tree(scratch, &mut known, at, BlockSize::B64X64);
+        let starts = self.inter.map_or(Vec::new(), |inter| inter.search.starts(at).to_vec());
+        self.tree(scratch, &mut known, at, BlockSize::B64X64, &starts);
         extract(&known, at, BlockSize::B64X64)
     }
 
@@ -185,24 +277,66 @@ impl<'a> Analysis<'a> {
         known: &mut Known,
         (x, y): (usize, usize),
         size: BlockSize,
+        starts: &[Mv],
     ) -> f32 {
         if let Some((cost, ..)) = known.get(&(x, y, size.index())) {
             return *cost;
         }
-        let (whole, modes) = self.block(scratch, (x, y), size);
         let lambda = self.quant.lambda;
-        let mut best = (whole + lambda, BlockPartition::None, modes);
+        let inter = self.inter.map(|inter| self.inter_block(inter, (x, y), size, starts));
+        let (whole, choice, mv) = match inter {
+            // Nothing is left to code.
+            Some(Block { cost, mv, skip: true }) => (cost, Choice::Inter(mv), Some(mv)),
+            _ => {
+                let (intra, modes) = self.block(scratch, (x, y), size);
+                match inter {
+                    Some(inter) if inter.cost < intra + INTRA_BITS * lambda => {
+                        (inter.cost, Choice::Inter(inter.mv), Some(inter.mv))
+                    }
+                    Some(inter) => {
+                        (intra + INTRA_BITS * lambda, Choice::Intra(modes), Some(inter.mv))
+                    }
+                    None => (intra, Choice::Intra(modes), None),
+                }
+            }
+        };
+        let mut best = (whole + lambda, BlockPartition::None, choice);
+        // The halves begin with the vector of the whole.
+        let starts: Vec<Mv> = mv.into_iter().chain(starts.iter().copied()).take(3).collect();
         for partition in [BlockPartition::Horz, BlockPartition::Vert] {
             let Some((half, offset)) = halves(size, partition) else { continue };
             let cost = 2.0 * lambda
-                + self.tree(scratch, known, (x, y), half)
-                + self.tree(scratch, known, (x + offset.0, y + offset.1), half);
+                + self.tree(scratch, known, (x, y), half, &starts)
+                + self.tree(scratch, known, (x + offset.0, y + offset.1), half, &starts);
             if cost < best.0 {
-                best = (cost, partition, modes);
+                best = (cost, partition, choice);
             }
         }
         known.insert((x, y, size.index()), best);
         best.0
+    }
+
+    /// The best motion vector of a block, and the cost with it.
+    fn inter_block(
+        &self,
+        inter: &Inter,
+        at: (usize, usize),
+        size: BlockSize,
+        starts: &[Mv],
+    ) -> Block {
+        let dims = (size.width(), size.height());
+        let mv = inter.search.block(at, dims, starts);
+        let difference = [mv[0] - starts[0][0], mv[1] - starts[0][1]];
+        let residuals = inter.residuals(self.source, self.bit_depth, (at, dims), mv);
+        let (mut cost, mut skip) = (0.0, true);
+        for (plane, residual) in residuals.iter().enumerate() {
+            let tx = tx_of(dims, plane > 0);
+            let (plane_cost, is_zero) = self.quant.coded_cost(plane, tx, residual);
+            cost += plane_cost;
+            skip &= is_zero;
+        }
+        let bits = 1.0 + motion::bits(difference);
+        Block { cost: cost + self.quant.lambda * bits, mv, skip }
     }
 
     /// Calls `f` with the residual of a mode.

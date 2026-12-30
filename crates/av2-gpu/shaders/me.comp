@@ -75,7 +75,9 @@ void main() {
     // Tree reduction for the minimum.
     for (uint s = GROUP / 2; s > 0; s >>= 1) {
         if (tid < s) {
-            if (best_sad[tid + s] < best_sad[tid]) {
+            // The first of the best vectors, as on the CPU
+            if (best_sad[tid + s] < best_sad[tid]
+                || best_sad[tid + s] == best_sad[tid] && best_mv[tid + s] < best_mv[tid]) {
                 best_sad[tid] = best_sad[tid + s];
                 best_mv[tid] = best_mv[tid + s];
             }

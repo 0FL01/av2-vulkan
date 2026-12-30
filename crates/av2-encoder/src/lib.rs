@@ -1,19 +1,27 @@
-//! An encoder for AV2 that runs on the CPU, as a model for one on the GPU.
+//! An encoder for AV2: key frames, and inter frames that refer to the last frame. It mostly runs
+//! on the CPU, as a model for one on the GPU, which can search motion vectors already.
 //!
 //! Its stages are made for a device that works on many blocks at the same time:
 //!
-//! 1. [`analysis`] divides each superblock into blocks and chooses their modes. It predicts
+//! 1. [`motion`] finds roughly where each superblock comes from.
+//! 2. [`analysis`] divides each superblock into blocks and chooses their modes. It predicts
 //!    from the source instead of the decoded samples, so that all blocks are independent.
-//! 2. [`recon`] predicts the blocks from decoded samples and quantizes the residual.
-//! 3. The symbols are made from the results, and written with the parser of the decoder.
+//! 3. [`recon`] predicts the blocks from decoded samples and quantizes the residual.
+//! 4. The symbols are made from the results, and written with the parser of the decoder.
 #![forbid(unsafe_code)]
 
 mod analysis;
+mod motion;
 mod recon;
 mod transform;
 
-use av2_bitstream::*;
+use av2_bitstream::{
+    ChromaFormat, FrameHeader, ObuIter, ObuType, SequenceHeader, write_obu, write_tiles,
+};
+use av2_decoder::{Decoder, Frame};
 use av2_dsp::plane::Plane;
+use av2_gpu::{Context, MotionPass};
+use motion::{Reference, Search};
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -49,29 +57,90 @@ impl Picture {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Settings {
-    /// base_q_idx: 0 to 255, or 303 for more than 8 bits
-    pub q_index: i32,
+/// Why a picture cannot be encoded.
+#[derive(Debug)]
+pub enum Error {
+    Bitstream(av2_bitstream::Error),
+    Gpu(av2_gpu::Error),
+    /// Something that the encoder does not support
+    Unsupported(&'static str),
 }
 
-/// Encodes pictures of the same size as key frames.
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Bitstream(e) => e.fmt(f),
+            Self::Gpu(e) => e.fmt(f),
+            Self::Unsupported(what) => write!(f, "not supported: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<av2_bitstream::Error> for Error {
+    fn from(e: av2_bitstream::Error) -> Self {
+        Self::Bitstream(e)
+    }
+}
+
+impl From<av2_gpu::Error> for Error {
+    fn from(e: av2_gpu::Error) -> Self {
+        Self::Gpu(e)
+    }
+}
+
+type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Settings {
+    /// base_q_idx of inter frames: 1 to 255, or 303 with 10 bits. More is worse, and 24 more
+    /// double the distance between levels.
+    pub q_index: i32,
+    /// Every how many pictures a key frame comes, or 0 for only one at the start
+    pub key_interval: u32,
+}
+
+/// Key frames get a finer quantizer if other frames follow, because these copy from them.
+const KEY_FRAME_BOOST: i32 = 18;
+
+/// Encodes pictures of the same size.
 pub struct Encoder {
     sequence: Arc<SequenceHeader>,
     settings: Settings,
-    count: u32,
+    motion_pass: Option<MotionPass>,
+    /// Pictures since the last key frame
+    position: u32,
+    /// Has the pictures that later frames refer to
+    decoder: Decoder,
+    last: Option<Arc<Frame>>,
 }
 
 /// An encoded picture.
 pub struct Encoded {
-    /// OBUs in the length delimited format
+    /// OBUs in the length delimited format: a temporal unit
     pub data: Vec<u8>,
+    pub is_key: bool,
     /// What a decoder has before the in-loop filters
     pub planes: [Plane; 3],
+    /// What a decoder shows
+    pub picture: Arc<Frame>,
 }
 
 impl Encoder {
     pub fn new((width, height): (usize, usize), bit_depth: u8, settings: Settings) -> Result<Self> {
+        if !(1..=65536).contains(&width) || !(1..=65536).contains(&height) {
+            return Err(Error::Unsupported("the picture size"));
+        }
+        let max = match bit_depth {
+            8 => 255,
+            10 => 303,
+            _ => return Err(Error::Unsupported("the bit depth")),
+        };
+        // 0 would mean lossless coding.
+        if !(1..=max).contains(&settings.q_index) {
+            return Err(Error::Unsupported("the quantizer index"));
+        }
         let coded = |size: usize| size.next_multiple_of(SUPERBLOCK) as u32;
         let size = (coded(width), coded(height));
         let mut sequence = SequenceHeader::simple(size, bit_depth, ChromaFormat::Yuv420);
@@ -80,22 +149,62 @@ impl Encoder {
         sequence.enable_intra_edge_filter = true;
         sequence.enable_ibp = true;
         sequence.enable_chroma_dctonly = true;
-        Ok(Self { sequence: Arc::new(sequence), settings, count: 0 })
+        Ok(Self {
+            sequence: Arc::new(sequence),
+            settings,
+            motion_pass: None,
+            position: 0,
+            decoder: Decoder::default(),
+            last: None,
+        })
+    }
+
+    /// Searches motion vectors on a device. The stream stays the same.
+    pub fn use_device(&mut self, context: &Arc<Context>) -> Result<()> {
+        self.motion_pass = Some(MotionPass::new(context)?);
+        Ok(())
+    }
+
+    fn header(&self, is_key: bool) -> Result<FrameHeader> {
+        let (seq, settings) = (&self.sequence, &self.settings);
+        let mut header = if is_key {
+            let is_alone = settings.key_interval == 1;
+            let boost = if is_alone { 0 } else { KEY_FRAME_BOOST };
+            FrameHeader::simple_key_frame(seq, (settings.q_index - boost).max(1))?
+        } else {
+            let order_hint = (self.position % (1 << seq.order_hint_bits)) as i32;
+            FrameHeader::simple_inter_frame(seq, settings.q_index, order_hint)?
+        };
+        header.deblock = [true; 4];
+        // Only the DCT for intra blocks
+        header.reduced_tx_set = 2;
+        Ok(header)
     }
 
     pub fn encode(&mut self, picture: &Picture) -> Result<Encoded> {
-        let seq = &self.sequence;
+        let seq = self.sequence.clone();
+        let bit_depth = seq.bit_depth.into();
         let source = picture.padded();
-        let mut header = FrameHeader::simple_key_frame(seq, self.settings.q_index)?;
-        header.order_hint = 0;
-        header.deblock = [true; 4];
-        // Without a choice of transform types
-        header.reduced_tx_set = 2;
-        let header = Arc::new(header);
+        let key_interval = self.settings.key_interval;
+        if key_interval > 0 && self.position >= key_interval {
+            self.position = 0;
+        }
+        let last = self.last.take().filter(|_| self.position > 0);
+        let is_key = last.is_none();
+        let header = Arc::new(self.header(is_key)?);
         let quant = recon::Quantizers::new(&header);
+        let reference = last.as_ref().map(|last| Reference::new(&last.planes[0], bit_depth));
+        let inter = match (&reference, &last) {
+            (Some(reference), Some(last)) => {
+                let (lambda, pass) = (quant.lambda.sqrt(), self.motion_pass.as_mut());
+                let search = Search::new(reference, &source[0], lambda, pass)?;
+                Some(analysis::Inter { search, planes: &last.planes })
+            }
+            _ => None,
+        };
 
         let (columns, rows) = (source[0].width / SUPERBLOCK, source[0].height / SUPERBLOCK);
-        let analysis = analysis::Analysis::new(&source, seq.bit_depth.into(), &quant);
+        let analysis = analysis::Analysis::new(&source, bit_depth, &quant, inter.as_ref());
         let blocks: Vec<_> = (0..rows * columns)
             .into_par_iter()
             .map_init(
@@ -107,22 +216,33 @@ impl Encoder {
             )
             .collect();
 
-        let mut coder = recon::Coder::new(&source, seq.bit_depth.into(), &quant);
+        let mut coder = recon::Coder::new(&source, bit_depth, &quant, inter.as_ref(), &header);
         for superblock in &blocks {
             coder.superblock(superblock);
         }
         let (symbols, planes) = coder.finish();
-        let (tile, _) = symbols.encode(seq, &header, 0)?;
+        let (tile, _) = symbols.encode(&seq, &header, 0)?;
 
-        let mut data = Vec::new();
-        data.extend(write_obu(ObuType::TemporalDelimiter, &[]));
-        if self.count == 0 {
+        let mut data = write_obu(ObuType::TemporalDelimiter, &[]);
+        let mut group;
+        if is_key {
+            // Decoders can start here.
             data.extend(write_obu(ObuType::SequenceHeader, &seq.write()?));
+            group = header.write_key_frame(&seq)?;
+        } else {
+            group = header.write_inter_frame(&seq)?;
         }
-        self.count += 1;
-        let mut group = header.write_key_frame(seq)?;
         write_tiles(&header, &mut group, &[tile]);
-        data.extend(write_obu(ObuType::ClosedLoopKey, &group));
-        Ok(Encoded { data, planes })
+        let kind = if is_key { ObuType::ClosedLoopKey } else { ObuType::RegularTileGroup };
+        data.extend(write_obu(kind, &group));
+        self.position += 1;
+
+        let mut shown = None;
+        for obu in ObuIter::new(&data) {
+            shown = self.decoder.decode(&obu?)?.pop().or(shown);
+        }
+        let picture = shown.ok_or(Error::Unsupported("a frame that is not shown"))?;
+        self.last = Some(picture.clone());
+        Ok(Encoded { data, is_key, planes, picture })
     }
 }

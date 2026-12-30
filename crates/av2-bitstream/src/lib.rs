@@ -49,7 +49,7 @@ pub use sequence::{
 pub use stream::{CodedFrame, DEFAULT_MAX_FRAME_PIXELS, Event, FrameIds, FrameTask, StreamParser};
 pub use symbol::Symbols;
 pub use tile::TileInfo;
-pub use tile_writer::{BlockPartition, TileSymbols};
+pub use tile_writer::{BlockPartition, Motion, TileSymbols};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
