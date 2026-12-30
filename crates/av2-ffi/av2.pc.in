@@ -1,0 +1,10 @@
+prefix=/usr/local
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: av2
+Description: av2-vulkan AV2 decoder C library
+Version: 0.1.0
+Libs: -L${libdir} -lav2
+Cflags: -I${includedir}

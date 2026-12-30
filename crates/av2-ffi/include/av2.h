@@ -90,6 +90,10 @@ int av2_get_picture(Av2Decoder *dec, Av2Picture *out);
 /* Releases a picture from av2_get_picture(). */
 void av2_picture_unref(Av2Picture *pic);
 
+/* Discards buffered input, pending frames, and errors so decoding can restart
+ * (for example after a seek) without tearing down the Vulkan context. */
+void av2_decoder_flush(Av2Decoder *dec);
+
 /* Closes and frees a decoder. Taken pictures stay valid until unref'd. */
 void av2_decoder_close(Av2Decoder *dec);
 

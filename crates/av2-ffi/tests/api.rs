@@ -3,8 +3,8 @@
 
 use av2::{
     AV2_EAGAIN, AV2_ERROR, AV2_NOPTS_VALUE, AV2_OK, Av2Decoder, Av2Picture, Av2Settings,
-    av2_decoder_close, av2_decoder_open, av2_default_settings, av2_get_picture, av2_last_error,
-    av2_picture_unref, av2_send_data, av2_send_data_with_pts, av2_version,
+    av2_decoder_close, av2_decoder_flush, av2_decoder_open, av2_default_settings, av2_get_picture,
+    av2_last_error, av2_picture_unref, av2_send_data, av2_send_data_with_pts, av2_version,
 };
 use std::ffi::{CStr, c_void};
 use std::mem::MaybeUninit;
@@ -532,4 +532,148 @@ fn malformed_streams_never_crash_ffi() {
         }
         unsafe { av2_decoder_close(dec) };
     }
+}
+
+fn check_flush_reuse(use_gpu: i32) {
+    let (name, expected) = reference(".").into_iter().next().unwrap();
+    let data = std::fs::read(Path::new(DATA).join(format!("{name}.obu"))).unwrap();
+    let expected = u64::from_str_radix(&expected, 16).unwrap();
+
+    let dec = open(use_gpu).unwrap();
+    let partial = (data.len() / 3).max(1);
+    let _ = unsafe { av2_send_data(dec, data.as_ptr(), partial) };
+    unsafe { av2_decoder_flush(dec) };
+    let mut pic = empty_picture();
+    assert_eq!(unsafe { av2_get_picture(dec, &mut pic) }, AV2_EAGAIN);
+
+    let out = decode(dec, &data, 997).unwrap();
+    unsafe { av2_decoder_close(dec) };
+    assert_eq!(fnv1a(&out), expected, "flush reuse failed for {name} (use_gpu={use_gpu})");
+}
+
+#[test]
+fn flush_resets_state_and_reuses_decoder() {
+    check_flush_reuse(0);
+    if open(2).is_ok() {
+        check_flush_reuse(2);
+    }
+}
+
+fn find_c_compiler() -> Option<std::path::PathBuf> {
+    let candidates = ["gcc", "cc", r"C:\Strawberry\c\bin\gcc.exe"];
+    for cand in candidates {
+        if std::process::Command::new(cand)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Some(std::path::PathBuf::from(cand));
+        }
+    }
+    None
+}
+
+#[test]
+fn c_header_abi_matches_rust() {
+    let Some(cc) = find_c_compiler() else {
+        eprintln!("no C compiler found, skipping C ABI header check");
+        return;
+    };
+    let include_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/include");
+    let pid = std::process::id();
+    let c_path = std::env::temp_dir().join(format!("av2_abi_check_{pid}.c"));
+    let exe_name = if cfg!(windows) {
+        format!("av2_abi_check_{pid}.exe")
+    } else {
+        format!("av2_abi_check_{pid}")
+    };
+    let exe_path = std::env::temp_dir().join(exe_name);
+
+    let c_src = format!(
+        r#"#include <assert.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <av2.h>
+
+int main(void) {{
+    assert(AV2_PIXEL_LAYOUT_I400 == {i400});
+    assert(AV2_PIXEL_LAYOUT_I420 == {i420});
+    assert(AV2_PIXEL_LAYOUT_I422 == {i422});
+    assert(AV2_PIXEL_LAYOUT_I444 == {i444});
+    assert(AV2_OK == {ok});
+    assert(AV2_EAGAIN == {eagain});
+    assert(AV2_ERROR == {err});
+    assert(AV2_NOPTS_VALUE == INT64_MIN);
+
+    assert(sizeof(Av2Picture) == {pic_size});
+    assert(offsetof(Av2Picture, data) == {pic_data});
+    assert(offsetof(Av2Picture, stride) == {pic_stride});
+    assert(offsetof(Av2Picture, width) == {pic_width});
+    assert(offsetof(Av2Picture, height) == {pic_height});
+    assert(offsetof(Av2Picture, coded_width) == {pic_coded_width});
+    assert(offsetof(Av2Picture, coded_height) == {pic_coded_height});
+    assert(offsetof(Av2Picture, bpc) == {pic_bpc});
+    assert(offsetof(Av2Picture, layout) == {pic_layout});
+    assert(offsetof(Av2Picture, order_hint) == {pic_order_hint});
+    assert(offsetof(Av2Picture, internal) == {pic_internal});
+    assert(offsetof(Av2Picture, pts) == {pic_pts});
+    assert(offsetof(Av2Picture, user_data) == {pic_user_data});
+
+    assert(sizeof(Av2Settings) == {set_size});
+    assert(offsetof(Av2Settings, use_gpu) == {set_use_gpu});
+    assert(offsetof(Av2Settings, gpu_name) == {set_gpu_name});
+    assert(offsetof(Av2Settings, max_frame_pixels) == {set_max_pixels});
+    return 0;
+}}
+"#,
+        i400 = av2::AV2_PIXEL_LAYOUT_I400,
+        i420 = av2::AV2_PIXEL_LAYOUT_I420,
+        i422 = av2::AV2_PIXEL_LAYOUT_I422,
+        i444 = av2::AV2_PIXEL_LAYOUT_I444,
+        ok = AV2_OK,
+        eagain = AV2_EAGAIN,
+        err = AV2_ERROR,
+        pic_size = std::mem::size_of::<Av2Picture>(),
+        pic_data = std::mem::offset_of!(Av2Picture, data),
+        pic_stride = std::mem::offset_of!(Av2Picture, stride),
+        pic_width = std::mem::offset_of!(Av2Picture, width),
+        pic_height = std::mem::offset_of!(Av2Picture, height),
+        pic_coded_width = std::mem::offset_of!(Av2Picture, coded_width),
+        pic_coded_height = std::mem::offset_of!(Av2Picture, coded_height),
+        pic_bpc = std::mem::offset_of!(Av2Picture, bpc),
+        pic_layout = std::mem::offset_of!(Av2Picture, layout),
+        pic_order_hint = std::mem::offset_of!(Av2Picture, order_hint),
+        pic_internal = std::mem::offset_of!(Av2Picture, internal),
+        pic_pts = std::mem::offset_of!(Av2Picture, pts),
+        pic_user_data = std::mem::offset_of!(Av2Picture, user_data),
+        set_size = std::mem::size_of::<Av2Settings>(),
+        set_use_gpu = std::mem::offset_of!(Av2Settings, use_gpu),
+        set_gpu_name = std::mem::offset_of!(Av2Settings, gpu_name),
+        set_max_pixels = std::mem::offset_of!(Av2Settings, max_frame_pixels),
+    );
+    std::fs::write(&c_path, c_src).unwrap();
+    let compile = std::process::Command::new(&cc)
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I", include_dir])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&exe_path)
+        .output()
+        .unwrap();
+    let run = if compile.status.success() {
+        Some(std::process::Command::new(&exe_path).output().unwrap())
+    } else {
+        None
+    };
+    let _ = std::fs::remove_file(&c_path);
+    let _ = std::fs::remove_file(&exe_path);
+    assert!(
+        compile.status.success(),
+        "C compile failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let run = run.unwrap();
+    assert!(run.status.success(), "ABI check failed: {}", String::from_utf8_lossy(&run.stderr));
 }

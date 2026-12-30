@@ -3,9 +3,12 @@
 `av2.c` is a VLC video decoder module for AV2, modeled on VLC's own
 `modules/codec/dav1d.c`, but decoding through the av2-vulkan C library
 (`crates/av2-ffi`, header `crates/av2-ffi/include/av2.h`) instead of libdav2d.
-The module feeds demuxed blocks to `av2_send_data`, takes pictures with
+The module feeds demuxed blocks to `av2_send_data_with_pts`, takes pictures with
 `av2_get_picture`, and copies them into VLC pictures (our samples are always
-16-bit; the module narrows to 8-bit for 8-bit streams).
+16-bit; the module narrows to 8-bit for 8-bit streams). On seek/flush it calls
+`av2_decoder_flush` so the Vulkan context and compiled pipelines stay warm.
+
+A `pkg-config` template is provided at `crates/av2-ffi/av2.pc.in`.
 
 It is written against the VLC 4.x codec API but has **not** been compiled
 against a VLC tree yet — treat it as a ready-to-test starting point.

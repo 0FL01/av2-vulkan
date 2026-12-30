@@ -212,15 +212,8 @@ static int Decode(decoder_t *dec, block_t *block)
 static void FlushDecoder(decoder_t *dec)
 {
     decoder_sys_t *p_sys = dec->p_sys;
-    /* Fresh decoder state, as after a seek. */
     if (p_sys->dec)
-        av2_decoder_close(p_sys->dec);
-    p_sys->dec = NULL;
-    Av2Settings settings;
-    av2_default_settings(&settings);
-    settings.use_gpu = p_sys->use_gpu ? 1 : 0;
-    if (av2_decoder_open(&p_sys->dec, &settings) != AV2_OK)
-        p_sys->dec = NULL;
+        av2_decoder_flush(p_sys->dec);
     p_sys->format_set = false;
     p_sys->width = 0;
     p_sys->height = 0;

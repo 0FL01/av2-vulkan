@@ -118,7 +118,10 @@ pub struct Av2Decoder {
 }
 
 enum Backend {
-    Cpu(Box<CpuDecoder>),
+    Cpu {
+        decoder: Box<CpuDecoder>,
+        max_frame_pixels: u64,
+    },
     #[cfg(feature = "gpu")]
     Gpu {
         context: Arc<Context>,
@@ -135,7 +138,7 @@ impl Backend {
         ready: &mut VecDeque<(Arc<Frame>, PacketMeta)>,
     ) -> Result<(), String> {
         match self {
-            Backend::Cpu(decoder) => {
+            Backend::Cpu { decoder, .. } => {
                 ready.extend(decoder.decode_with_meta(obu, meta).map_err(|e| e.to_string())?);
             }
             #[cfg(feature = "gpu")]
@@ -160,7 +163,7 @@ impl Backend {
 
     fn flush(&mut self, ready: &mut VecDeque<(Arc<Frame>, PacketMeta)>) -> Result<(), String> {
         match self {
-            Backend::Cpu(decoder) => {
+            Backend::Cpu { decoder, .. } => {
                 ready.extend(decoder.finish_with_meta().map_err(|e| e.to_string())?);
             }
             #[cfg(feature = "gpu")]
@@ -175,6 +178,20 @@ impl Backend {
             }
         }
         Ok(())
+    }
+
+    fn reset(&mut self) {
+        match self {
+            Backend::Cpu { decoder, max_frame_pixels } => {
+                let mut fresh = Box::<CpuDecoder>::default();
+                fresh.set_max_frame_pixels(*max_frame_pixels);
+                *decoder = fresh;
+            }
+            #[cfg(feature = "gpu")]
+            Backend::Gpu { decoder: slot, .. } => {
+                *slot = None;
+            }
+        }
     }
 }
 
@@ -200,7 +217,7 @@ fn open_backend(
         0 => {
             let mut cpu = Box::<CpuDecoder>::default();
             cpu.set_max_frame_pixels(max_frame_pixels);
-            return Ok(Backend::Cpu(cpu));
+            return Ok(Backend::Cpu { decoder: cpu, max_frame_pixels });
         }
         1 | 2 => {}
         _ => return Err("invalid use_gpu setting".into()),
@@ -229,7 +246,7 @@ fn open_backend(
     }
     let mut cpu = Box::<CpuDecoder>::default();
     cpu.set_max_frame_pixels(max_frame_pixels);
-    Ok(Backend::Cpu(cpu))
+    Ok(Backend::Cpu { decoder: cpu, max_frame_pixels })
 }
 
 fn set_error(decoder: &mut Av2Decoder, message: String) {
@@ -536,6 +553,24 @@ pub unsafe extern "C" fn av2_picture_unref(pic: *mut Av2Picture) {
             pic.data = [ptr::null_mut(); 3];
             pic.stride = [0; 3];
             pic.internal = ptr::null_mut();
+        }
+    }));
+}
+
+/// Discards buffered input, pending frames, and errors so decoding can restart
+/// (for example after a seek) without tearing down the Vulkan context.
+///
+/// # Safety
+/// `dec` must come from [`av2_decoder_open`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn av2_decoder_flush(dec: *mut Av2Decoder) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(decoder) = unsafe { dec.as_mut() } {
+            decoder.pending.clear();
+            decoder.marks.clear();
+            decoder.ready.clear();
+            decoder.error = None;
+            decoder.backend.reset();
         }
     }));
 }
