@@ -32,16 +32,18 @@ scaled references, and all prediction tools for inter blocks.
 - `crates/av2-decoder`: the CPU decoder, which is the model for the GPU decoder.
   It is written for clarity, not speed.
 - `crates/av2-gpu`: Vulkan device handling and compute stages.
-- `crates/av2-ffi`: C API for the decoder (dav1d-style), as `av2.dll` / `libav2.so` /
-  `libav2.a`; header in `crates/av2-ffi/include/av2.h`, pkg-config template in
-  `crates/av2-ffi/av2.pc.in`.
+- `crates/av2-ffi`: C API for the decoder (dav1d-style) and encoder, as `av2.dll` /
+  `libav2.so` / `libav2.a`; header in `crates/av2-ffi/include/av2.h`, pkg-config
+  template in `crates/av2-ffi/av2.pc.in`.
 - `crates/av2-player`: `av2play`, a minimal windowed player (winit + Vulkan swapchain,
   zero-copy shared GPU device by default).
 - `crates/av2-encoder`: the encoder (`av2enc`), see docs/encoder.md.
 - `contrib/vlc-av2`: a VLC codec module patch, modeled on VLC's dav1d module.
-- `contrib/ffmpeg-av2`: an FFmpeg `FFCodec` decoder wrapper (`libav2dec.c`), modeled on
-  FFmpeg's `libdav1d.c`.
-- `fuzz`: standalone libFuzzer harness (`parse_stream` and `ffi_decode`).
+- `contrib/ffmpeg-av2`: FFmpeg `FFCodec` decoder (`libav2dec.c`, zero-copy
+  `AVBufferRef` + packed 8-bit) and encoder (`libav2enc.c`) wrappers, plus a
+  TU-framed `av2obu` demuxer/muxer patch for FFmpeg 7.1.
+- `fuzz`: standalone libFuzzer harness (`parse_stream` with IVF framing, and
+  `ffi_decode` with `pack_8bit` toggling and mid-stream flush).
 - `docs/architecture.md`: what runs where, and why.
 - `docs/encoder.md`: how the encoder drives the bitstream parser, and its benchmarks.
 - `tools`: generators for tables and reference test data.
@@ -108,13 +110,17 @@ docs/encoder.md.
 
 ## Library API and player
 
-- `cargo build --release -p av2-ffi` builds a C library with a dav1d-style API
-  (`crates/av2-ffi/include/av2.h`, `crates/av2-ffi/av2.pc.in`): `av2_default_settings`,
-  `av2_decoder_open`, `av2_send_data`, `av2_send_data_with_pts`, `av2_get_picture`,
-  `av2_picture_unref`, `av2_decoder_flush`, `av2_decoder_close`. `Av2Settings` supports
-  `use_gpu`, `gpu_name`, and `max_frame_pixels` (`0` = default 16384×9216), and pooled
-  async GPU readback via `Downloader::start_u16`; `Av2Picture` exposes `order_hint`,
-  `pts`, `user_data`, CICP color fields (`color_primaries`, `transfer_characteristics`,
+- `cargo build --release -p av2-ffi` builds a C library with a dav1d-style decoder API
+  and an 8-bit YUV 4:2:0 encoder API (`crates/av2-ffi/include/av2.h`,
+  `crates/av2-ffi/av2.pc.in`): `av2_default_settings`, `av2_decoder_open`,
+  `av2_send_data`, `av2_send_data_with_pts`, `av2_get_picture`, `av2_picture_unref`,
+  `av2_decoder_flush`, `av2_decoder_close`, plus `av2_default_encoder_settings`,
+  `av2_encoder_open`, `av2_encoder_encode_i420`, `av2_packet_unref`,
+  `av2_encoder_close`, `av2_encoder_last_error`. `Av2Settings` supports `use_gpu`,
+  `gpu_name`, `max_frame_pixels` (`0` = default 16384×9216), and `pack_8bit` (using
+  pooled async GPU readback via `Downloader::start` / `Downloader::start_u16`);
+  `Av2Picture` exposes `sample_bytes` (`1` or `2`), `order_hint`, `pts`, `user_data`,
+  CICP color fields (`color_primaries`, `transfer_characteristics`,
   `matrix_coefficients`, `full_range`), SAR (`sar_num`/`sar_den`), and timing
   (`time_scale`/`tick_units`).
 - `cargo run --release -p av2-player -- clips/tears1080.obu` plays `.obu` or `.ivf`

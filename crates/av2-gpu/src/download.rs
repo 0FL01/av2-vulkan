@@ -160,6 +160,11 @@ impl Downloader {
 }
 
 impl HostPicture {
+    /// Whether 8-bit samples were packed into one byte each.
+    pub fn is_packed(&self) -> bool {
+        self.packed
+    }
+
     /// The planes. Waits until the copy is complete.
     pub fn planes(&self) -> Result<Vec<HostPlane<'_>>> {
         let slot = self.slot.as_ref().expect("only drop() removes it");

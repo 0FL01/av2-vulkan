@@ -2,10 +2,13 @@
 //! and the output must match the AVM v1.0.0 hashes in reference.txt.
 
 use av2::{
-    AV2_EAGAIN, AV2_ERROR, AV2_NOPTS_VALUE, AV2_OK, Av2Decoder, Av2Picture, Av2Settings,
-    av2_decoder_close, av2_decoder_flush, av2_decoder_open, av2_default_settings, av2_get_picture,
+    AV2_EAGAIN, AV2_ERROR, AV2_NOPTS_VALUE, AV2_OK, Av2Decoder, Av2Encoder, Av2EncoderSettings,
+    Av2Packet, Av2Picture, Av2Settings, av2_decoder_close, av2_decoder_flush, av2_decoder_open,
+    av2_default_encoder_settings, av2_default_settings, av2_encoder_open, av2_get_picture,
     av2_last_error, av2_picture_unref, av2_send_data, av2_send_data_with_pts, av2_version,
 };
+#[cfg(feature = "encoder")]
+use av2::{av2_encoder_close, av2_encoder_encode_i420, av2_encoder_last_error, av2_packet_unref};
 use std::ffi::{CStr, c_void};
 use std::mem::MaybeUninit;
 use std::path::Path;
@@ -14,7 +17,16 @@ use std::ptr;
 const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../av2-decoder/tests/data");
 
 fn open(use_gpu: i32) -> Result<*mut Av2Decoder, String> {
-    let settings = Av2Settings { use_gpu, gpu_name: ptr::null(), max_frame_pixels: 0 };
+    let settings =
+        Av2Settings { use_gpu, gpu_name: ptr::null(), max_frame_pixels: 0, pack_8bit: 0 };
+    let mut dec = ptr::null_mut();
+    let r = unsafe { av2_decoder_open(&mut dec, &settings) };
+    if r == AV2_OK { Ok(dec) } else { Err(format!("av2_decoder_open failed: {r}")) }
+}
+
+fn open_packed(use_gpu: i32) -> Result<*mut Av2Decoder, String> {
+    let settings =
+        Av2Settings { use_gpu, gpu_name: ptr::null(), max_frame_pixels: 0, pack_8bit: 1 };
     let mut dec = ptr::null_mut();
     let r = unsafe { av2_decoder_open(&mut dec, &settings) };
     if r == AV2_OK { Ok(dec) } else { Err(format!("av2_decoder_open failed: {r}")) }
@@ -50,15 +62,25 @@ unsafe fn raw_bytes(pic: &Av2Picture, out: &mut Vec<u8>) {
         } else {
             ((pic.width as u32 + ss_x) >> ss_x, (pic.height as u32 + ss_y) >> ss_y)
         };
-        let samples = data as *const u16;
-        let stride = pic.stride[plane] as usize;
-        for y in 0..h as usize {
-            for x in 0..w as usize {
-                let s = unsafe { *samples.add(y * stride + x) };
-                if wide {
-                    out.extend(s.to_le_bytes());
-                } else {
-                    out.push(s as u8);
+        if pic.sample_bytes == 1 {
+            let bytes = data as *const u8;
+            let stride = pic.stride[plane] as usize;
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    out.push(unsafe { *bytes.add(y * stride + x) });
+                }
+            }
+        } else {
+            let samples = data as *const u16;
+            let stride = pic.stride[plane] as usize;
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let s = unsafe { *samples.add(y * stride + x) };
+                    if wide {
+                        out.extend(s.to_le_bytes());
+                    } else {
+                        out.push(s as u8);
+                    }
                 }
             }
         }
@@ -105,6 +127,7 @@ fn empty_picture() -> Av2Picture {
         sar_den: 0,
         time_scale: 0,
         tick_units: 0,
+        sample_bytes: 0,
     }
 }
 
@@ -200,7 +223,12 @@ fn errors_are_reported() {
 #[test]
 fn uninit_picture_and_invalid_settings_and_single_chunk() {
     for invalid in [-1, 3] {
-        let settings = Av2Settings { use_gpu: invalid, gpu_name: ptr::null(), max_frame_pixels: 0 };
+        let settings = Av2Settings {
+            use_gpu: invalid,
+            gpu_name: ptr::null(),
+            max_frame_pixels: 0,
+            pack_8bit: 0,
+        };
         let mut dec = std::ptr::dangling_mut::<Av2Decoder>();
         assert_eq!(unsafe { av2_decoder_open(&mut dec, &settings) }, AV2_ERROR);
         assert!(dec.is_null());
@@ -248,7 +276,8 @@ fn uninit_picture_and_invalid_settings_and_single_chunk() {
 #[cfg(not(feature = "gpu"))]
 #[test]
 fn gpu_only_fails_without_gpu_feature() {
-    let settings = Av2Settings { use_gpu: 2, gpu_name: ptr::null(), max_frame_pixels: 0 };
+    let settings =
+        Av2Settings { use_gpu: 2, gpu_name: ptr::null(), max_frame_pixels: 0, pack_8bit: 0 };
     let mut dec = std::ptr::dangling_mut::<Av2Decoder>();
     assert_eq!(unsafe { av2_decoder_open(&mut dec, &settings) }, AV2_ERROR);
     assert!(dec.is_null());
@@ -262,6 +291,7 @@ fn default_settings_initializes_uninit() {
     assert_eq!(settings.use_gpu, 1);
     assert!(settings.gpu_name.is_null());
     assert_eq!(settings.max_frame_pixels, 0);
+    assert_eq!(settings.pack_8bit, 0);
 }
 
 #[derive(Default)]
@@ -381,7 +411,8 @@ fn make_sequence_header_obu(width: u32, height: u32) -> Vec<u8> {
 
 #[test]
 fn oversized_header_is_rejected() {
-    let mut settings = Av2Settings { use_gpu: 0, gpu_name: ptr::null(), max_frame_pixels: 0 };
+    let mut settings =
+        Av2Settings { use_gpu: 0, gpu_name: ptr::null(), max_frame_pixels: 0, pack_8bit: 0 };
     let dec = {
         let mut ptr_dec = ptr::null_mut();
         assert_eq!(unsafe { av2_decoder_open(&mut ptr_dec, &settings) }, AV2_OK);
@@ -513,8 +544,12 @@ fn pts_and_user_data_survive_reordering() {
 
 #[test]
 fn malformed_streams_never_crash_ffi() {
-    let mut settings =
-        Av2Settings { use_gpu: 0, gpu_name: ptr::null(), max_frame_pixels: 256 * 256 };
+    let mut settings = Av2Settings {
+        use_gpu: 0,
+        gpu_name: ptr::null(),
+        max_frame_pixels: 256 * 256,
+        pack_8bit: 0,
+    };
     let inputs: Vec<Vec<u8>> = vec![
         vec![],
         vec![0xff; 16],
@@ -637,11 +672,28 @@ int main(void) {{
     assert(offsetof(Av2Picture, sar_den) == {pic_sar_den});
     assert(offsetof(Av2Picture, time_scale) == {pic_time_scale});
     assert(offsetof(Av2Picture, tick_units) == {pic_tick_units});
+    assert(offsetof(Av2Picture, sample_bytes) == {pic_sample_bytes});
 
     assert(sizeof(Av2Settings) == {set_size});
     assert(offsetof(Av2Settings, use_gpu) == {set_use_gpu});
     assert(offsetof(Av2Settings, gpu_name) == {set_gpu_name});
     assert(offsetof(Av2Settings, max_frame_pixels) == {set_max_pixels});
+    assert(offsetof(Av2Settings, pack_8bit) == {set_pack_8bit});
+
+    assert(sizeof(Av2EncoderSettings) == {eset_size});
+    assert(offsetof(Av2EncoderSettings, width) == {eset_width});
+    assert(offsetof(Av2EncoderSettings, height) == {eset_height});
+    assert(offsetof(Av2EncoderSettings, qp) == {eset_qp});
+    assert(offsetof(Av2EncoderSettings, keyint) == {eset_keyint});
+    assert(offsetof(Av2EncoderSettings, use_gpu) == {eset_use_gpu});
+    assert(offsetof(Av2EncoderSettings, gpu_name) == {eset_gpu_name});
+
+    assert(sizeof(Av2Packet) == {pkt_size});
+    assert(offsetof(Av2Packet, data) == {pkt_data});
+    assert(offsetof(Av2Packet, size) == {pkt_size_field});
+    assert(offsetof(Av2Packet, pts) == {pkt_pts});
+    assert(offsetof(Av2Packet, is_keyframe) == {pkt_is_kf});
+    assert(offsetof(Av2Packet, internal) == {pkt_internal});
     return 0;
 }}
 "#,
@@ -673,10 +725,25 @@ int main(void) {{
         pic_sar_den = std::mem::offset_of!(Av2Picture, sar_den),
         pic_time_scale = std::mem::offset_of!(Av2Picture, time_scale),
         pic_tick_units = std::mem::offset_of!(Av2Picture, tick_units),
+        pic_sample_bytes = std::mem::offset_of!(Av2Picture, sample_bytes),
         set_size = std::mem::size_of::<Av2Settings>(),
         set_use_gpu = std::mem::offset_of!(Av2Settings, use_gpu),
         set_gpu_name = std::mem::offset_of!(Av2Settings, gpu_name),
         set_max_pixels = std::mem::offset_of!(Av2Settings, max_frame_pixels),
+        set_pack_8bit = std::mem::offset_of!(Av2Settings, pack_8bit),
+        eset_size = std::mem::size_of::<Av2EncoderSettings>(),
+        eset_width = std::mem::offset_of!(Av2EncoderSettings, width),
+        eset_height = std::mem::offset_of!(Av2EncoderSettings, height),
+        eset_qp = std::mem::offset_of!(Av2EncoderSettings, qp),
+        eset_keyint = std::mem::offset_of!(Av2EncoderSettings, keyint),
+        eset_use_gpu = std::mem::offset_of!(Av2EncoderSettings, use_gpu),
+        eset_gpu_name = std::mem::offset_of!(Av2EncoderSettings, gpu_name),
+        pkt_size = std::mem::size_of::<Av2Packet>(),
+        pkt_data = std::mem::offset_of!(Av2Packet, data),
+        pkt_size_field = std::mem::offset_of!(Av2Packet, size),
+        pkt_pts = std::mem::offset_of!(Av2Packet, pts),
+        pkt_is_kf = std::mem::offset_of!(Av2Packet, is_keyframe),
+        pkt_internal = std::mem::offset_of!(Av2Packet, internal),
     );
     std::fs::write(&c_path, c_src).unwrap();
     let compile = std::process::Command::new(&cc)
@@ -835,5 +902,226 @@ fn twelve_bit_and_picture_outlives_decoder() {
             av2_picture_unref(&mut gpic);
         }
         assert_eq!(gbytes, cpu_raw);
+    }
+}
+
+#[test]
+fn pack_8bit_matches_u16_cpu_and_gpu() {
+    let cases = [(".", "coarse"), ("inter", "coarse"), (".", "10bit")];
+    let check_backend = |use_gpu: i32| {
+        for (dir, name) in cases {
+            let expected = reference(dir)
+                .into_iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, h)| u64::from_str_radix(&h, 16).unwrap())
+                .unwrap();
+            let data =
+                std::fs::read(Path::new(DATA).join(dir).join(format!("{name}.obu"))).unwrap();
+            let dec = open_packed(use_gpu).unwrap();
+            let mut out = Vec::new();
+            let mut pictures = 0usize;
+            assert_eq!(unsafe { av2_send_data(dec, data.as_ptr(), data.len()) }, AV2_OK);
+            assert_eq!(unsafe { av2_send_data(dec, ptr::null(), 0) }, AV2_OK);
+            loop {
+                let mut pic = empty_picture();
+                let r = unsafe { av2_get_picture(dec, &mut pic) };
+                if r == AV2_EAGAIN {
+                    break;
+                }
+                assert_eq!(r, AV2_OK, "get: {}", err(dec));
+                let expected_sb = if pic.bpc <= 8 { 1 } else { 2 };
+                assert_eq!(pic.sample_bytes, expected_sb, "{dir}/{name} (use_gpu={use_gpu})");
+                unsafe {
+                    raw_bytes(&pic, &mut out);
+                    av2_picture_unref(&mut pic);
+                }
+                pictures += 1;
+            }
+            unsafe { av2_decoder_close(dec) };
+            assert!(pictures > 0);
+            assert_eq!(fnv1a(&out), expected, "{dir}/{name} packed (use_gpu={use_gpu})");
+        }
+    };
+    check_backend(0);
+    if open(2).is_ok() {
+        check_backend(2);
+    }
+}
+
+#[cfg(feature = "encoder")]
+#[test]
+fn encoder_roundtrip_cpu_and_gpu() {
+    let has_gpu = open(2).is_ok();
+    for (width, height) in [(128usize, 128usize), (160usize, 100usize)] {
+        let coded_w = width.next_multiple_of(64);
+        let coded_h = height.next_multiple_of(64);
+        let encode_all = |use_gpu: i32| -> Vec<Vec<u8>> {
+            let mut settings = MaybeUninit::<Av2EncoderSettings>::uninit();
+            unsafe { av2_default_encoder_settings(settings.as_mut_ptr()) };
+            let mut settings = unsafe { settings.assume_init() };
+            settings.width = width as i32;
+            settings.height = height as i32;
+            settings.qp = 110;
+            settings.keyint = 10;
+            settings.use_gpu = use_gpu;
+            let mut enc = ptr::null_mut::<Av2Encoder>();
+            assert_eq!(unsafe { av2_encoder_open(&mut enc, &settings) }, AV2_OK);
+            let mut packets = Vec::new();
+            for f in 0..4usize {
+                let y: Vec<u8> = (0..width * height)
+                    .map(|i| (((i % width) * 2 + i / width + f * 4) & 0xff) as u8)
+                    .collect();
+                let u = vec![128u8; (width / 2) * (height / 2)];
+                let v = vec![128u8; (width / 2) * (height / 2)];
+                let mut pkt = MaybeUninit::<Av2Packet>::uninit();
+                let pts = (f as i64) * 1000;
+                let r = unsafe {
+                    av2_encoder_encode_i420(
+                        enc,
+                        y.as_ptr(),
+                        width as isize,
+                        u.as_ptr(),
+                        (width / 2) as isize,
+                        v.as_ptr(),
+                        (width / 2) as isize,
+                        pts,
+                        0,
+                        pkt.as_mut_ptr(),
+                    )
+                };
+                if r != AV2_OK {
+                    let msg = unsafe {
+                        let p = av2_encoder_last_error(enc);
+                        if p.is_null() {
+                            "unknown".to_string()
+                        } else {
+                            CStr::from_ptr(p).to_string_lossy().into_owned()
+                        }
+                    };
+                    panic!("encode failed ({width}x{height} f={f} gpu={use_gpu}): {msg}");
+                }
+                let mut pkt = unsafe { pkt.assume_init() };
+                assert_eq!(pkt.pts, pts);
+                assert_eq!(pkt.is_keyframe, i32::from(f == 0));
+                assert!(pkt.size > 0 && !pkt.data.is_null());
+                let bytes = unsafe { std::slice::from_raw_parts(pkt.data, pkt.size) }.to_vec();
+                unsafe { av2_packet_unref(&mut pkt) };
+                packets.push(bytes);
+            }
+            unsafe { av2_encoder_close(enc) };
+            packets
+        };
+
+        let cpu_pkts = encode_all(0);
+        if has_gpu {
+            let gpu_pkts = encode_all(2);
+            assert_eq!(cpu_pkts, gpu_pkts, "CPU vs GPU mismatch for {width}x{height}");
+        }
+
+        // Decode through Av2Decoder (packed 8-bit) and check count, dimensions, and PTS.
+        let dec = open_packed(0).unwrap();
+        let mut pts_list = Vec::new();
+        for (i, pkt) in cpu_pkts.iter().enumerate() {
+            let pts = (i as i64) * 1000;
+            assert_eq!(
+                unsafe {
+                    av2_send_data_with_pts(dec, pkt.as_ptr(), pkt.len(), pts, ptr::null_mut())
+                },
+                AV2_OK
+            );
+            loop {
+                let mut pic = empty_picture();
+                let r = unsafe { av2_get_picture(dec, &mut pic) };
+                if r == AV2_EAGAIN {
+                    break;
+                }
+                assert_eq!(r, AV2_OK, "decode: {}", err(dec));
+                assert_eq!((pic.width as usize, pic.height as usize), (coded_w, coded_h));
+                assert_eq!(pic.sample_bytes, 1);
+                pts_list.push(pic.pts);
+                unsafe { av2_picture_unref(&mut pic) };
+            }
+        }
+        assert_eq!(unsafe { av2_send_data(dec, ptr::null(), 0) }, AV2_OK);
+        loop {
+            let mut pic = empty_picture();
+            let r = unsafe { av2_get_picture(dec, &mut pic) };
+            if r == AV2_EAGAIN {
+                break;
+            }
+            assert_eq!(r, AV2_OK);
+            assert_eq!((pic.width as usize, pic.height as usize), (coded_w, coded_h));
+            assert_eq!(pic.sample_bytes, 1);
+            pts_list.push(pic.pts);
+            unsafe { av2_picture_unref(&mut pic) };
+        }
+        unsafe { av2_decoder_close(dec) };
+        assert_eq!(pts_list, vec![0, 1000, 2000, 3000], "PTS mismatch for {width}x{height}");
+    }
+}
+
+#[cfg(not(feature = "encoder"))]
+#[test]
+fn encoder_open_fails_without_encoder_feature() {
+    let mut settings = MaybeUninit::<Av2EncoderSettings>::uninit();
+    unsafe { av2_default_encoder_settings(settings.as_mut_ptr()) };
+    let mut settings = unsafe { settings.assume_init() };
+    settings.width = 128;
+    settings.height = 128;
+    let mut enc = std::ptr::dangling_mut::<Av2Encoder>();
+    assert_eq!(unsafe { av2_encoder_open(&mut enc, &settings) }, AV2_ERROR);
+    assert!(enc.is_null());
+}
+
+#[test]
+fn ivf_and_midstream_flush_resilience() {
+    use av2_bitstream::parse_ivf;
+    // Truncated / malformed IVF headers must error cleanly.
+    let bad_ivf: [&[u8]; 3] = [
+        b"DKIF",
+        b"DKIF\x00\x00\x20\x00AV02\x00\x01\x00\x01\x19\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff",
+        b"DKIF\x00\x00\x20\x00AV02\x40\x00\x40\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04",
+    ];
+    for input in bad_ivf {
+        let _ = parse_ivf(input);
+    }
+
+    // Exercise deterministic bit flips + mid-stream flush across packed & unpacked modes.
+    let base = std::fs::read(Path::new(DATA).join("coarse.obu")).unwrap();
+    for pack_8bit in [0, 1] {
+        let settings = Av2Settings {
+            use_gpu: 0,
+            gpu_name: ptr::null(),
+            max_frame_pixels: 256 * 256,
+            pack_8bit,
+        };
+        let mut dec = ptr::null_mut();
+        assert_eq!(unsafe { av2_decoder_open(&mut dec, &settings) }, AV2_OK);
+        for step in 0..base.len() {
+            let mut mutated = base.clone();
+            mutated[step] ^= 0x55;
+            let mid = mutated.len() / 2;
+            let _ = unsafe {
+                av2_send_data_with_pts(dec, mutated[..mid].as_ptr(), mid, 10, ptr::null_mut())
+            };
+            unsafe { av2_decoder_flush(dec) };
+            let _ = unsafe {
+                av2_send_data_with_pts(
+                    dec,
+                    mutated[mid..].as_ptr(),
+                    mutated.len() - mid,
+                    20,
+                    ptr::null_mut(),
+                )
+            };
+            let _ = unsafe { av2_send_data(dec, ptr::null(), 0) };
+            let mut pic = empty_picture();
+            while unsafe { av2_get_picture(dec, &mut pic) } == AV2_OK {
+                assert!(pic.sample_bytes == 1 || pic.sample_bytes == 2);
+                unsafe { av2_picture_unref(&mut pic) };
+            }
+            unsafe { av2_decoder_flush(dec) };
+        }
+        unsafe { av2_decoder_close(dec) };
     }
 }

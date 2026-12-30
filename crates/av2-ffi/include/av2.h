@@ -42,13 +42,16 @@ enum {
 /* Sentinel timestamp value meaning "no timestamp provided". */
 #define AV2_NOPTS_VALUE INT64_MIN
 
-/* A decoded picture. Samples are 16-bit, one per array element of data[], even
- * for 8-bit streams (the value then fits in a byte). data[p] points into
+/* A decoded picture. When sample_bytes is 2 (default), samples are 16-bit,
+ * one per array element of data[], even for 8-bit streams (the value then fits
+ * in a byte), and stride[p] is in 16-bit units (bytes = 2 * stride). When
+ * sample_bytes is 1 (requested via Av2Settings.pack_8bit for 8-bit streams),
+ * samples are packed as bytes and stride[p] is in bytes. data[p] points into
  * read-only memory owned by the decoder until av2_picture_unref(); callers must
  * not modify it because reference frames may be shared. */
 typedef struct Av2Picture {
     void *data[3];              /* read-only plane data, NULL chroma for monochrome */
-    ptrdiff_t stride[3];       /* row stride in samples (16-bit units); bytes = 2*stride */
+    ptrdiff_t stride[3];       /* row stride in units of sample_bytes */
     int width, height;          /* visible size in luma samples */
     int coded_width, coded_height; /* coded luma size; the planes are this large */
     int bpc;                    /* bits per sample: 8, 10, or 12 */
@@ -65,6 +68,7 @@ typedef struct Av2Picture {
     uint32_t sar_den;           /* sample aspect ratio denominator (0 = unspecified) */
     uint32_t time_scale;        /* timing clock rate (0 = unspecified) */
     uint32_t tick_units;        /* display tick units per frame (0 = unspecified) */
+    int sample_bytes;           /* bytes per sample in data[]: 1 (packed 8-bit) or 2 */
 } Av2Picture;
 
 /* Settings for av2_decoder_open(). Pass NULL or initialize with av2_default_settings(). */
@@ -74,6 +78,8 @@ typedef struct Av2Settings {
     const char *gpu_name;       /* only use a GPU whose name contains this string;
                                    NULL accepts any device (like AV2_GPU) */
     uint64_t max_frame_pixels;  /* maximum allowed luma pixels; 0 uses default */
+    int pack_8bit;              /* 0 (default): 16-bit samples for all bit depths.
+                                   non-zero: pack 8-bit pictures to 1 byte/sample */
 } Av2Settings;
 
 /* Initializes *settings to default values. */
@@ -110,6 +116,56 @@ const char *av2_last_error(Av2Decoder *dec);
 
 /* The library version string. */
 const char *av2_version(void);
+
+/* --------------------------------------------------------------------------
+ * Encoder API (available when built with the "encoder" Cargo feature).
+ * -------------------------------------------------------------------------- */
+
+typedef struct Av2Encoder Av2Encoder;
+
+/* Settings for av2_encoder_open(). Initialize with av2_default_encoder_settings(). */
+typedef struct Av2EncoderSettings {
+    int width;                  /* visible luma width (must be positive and even) */
+    int height;                 /* visible luma height (must be positive and even) */
+    int qp;                     /* quantizer index in [0, 255] (default 100) */
+    int keyint;                 /* keyframe interval in frames (1..=60, default 30) */
+    int use_gpu;                /* 0: CPU. 1 (default): GPU if available, else CPU. 2: GPU only. */
+    const char *gpu_name;       /* optional Vulkan device name substring, or NULL */
+} Av2EncoderSettings;
+
+/* An encoded Temporal Unit (leb128 length-delimited OBUs).
+ * Owned by the library until av2_packet_unref(). */
+typedef struct Av2Packet {
+    uint8_t *data;              /* encoded bytes */
+    size_t size;                /* number of bytes in data */
+    int64_t pts;                /* presentation timestamp copied from input */
+    int is_keyframe;            /* 1 for keyframe Temporal Units, 0 for inter */
+    void *internal;             /* owned by the library */
+} Av2Packet;
+
+/* Initializes *settings to default encoder values. */
+void av2_default_encoder_settings(Av2EncoderSettings *settings);
+
+/* Opens an encoder. Returns AV2_OK and stores it in *out, or AV2_ERROR. */
+int av2_encoder_open(Av2Encoder **out, const Av2EncoderSettings *settings);
+
+/* Encodes one 8-bit YUV 4:2:0 frame (planes with arbitrary positive byte strides).
+ * Non-multiple-of-64 dimensions are edge-padded internally to 64x64 superblocks.
+ * Returns AV2_OK and fills *out (release with av2_packet_unref()), or AV2_ERROR. */
+int av2_encoder_encode_i420(Av2Encoder *enc,
+                            const uint8_t *y, ptrdiff_t y_stride,
+                            const uint8_t *u, ptrdiff_t u_stride,
+                            const uint8_t *v, ptrdiff_t v_stride,
+                            int64_t pts, int force_keyframe, Av2Packet *out);
+
+/* Releases a packet returned by av2_encoder_encode_i420(). */
+void av2_packet_unref(Av2Packet *pkt);
+
+/* Closes and frees an encoder. Outstanding packets stay valid until unref'd. */
+void av2_encoder_close(Av2Encoder *enc);
+
+/* The error of the last failed call on this encoder, or NULL. */
+const char *av2_encoder_last_error(Av2Encoder *enc);
 
 #ifdef __cplusplus
 }

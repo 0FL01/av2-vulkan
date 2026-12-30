@@ -126,18 +126,28 @@ static int UpdateFormat(decoder_t *dec, const Av2Picture *pic)
     return decoder_UpdateVideoFormat(dec);
 }
 
-/* Copies one plane from the Av2Picture into the VLC picture. Our samples are
- * 16-bit; VLC wants 8-bit chromas as bytes and 10-bit as 16-bit little endian. */
+/* Copies one plane from the Av2Picture into the VLC picture. Packed 8-bit
+ * planes (sample_bytes == 1) are copied directly; 10/12-bit planes are 16-bit
+ * little-endian. */
 static void CopyPlane(picture_t *dst, int plane, const Av2Picture *src,
                       int width, int height)
 {
     if (src->data[plane] == NULL)
         return;
     const uint8_t *src_pixels = src->data[plane];
-    const ptrdiff_t src_stride = src->stride[plane]; /* in 16-bit samples */
+    const ptrdiff_t src_stride = src->stride[plane];
     uint8_t *dst_pixels = dst->p[plane].p_pixels;
     const ptrdiff_t dst_stride = dst->p[plane].i_pitch; /* in bytes */
-    if (src->bpc == 8)
+    if (src->sample_bytes == 1)
+    {
+        for (int y = 0; y < height; y++)
+        {
+            memcpy(dst_pixels + (size_t)y * dst_stride,
+                   src_pixels + (size_t)y * src_stride,
+                   (size_t)width);
+        }
+    }
+    else if (src->bpc == 8)
     {
         for (int y = 0; y < height; y++)
         {
@@ -271,6 +281,7 @@ static int OpenDecoder(vlc_object_t *p_this)
     Av2Settings settings;
     av2_default_settings(&settings);
     settings.use_gpu = p_sys->use_gpu ? 1 : 0;
+    settings.pack_8bit = 1;
     if (av2_decoder_open(&p_sys->dec, &settings) != AV2_OK)
     {
         msg_Err(p_this, "could not open the av2 decoder");

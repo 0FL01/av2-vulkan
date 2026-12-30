@@ -34,14 +34,19 @@ bit-exactness with the AVM v1.0.0 reference decoder on the test streams. See
   -DCONFIG_ML_PART_SPLIT=0 -DCONFIG_DIP_EXT_PRUNING=0`).
 - `crates/av2-ffi` — C API for the decoder (dav1d-style: `av2_default_settings` /
   `av2_decoder_open` / `av2_send_data` / `av2_send_data_with_pts` / `av2_get_picture` /
-  `av2_picture_unref` / `av2_decoder_flush` / `av2_decoder_close`), built as
-  cdylib+staticlib (`lib name = "av2"`); header in `include/av2.h`, Windows export list
-  in `av2.def`, pkg-config template in `av2.pc.in`. Uses pooled async GPU readback
-  (`Downloader::start_u16`), supports `max_frame_pixels`, PTS/`user_data` passthrough,
-  CICP color fields, SAR (`sar_num`/`sar_den`), and timing (`time_scale`/`tick_units`).
-  Tests check all reference streams in odd-sized chunks, 12-bit + picture-outlives-decoder,
-  `gcc` header ABI layout (`sizeof`/`offsetof`), flush reuse, PTS reordering, and color/SAR/timing
-  metadata. Not thread-safe; pictures borrow decoder memory until unref'd.
+  `av2_picture_unref` / `av2_decoder_flush` / `av2_decoder_close`) and encoder
+  (`av2_default_encoder_settings` / `av2_encoder_open` / `av2_encoder_encode_i420` /
+  `av2_packet_unref` / `av2_encoder_close` / `av2_encoder_last_error`, feature
+  `encoder`), built as cdylib+staticlib (`lib name = "av2"`); header in `include/av2.h`,
+  Windows export list in `av2.def`, pkg-config template in `av2.pc.in`. Uses pooled
+  async GPU readback (`Downloader::start` when `pack_8bit != 0`, else `start_u16`),
+  supports `max_frame_pixels`, `sample_bytes`, PTS/`user_data` passthrough, CICP color
+  fields, SAR (`sar_num`/`sar_den`), and timing (`time_scale`/`tick_units`). Tests check
+  all reference streams in odd-sized chunks, packed 8-bit decode, 12-bit +
+  picture-outlives-decoder, encoder round-trip (including edge-padded non-64-multiple
+  sizes), `gcc` header ABI layout (`sizeof`/`offsetof`), flush reuse, PTS reordering,
+  IVF/mutation resilience, and color/SAR/timing metadata. Not thread-safe; pictures
+  borrow decoder memory until unref'd.
 - `crates/av2-player` — `av2play`, a minimal windowed player: decodes `.obu` or `.ivf`
   streams (zero-copy shared GPU device by default, `--cpu` otherwise; auto-FPS from
   `--fps`, IVF headers, or `ContentInterpretation` timing; `--loop`, `--uncapped`,
@@ -53,15 +58,19 @@ bit-exactness with the AVM v1.0.0 reference decoder on the test streams. See
   gamut mapping). Own build.rs compiles `shaders/*.vert|frag` (add new shaders to its
   `SHADERS` list).
 - `contrib/vlc-av2/` — a VLC codec module (`av2.c`, modeled on VLC's dav1d.c) plus a
-  README with the meson/fourcc steps to build VLC with AV2 playback. Syntax-checked with
+  README with the meson/fourcc steps to build VLC with AV2 playback. Requests
+  `pack_8bit = 1` for direct `memcpy` plane copies. Syntax-checked with
   `tools/check-contrib.sh` (`gcc -std=c11 -Wall -Wextra -Werror` against stub headers,
   plus a C linkage smoke test against `libav2`); not yet compiled against a VLC tree.
-- `contrib/ffmpeg-av2/` — an FFmpeg `FFCodec` decoder wrapper (`libav2dec.c`, modeled on
-  FFmpeg's `libdav1d.c`), `ffmpeg-7.1-av2.patch` (adds `AV_CODEC_ID_AV2`, `AV02` IVF tags,
-  and the `av2obu` demuxer), `build-ffmpeg.sh`, and README. Syntax-checked with
-  `tools/check-contrib.sh` and verified bit-exact inside a real FFmpeg 7.1 build.
-- `fuzz/` — standalone libFuzzer crate (excluded from workspace) with `parse_stream` and
-  `ffi_decode` targets capped at `256 * 256` pixels.
+- `contrib/ffmpeg-av2/` — FFmpeg `FFCodec` decoder (`libav2dec.c`, modeled on
+  FFmpeg's `libdav1d.c`, zero-copy `AVBufferRef` + `pack_8bit = 1`) and encoder
+  (`libav2enc.c`) wrappers, `ffmpeg-7.1-av2.patch` (adds `AV_CODEC_ID_AV2`, `AV02` IVF
+  tags, TU-framed `av2obu` demuxer, and `av2obu` muxer), `build-ffmpeg.sh`, and README.
+  Syntax-checked with `tools/check-contrib.sh` and verified bit-exact inside a real
+  FFmpeg 7.1 build.
+- `fuzz/` — standalone libFuzzer crate (excluded from workspace) with `parse_stream`
+  (including IVF parsing) and `ffi_decode` (toggling `pack_8bit` and mid-stream flush)
+  targets capped at `256 * 256` pixels.
 - `tools/` — generators for kernel tables and reference test data (AVM v1.0.0). See
   `tools/README.md` before regenerating anything in `*/tests/data`.
 
