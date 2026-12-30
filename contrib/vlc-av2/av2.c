@@ -44,7 +44,12 @@ vlc_module_end()
 typedef struct
 {
     Av2Decoder *dec;
+    bool use_gpu;
     bool format_set;
+    int width;
+    int height;
+    int bpc;
+    int layout;
     vlc_tick_t pts;
 } decoder_sys_t;
 
@@ -56,7 +61,7 @@ static vlc_fourcc_t ChromaOf(const Av2Picture *pic)
         [AV2_PIXEL_LAYOUT_I422] = { VLC_CODEC_I422, VLC_CODEC_I422_10L },
         [AV2_PIXEL_LAYOUT_I444] = { VLC_CODEC_I444, VLC_CODEC_I444_10L },
     };
-    if (pic->layout < 1 || pic->layout > 4 || pic->bpc > 10)
+    if (pic->layout < 1 || pic->layout > 4 || (pic->bpc != 8 && pic->bpc != 10))
         return 0;
     return table[pic->layout][pic->bpc == 10];
 }
@@ -79,6 +84,10 @@ static int UpdateFormat(decoder_t *dec, const Av2Picture *pic)
         v->i_sar_num = 1;
         v->i_sar_den = 1;
     }
+    p_sys->width = pic->width;
+    p_sys->height = pic->height;
+    p_sys->bpc = pic->bpc;
+    p_sys->layout = pic->layout;
     p_sys->format_set = true;
     return decoder_UpdateVideoFormat(dec);
 }
@@ -88,6 +97,8 @@ static int UpdateFormat(decoder_t *dec, const Av2Picture *pic)
 static void CopyPlane(picture_t *dst, int plane, const Av2Picture *src,
                       int width, int height)
 {
+    if (src->data[plane] == NULL)
+        return;
     const uint8_t *src_pixels = src->data[plane];
     const ptrdiff_t src_stride = src->stride[plane]; /* in 16-bit samples */
     uint8_t *dst_pixels = dst->p[plane].p_pixels;
@@ -117,6 +128,13 @@ static int Decode(decoder_t *dec, block_t *block)
 {
     decoder_sys_t *p_sys = dec->p_sys;
 
+    if (p_sys->dec == NULL)
+    {
+        if (block)
+            block_Release(block);
+        return VLCDEC_ECRITICAL;
+    }
+
     if (block && (block->i_flags & BLOCK_FLAG_CORRUPTED))
     {
         block_Release(block);
@@ -129,17 +147,23 @@ static int Decode(decoder_t *dec, block_t *block)
         int res = av2_send_data(p_sys->dec, block->p_buffer, block->i_buffer);
         if (res == AV2_ERROR)
         {
-            msg_Warn(dec, "feed error: %s", av2_last_error(p_sys->dec));
+            const char *err = av2_last_error(p_sys->dec);
+            msg_Warn(dec, "feed error: %s", err ? err : "unknown error");
             block_Release(block);
             return VLCDEC_SUCCESS; /* bitstream errors are recoverable */
         }
-        if (block->i_flags & BLOCK_FLAG_END_OF_SEQUENCE)
-            av2_send_data(p_sys->dec, NULL, 0); /* flush */
+        if ((block->i_flags & BLOCK_FLAG_END_OF_SEQUENCE)
+            && av2_send_data(p_sys->dec, NULL, 0) == AV2_ERROR)
+        {
+            const char *err = av2_last_error(p_sys->dec);
+            msg_Warn(dec, "flush error: %s", err ? err : "unknown error");
+        }
         block_Release(block);
     }
-    else
+    else if (av2_send_data(p_sys->dec, NULL, 0) == AV2_ERROR)
     {
-        av2_send_data(p_sys->dec, NULL, 0); /* drain */
+        const char *err = av2_last_error(p_sys->dec);
+        msg_Warn(dec, "drain error: %s", err ? err : "unknown error");
     }
 
     for (;;)
@@ -150,11 +174,14 @@ static int Decode(decoder_t *dec, block_t *block)
             break;
         if (res == AV2_ERROR)
         {
-            msg_Warn(dec, "decode error: %s", av2_last_error(p_sys->dec));
+            const char *err = av2_last_error(p_sys->dec);
+            msg_Warn(dec, "decode error: %s", err ? err : "unknown error");
             break;
         }
 
-        if (!p_sys->format_set && UpdateFormat(dec, &pic) != 0)
+        if ((!p_sys->format_set || pic.width != p_sys->width || pic.height != p_sys->height
+             || pic.bpc != p_sys->bpc || pic.layout != p_sys->layout)
+            && UpdateFormat(dec, &pic) != 0)
         {
             av2_picture_unref(&pic);
             return VLCDEC_ECRITICAL;
@@ -185,11 +212,17 @@ static void FlushDecoder(decoder_t *dec)
 {
     decoder_sys_t *p_sys = dec->p_sys;
     /* Fresh decoder state, as after a seek. */
-    av2_decoder_close(p_sys->dec);
-    Av2Settings settings = { .use_gpu = 1, .gpu_name = NULL };
+    if (p_sys->dec)
+        av2_decoder_close(p_sys->dec);
+    p_sys->dec = NULL;
+    Av2Settings settings = { .use_gpu = p_sys->use_gpu ? 1 : 0, .gpu_name = NULL };
     if (av2_decoder_open(&p_sys->dec, &settings) != AV2_OK)
         p_sys->dec = NULL;
     p_sys->format_set = false;
+    p_sys->width = 0;
+    p_sys->height = 0;
+    p_sys->bpc = 0;
+    p_sys->layout = 0;
 }
 
 static int OpenDecoder(vlc_object_t *p_this)
@@ -203,8 +236,9 @@ static int OpenDecoder(vlc_object_t *p_this)
     if (!p_sys)
         return VLC_ENOMEM;
 
+    p_sys->use_gpu = var_InheritBool(p_this, "av2-gpu");
     Av2Settings settings = {
-        .use_gpu = var_InheritBool(p_this, "av2-gpu") ? 1 : 0,
+        .use_gpu = p_sys->use_gpu ? 1 : 0,
         .gpu_name = NULL,
     };
     if (av2_decoder_open(&p_sys->dec, &settings) != AV2_OK)
@@ -213,6 +247,10 @@ static int OpenDecoder(vlc_object_t *p_this)
         return VLC_EGENERIC;
     }
     p_sys->format_set = false;
+    p_sys->width = 0;
+    p_sys->height = 0;
+    p_sys->bpc = 0;
+    p_sys->layout = 0;
     p_sys->pts = VLC_TICK_INVALID;
 
     dec->fmt_out.i_codec = VLC_CODEC_I420;

@@ -94,8 +94,9 @@ struct App {
     decoder: Dec,
     shown: VecDeque<Arc<Frame>>,
     eos: bool,
-    window: Option<Arc<Window>>,
+    // Drop presenter (and its VkSurfaceKHR) before the window.
     presenter: Option<Presenter>,
+    window: Option<Arc<Window>>,
     next_frame: Instant,
     frame_duration: Duration,
     sized: bool,
@@ -121,9 +122,7 @@ impl App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        // Poll, so about_to_wait runs continuously and frames are shown on time;
-        // the default Wait mode would sleep until an OS event (e.g. mouse movement).
-        event_loop.set_control_flow(ControlFlow::Poll);
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
         let window = event_loop
             .create_window(Window::default_attributes().with_title("av2play"))
             .expect("create window");
@@ -151,9 +150,11 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         if now < self.next_frame {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
             return;
         }
-        if self.pump().is_err() {
+        if let Err(e) = self.pump() {
+            eprintln!("av2play: decode: {e}");
             event_loop.exit();
             return;
         }
@@ -174,14 +175,16 @@ impl ApplicationHandler for App {
         {
             eprintln!("av2play: present: {e}");
             event_loop.exit();
+            return;
         }
         self.next_frame = now + self.frame_duration;
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
     }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = None;
-    let mut fps = 25.0;
+    let mut fps = 25.0f64;
     let mut cpu = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -192,6 +195,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(format!("unexpected argument: {arg}").into()),
         }
     }
+    if !(fps > 0.0 && fps.is_finite()) {
+        return Err(format!("invalid --fps value: {fps}").into());
+    }
     let input = input.ok_or(
         "usage: av2play <input.obu> [--fps N] [--cpu]\n\
                              sample clips: clips/tears1080.obu, clips/tears4k.obu",
@@ -200,15 +206,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Split the stream into OBU byte ranges.
     let mut obus = Vec::new();
-    let mut pos = 0;
+    let mut pos = 0usize;
     while pos < data.len() {
         let (len, used) = leb128(&data[pos..])?;
-        let len = len as usize;
-        if pos + used + len > data.len() {
+        let Ok(len) = usize::try_from(len) else { break };
+        let Some(start) = pos.checked_add(used) else { break };
+        let Some(end) = start.checked_add(len) else { break };
+        if end > data.len() {
             break;
         }
-        obus.push((pos + used, pos + used + len));
-        pos += used + len;
+        obus.push((start, end));
+        pos = end;
     }
 
     let (decoder, backend) = Dec::open(!cpu)?;

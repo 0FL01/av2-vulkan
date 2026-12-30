@@ -72,17 +72,12 @@ impl PlaneBuffer {
             return Ok(());
         }
         unsafe {
-            if self.buffer != vk::Buffer::null() {
-                self.device.unmap_memory(self.memory);
-                self.device.destroy_buffer(self.buffer, None);
-                self.device.free_memory(self.memory, None);
-            }
             let info = vk::BufferCreateInfo::default()
                 .size(bytes)
                 .usage(vk::BufferUsageFlags::STORAGE_BUFFER);
             let buffer = self.device.create_buffer(&info, None)?;
             let requirements = self.device.get_buffer_memory_requirements(buffer);
-            let kind = self.memory_properties.memory_types
+            let kind = match self.memory_properties.memory_types
                 [..self.memory_properties.memory_type_count as usize]
                 .iter()
                 .enumerate()
@@ -94,13 +89,42 @@ impl PlaneBuffer {
                         )
                 })
                 .map(|(i, _)| i as u32)
-                .ok_or(vk::Result::ERROR_INITIALIZATION_FAILED)?;
+            {
+                Some(kind) => kind,
+                None => {
+                    self.device.destroy_buffer(buffer, None);
+                    return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
+                }
+            };
             let alloc = vk::MemoryAllocateInfo::default()
                 .allocation_size(requirements.size)
                 .memory_type_index(kind);
-            let memory = self.device.allocate_memory(&alloc, None)?;
-            self.device.bind_buffer_memory(buffer, memory, 0)?;
-            let mapped = self.device.map_memory(memory, 0, bytes, vk::MemoryMapFlags::empty())?;
+            let memory = match self.device.allocate_memory(&alloc, None) {
+                Ok(memory) => memory,
+                Err(e) => {
+                    self.device.destroy_buffer(buffer, None);
+                    return Err(e);
+                }
+            };
+            if let Err(e) = self.device.bind_buffer_memory(buffer, memory, 0) {
+                self.device.destroy_buffer(buffer, None);
+                self.device.free_memory(memory, None);
+                return Err(e);
+            }
+            let mapped = match self.device.map_memory(memory, 0, bytes, vk::MemoryMapFlags::empty())
+            {
+                Ok(mapped) => mapped,
+                Err(e) => {
+                    self.device.destroy_buffer(buffer, None);
+                    self.device.free_memory(memory, None);
+                    return Err(e);
+                }
+            };
+            if self.buffer != vk::Buffer::null() {
+                self.device.unmap_memory(self.memory);
+                self.device.destroy_buffer(self.buffer, None);
+                self.device.free_memory(self.memory, None);
+            }
             self.buffer = buffer;
             self.memory = memory;
             self.mapped = mapped;
@@ -523,28 +547,31 @@ impl Presenter {
             self.recreate_swapchain(size.width, size.height)?;
         }
 
+        // Wait before uploading or updating descriptors so no in-flight draw reads them.
+        unsafe {
+            self.device
+                .wait_for_fences(&[self.fence], true, u64::MAX)
+                .map_err(|e| format!("{e:?}"))?;
+        }
+
         let mut used = [0u64; 3];
         for (i, plane) in frame.planes.iter().enumerate() {
             self.planes[i].upload(&plane.data).map_err(|e| format!("{e:?}"))?;
             used[i] = plane.data.len() as u64 * 2;
         }
-        let buffer_infos: Vec<vk::DescriptorBufferInfo> = (0..3)
-            .map(|i| {
-                vk::DescriptorBufferInfo::default()
-                    .buffer(self.planes[i].buffer)
-                    .offset(0)
-                    .range(used[i].max(4))
-            })
-            .collect();
-        let writes: Vec<vk::WriteDescriptorSet> = (0..3u32)
-            .map(|i| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.descriptor_set)
-                    .dst_binding(i)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&buffer_infos[i as usize..i as usize + 1])
-            })
-            .collect();
+        let buffer_infos: [vk::DescriptorBufferInfo; 3] = std::array::from_fn(|i| {
+            vk::DescriptorBufferInfo::default()
+                .buffer(self.planes[i].buffer)
+                .offset(0)
+                .range(used[i].max(4))
+        });
+        let writes: [vk::WriteDescriptorSet; 3] = std::array::from_fn(|i| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.descriptor_set)
+                .dst_binding(i as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&buffer_infos[i]))
+        });
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
 
         let strides = |i: usize| frame.planes.get(i).map_or(0, |p| p.stride as i32);
@@ -557,10 +584,6 @@ impl Presenter {
             unsafe { std::slice::from_raw_parts(&pc as *const PushConstants as *const u8, 32) };
 
         unsafe {
-            self.device
-                .wait_for_fences(&[self.fence], true, u64::MAX)
-                .map_err(|e| format!("{e:?}"))?;
-            self.device.reset_fences(&[self.fence]).map_err(|e| format!("{e:?}"))?;
             let index = match self.swapchain_loader.acquire_next_image(
                 self.swapchain,
                 u64::MAX,
@@ -574,6 +597,7 @@ impl Presenter {
                 }
                 Err(e) => return Err(format!("{e:?}")),
             };
+            self.device.reset_fences(&[self.fence]).map_err(|e| format!("{e:?}"))?;
             let extent = self.extent;
             let command_buffer = self.command_buffer;
             self.device
