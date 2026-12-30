@@ -70,3 +70,8 @@ Ordered by current plan.
     MRL (enable_mrls, av2enc AV2_MRL=1) is implemented and bit-exact but stays
     default-off: gen512 qp220 drops to 3133 B/27.53 dB (vs 2388/32.96), tex256 gains
     ~+0.1-0.2 dB for ~+1-30 B, noise2f unchanged.
+   Addendum (AVM reference column now complete): the low-qp PSNR gaps (tex256 qp64
+   33.03 dB vs AVM 57.15; noise2f qp64 12.47 vs 49.87) were mostly the forward-calibration
+   bug (levels alpha x too small). AV2_FWD_CALIB=1 lands near AVM quality at comparable
+   sizes (tex256 17598 B/51.50 dB, noise2f 49761 B/45.59 dB). High-qp gen512 remains
+   prediction-dominated (AVM 723 B/34.16 vs our best 2378 B/32.63 at qp220).
