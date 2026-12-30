@@ -294,3 +294,64 @@ cannot pay on blocks our modes predict badly. `AV2_RD_SCALE` below 1 recovers so
 of that PSNR at high qp (e.g. tex256 qp220: 90 B / 23.1 dB at 0.05) at the cost of
 bits; the default stays at AVM's own 1.0. Encode time is ~1.3-1.5x the old default
 on 512x512 (the per-candidate bit walks).
+
+## Parity measurements, prediction-faithful key-frame search (current default)
+
+Four changes to the key-frame intra search, all validated bit-exact (every stream
+below decodes SHA-256-identical under `av2dec` and AVM's `avmdec`, and the streams are
+identical at any `AV2_ENC_THREADS`):
+
+1. **Wavefront level `2*r + c` instead of diagonals `r + c`.** A block at a
+   superblock's top edge may read above-right samples from superblock (r-1, c+1) —
+   the raster-order decoder has that superblock decoded (the parser's above-row flag
+   line spans the whole superblock row). On diagonal `r + c` that superblock is in the
+   *same* wavefront, so the encoder predicted from stale (zero) samples — an
+   encoder/decoder prediction mismatch that accumulated across the frame. Levels
+   `2r + c` put (r-1, c+1) strictly earlier.
+2. **Below-left capped at the superblock bottom** in `tx_corners`, like the parser's
+   flags are: the row below the superblock is not decoded yet even in raster order.
+   (The encoder's luma reconstruction now matches `av2dec`'s reconstruction-stage
+   dump byte-for-byte; checkable with `AV2_ENC_DUMP_RECON=<path>`.)
+3. **All seven angle deltas** per directional luma mode (`AV2_ANGLE_STEP`, default 3;
+   `=1` restores the old three).
+4. **More fully evaluated candidates at high qindex**: from `AV2_FULL_CANDIDATES_HI_Q`
+   (default 192) up, `AV2_FULL_CANDIDATES_HI` (default 61 = all of them) candidates are
+   fully evaluated per block, because there the residual quantizes away and the mode
+   choice is nearly pure prediction. Mode *ranking* stays prediction-error based by
+   default; `AV2_RANK_RD=1` ranks by error plus lambda times the mode's symbol bits
+   (only with the rate model, `AV2_RD_MODEL=1`). `AV2_UV13=1` additionally searches
+   the full 13-mode chroma list (default: the five non-directional uv modes).
+
+Sizes in bytes, PSNR luma in dB, encode time in seconds on the shared 12-thread dev
+PC; "base" is 0b0ec85, "AVM" is `avmenc --qp=<qp> --end-usage=q --cpu-used=8
+--threads=12 --kf-max-dist=1000 --lag-in-frames=0`:
+
+| clip | qp | base | new default (time) | AVM |
+| --- | --- | --- | --- | --- |
+| gen512 | 64 | 88771 / 30.93 | 86183 / 32.62 (6.8 s) | 872483 / 47.84 |
+| gen512 | 100 | 47813 / 31.52 | 42887 / 32.12 (6.7 s) | 230016 / 38.26 |
+| gen512 | 220 | 1880 / 31.24 | 1848 / 31.69 (13.7 s) | 723 / 34.16 |
+| gen512 | 255 | 1954 / 25.41 | 1607 / 28.89 (13.9 s) | 345 / 27.82 |
+| tex256 | 64 | 7903 / 33.03 | 6423 / 33.13 (0.3 s) | 11022 / 57.15 |
+| tex256 | 100 | 2811 / 32.80 | 2600 / 32.95 (0.3 s) | 4630 / 51.57 |
+| tex256 | 220 | 172 / 25.22 | 160 / 25.78 (1.8 s) | 60 / 27.15 |
+| tex256 | 255 | 116 / 24.99 | 124 / 25.45 (1.8 s) | 47 / 26.30 |
+| noise2f | 64 | 24342 / 12.47 | 24369 / 12.47 (0.2 s) | 51220 / 49.87 |
+| noise2f | 100 | 19718 / 12.45 | 19741 / 12.45 (0.2 s) | 39146 / 40.89 |
+| noise2f | 220 | 2915 / 11.30 | 2962 / 11.29 (0.2 s) | 3101 / 12.48 |
+| noise2f | 255 | 72 / 10.76 | 64 / 10.76 (0.5 s) | 53 / 10.76 |
+
+Key-frame prediction-only PSNR (1-frame gen512 at qp255, residual ~ 0):
+19.75 dB at base, **28.36 dB** now, AVM 29.05 dB (the old "~17 vs ~33 dB" estimate
+was measured differently; at 1f qp220 we now get 369 B / 32.51 dB vs AVM's
+160 B / 33.33 dB). At low qp AVM still spends ~10x the bits for much higher PSNR
+(gen512 qp64: AVM 872483 B / 47.84 dB) — that gap is the known forward-transform
+calibration area (`AV2_FWD_CALIB`), not the mode search. noise2f pays +23..47 B at
+equal PSNR for the wider angle search (pure noise: the extra angle deltas overfit
+slightly); it stays well below AVM's sizes there.
+Remaining gap: AVM's full RDO still wins per bit (gen512 10f qp220: AVM 723 B / 34.16
+dB vs our 1848 B / 31.69 dB) — mostly inter-frame ME depth on the 9 inter frames and
+CfL/palette for chroma, which the encoder does not code yet. The rate model stays
+opt-in (`AV2_RD_MODEL=1`). `AV2_ANGLE_STEP=1` and `AV2_FULL_CANDIDATES_HI=0` restore
+the 0b0ec85 search breadth (the streams still differ from 0b0ec85 because the
+wavefront and below-left changes are correctness fixes, not knobs).

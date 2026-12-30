@@ -8,6 +8,15 @@
 //! [`crate::rate`]); AV2_RD_MODEL=0 restores fixed per-symbol costs. Frame width and
 //! height must be multiples of 64.
 //!
+//! The luma mode search tries every directional mode at every angle delta
+//! (`AV2_ANGLE_STEP`, default 3 = all seven) and fully evaluates the best
+//! `AV2_FULL_CANDIDATES*` of them; at high qindex (from `AV2_FULL_CANDIDATES_HI_Q`,
+//! default 192) up to `AV2_FULL_CANDIDATES_HI` (default 61 = all), because there the
+//! residual quantizes away and the mode choice is nearly pure prediction. Superblocks
+//! are chosen in wavefronts of level `2*r + c`, so the above-right corner samples a
+//! block at a superblock's top edge reads come from the already-merged superblock
+//! (r-1, c+1), exactly as in the raster-order decoder.
+//!
 //! The chooser drives the tile parser of av2-bitstream: it holds one answer per symbol
 //! or bit, in the order the parser asks for them. With the sequence header's
 //! `enable_mrls` (av2enc's AV2_MRL=1), directional luma modes also search the outer
@@ -1379,39 +1388,21 @@ const NON_DIR_Y: [u8; 5] = [mode::DC, mode::SMOOTH, mode::SMOOTH_V, mode::SMOOTH
 const DIR_Y: [u8; 8] =
     [mode::D45, mode::D67, mode::V, mode::D113, mode::D135, mode::D157, mode::H, mode::D203];
 
-/// The luma modes searched: the non-directional ones, then every directional mode at a
-/// few angles.
-const Y_MODES: [YMode; 29] = [
-    ym(mode::DC, 0),
-    ym(mode::SMOOTH, 0),
-    ym(mode::SMOOTH_V, 0),
-    ym(mode::SMOOTH_H, 0),
-    ym(mode::PAETH, 0),
-    ym(mode::D45, -1),
-    ym(mode::D45, 0),
-    ym(mode::D45, 1),
-    ym(mode::D67, -1),
-    ym(mode::D67, 0),
-    ym(mode::D67, 1),
-    ym(mode::V, -1),
-    ym(mode::V, 0),
-    ym(mode::V, 1),
-    ym(mode::D113, -1),
-    ym(mode::D113, 0),
-    ym(mode::D113, 1),
-    ym(mode::D135, -1),
-    ym(mode::D135, 0),
-    ym(mode::D135, 1),
-    ym(mode::D157, -1),
-    ym(mode::D157, 0),
-    ym(mode::D157, 1),
-    ym(mode::H, -1),
-    ym(mode::H, 0),
-    ym(mode::H, 1),
-    ym(mode::D203, -1),
-    ym(mode::D203, 0),
-    ym(mode::D203, 1),
-];
+/// The luma modes searched: the non-directional ones, then every directional mode at
+/// every angle delta in `-AV2_ANGLE_STEP..=AV2_ANGLE_STEP` (default 3 = all seven
+/// angles; `AV2_ANGLE_STEP=1` restores the old three-angle set).
+fn y_modes(angle_step: i8) -> Vec<YMode> {
+    let mut out = Vec::with_capacity(5 + 8 * (2 * angle_step as usize + 1));
+    for &m in &NON_DIR_Y {
+        out.push(ym(m, 0));
+    }
+    for &m in &DIR_Y {
+        for d in -angle_step..=angle_step {
+            out.push(ym(m, d));
+        }
+    }
+    out
+}
 
 /// The MRL reference-line indices searched for directional luma modes with AV2_MRL
 /// (sequence `enable_mrls`): the adjacent line plus up to two lines away. A line is
@@ -1425,19 +1416,44 @@ fn mrl_allowed(x: usize, y: usize, mrl: u8) -> bool {
     x > usize::from(mrl) && y > usize::from(mrl)
 }
 
-/// The modes searched for chroma (non-directional; a directional luma mode shifts the
-/// uv list, which uv_mode_index_of accounts for).
+/// The modes searched for chroma by default: the five non-directional ones (a
+/// directional luma mode shifts the uv list, which uv_mode_index_of accounts for).
+/// AV2_UV13=1 also searches the whole DEFAULT_MODE_LIST_UV of the parser (V, H and the
+/// directional modes).
 const UV_MODES: [u8; 5] = [mode::DC, mode::SMOOTH, mode::SMOOTH_V, mode::SMOOTH_H, mode::PAETH];
+const UV_MODES_13: [u8; 13] = [
+    mode::DC,
+    mode::SMOOTH,
+    mode::SMOOTH_V,
+    mode::SMOOTH_H,
+    mode::PAETH,
+    mode::V,
+    mode::H,
+    mode::D45,
+    mode::D135,
+    mode::D67,
+    mode::D113,
+    mode::D157,
+    mode::D203,
+];
+
+/// The chroma modes searched for a block.
+fn uv_modes() -> &'static [u8] {
+    if env_flag("AV2_UV13") { &UV_MODES_13 } else { &UV_MODES }
+}
 
 /// How many luma candidates are fully evaluated per block, after a cheap prediction-only
 /// pass ranks them (8 with the rate model: more candidates win on the bench clips at
 /// equal or fewer bits, e.g. gen512 qp100 6758 B / 30.85 dB vs 7723 B / 28.69 dB at 5).
 /// AV2_FULL_CANDIDATES / AV2_FULL_CANDIDATES_LOSSY override the two counts; the
-/// LOSSY one applies while segmentation is off (qp < 128).
+/// LOSSY one applies while segmentation is off (qp < 128). At high qindex the residual
+/// quantizes away, so the mode choice is nearly pure prediction and more of the ranked
+/// candidates are fully evaluated: from AV2_FULL_CANDIDATES_HI_Q (default 192) up,
+/// AV2_FULL_CANDIDATES_HI (default 61 = all of them) fully evaluates that many.
 const FULL_CANDIDATES: usize = 3;
 const FULL_CANDIDATES_LOSSY: usize = 5;
 
-fn full_candidates(segmentation: bool) -> usize {
+fn full_candidates(segmentation: bool, qindex: i32) -> usize {
     let (mut a, b) = if segmentation {
         (FULL_CANDIDATES, "AV2_FULL_CANDIDATES")
     } else {
@@ -1446,6 +1462,12 @@ fn full_candidates(segmentation: bool) -> usize {
     // The wider candidate set only pays off with the real rate model.
     if model_on() {
         a = 8;
+    }
+    let hi_q = env_f64("AV2_FULL_CANDIDATES_HI_Q").unwrap_or(192.0) as i32;
+    if qindex >= hi_q {
+        let hi =
+            std::env::var("AV2_FULL_CANDIDATES_HI").ok().and_then(|s| s.parse().ok()).unwrap_or(61);
+        a = a.max(hi);
     }
     std::env::var(b).ok().and_then(|s| s.parse().ok()).unwrap_or(a)
 }
@@ -1662,15 +1684,18 @@ pub fn frame_chooser_with(
         segmentation_enabled: header.segmentation.is_some(),
         rate: RateModel::new(seq, header),
     };
-    // Choose superblocks in wavefront diagonals: the superblocks of diagonal d = r + c
-    // only depend on earlier diagonals (above and left), so they run in parallel, each
-    // with its own local state, which is merged after the diagonal. The emitted stream
-    // is identical to a raster-order run.
+    // Choose superblocks in wavefronts of level `2*r + c`: the superblock (r, c) predicts
+    // from (r-1, c) and (r, c-1) — and, for the above-right corner samples of blocks at
+    // its top edge, from (r-1, c+1), which the raster-order decoder has already decoded
+    // (the parser's above-row flags span the whole superblock row). All three are at a
+    // lower level, so each level runs in parallel, each superblock with its own local
+    // state, which is merged after the level. The emitted stream is identical to a
+    // raster-order run.
     let mut trees: Vec<Option<Node>> = (0..sb_rows * sb_cols).map(|_| None).collect();
-    for d in 0..(sb_rows + sb_cols - 1) {
+    for l in 0..(2 * (sb_rows - 1) + sb_cols) {
         let diag: Vec<(usize, usize)> = (0..sb_rows)
             .filter_map(|r| {
-                let c = d.checked_sub(r)?;
+                let c = l.checked_sub(2 * r)?;
                 (c < sb_cols).then_some((r, c))
             })
             .collect();
@@ -1689,6 +1714,19 @@ pub fn frame_chooser_with(
         }
     }
     let mut trees: Vec<Node> = trees.into_iter().map(|t| t.expect("every SB chosen")).collect();
+    // Debug: dump the encoder's final (unfiltered) reconstruction, two bytes per sample,
+    // to compare with av2dec's AV2_DUMP_PLANES=<base>.recon dump of the same stream.
+    if let Some(path) = std::env::var_os("AV2_ENC_DUMP_RECON") {
+        let mut bytes = Vec::new();
+        for plane in &sh.recon {
+            for j in 0..plane.height {
+                for i in 0..plane.width {
+                    bytes.extend((plane.at(i, j) as u16).to_le_bytes());
+                }
+            }
+        }
+        let _ = std::fs::write(path, &bytes);
+    }
     // The GPU forward pass only handles square transforms: if the chosen trees use
     // rect block partitions (AV2_RECT_PART=1) or rect tx partitions (AV2_TX_PART),
     // the levels stay on the CPU (the stream is the same either way).
@@ -2424,8 +2462,10 @@ impl<'a> Ctx<'a> {
         // With MRL (sequence enable_mrls), directional luma modes also try the outer
         // reference lines, when they stay inside the frame.
         let mrl_on = self.sh.seq.enable_mrls;
-        let mut search: Vec<YMode> = Vec::with_capacity(Y_MODES.len() * 4);
-        for &base in &Y_MODES {
+        let angle_step = env_f64("AV2_ANGLE_STEP").unwrap_or(3.0).clamp(1.0, 3.0) as i8;
+        let base_modes = y_modes(angle_step);
+        let mut search: Vec<YMode> = Vec::with_capacity(base_modes.len() * 4);
+        for &base in &base_modes {
             search.push(base);
             if mrl_on && mode::is_directional(base.mode) {
                 for &line in &MRL_LINES {
@@ -2435,17 +2475,71 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
+        // The neighbor joints and MRL counts of the mode-symbol contexts, shared by all
+        // candidates of this block.
+        let (h4, w4) = (pos.size.h4(), pos.size.w4());
+        let neighbors = [
+            if pos.c > 0 {
+                self.lc.mi_at(self.sh, (pos.r + h4 - 1) * self.sh.mi_cols + pos.c - 1).0
+            } else {
+                0
+            },
+            if pos.r > 0 {
+                self.lc.mi_at(self.sh, (pos.r - 1) * self.sh.mi_cols + pos.c + w4 - 1).0
+            } else {
+                0
+            },
+        ];
+        let n_dir = neighbors.iter().filter(|&&j| j >= 5).count();
+        let near_mrl = [
+            if pos.c > 0 {
+                self.lc.mi_at(self.sh, (pos.r + h4 - 1) * self.sh.mi_cols + pos.c - 1).4
+            } else {
+                0
+            },
+            if pos.r > 0 {
+                self.lc.mi_at(self.sh, (pos.r - 1) * self.sh.mi_cols + pos.c + w4 - 1).4
+            } else {
+                0
+            },
+        ]
+        .iter()
+        .filter(|&&m| m > 0)
+        .count();
+        let rm = self.sh.rate.as_ref();
+        // Rank the modes by the prediction error alone by default: at high qindex the
+        // residuals quantize to zero, so the mode choice is pure prediction, and the
+        // initial-CDF mode bits (which the rate model uses) would rank the best
+        // prediction out of the fully evaluated set. AV2_RANK_RD=1 ranks by the RD-ish
+        // cost instead (error plus lambda times the mode's symbol bits).
+        let rank_rd = rm.is_some() && env_flag("AV2_RANK_RD");
         let mut ranked: Vec<(i64, YMode)> = par_map(search.len(), |i| {
             let ym = search[i];
             let mut scratch = self.make_scratch(0, x, y, w, h, true);
-            (self.pred_error(pos, 0, ym, &mut scratch), ym)
+            let err = self.pred_error(pos, 0, ym, &mut scratch);
+            let key = match rm.filter(|_| rank_rd) {
+                Some(rm) => {
+                    let mut bits = 0.0;
+                    if let Some(index) =
+                        av2_bitstream::y_mode_index_of(joint_of(ym), pos.size, neighbors)
+                    {
+                        bits += rm.y_mode_bits(index, n_dir);
+                    }
+                    if mrl_on && mode::is_directional(ym.mode) {
+                        bits += rm.mrl_bits(near_mrl, ym.mrl);
+                    }
+                    rm.rd(err, bits)
+                }
+                None => err,
+            };
+            (key, ym)
         });
-        ranked.sort_by_key(|&(err, _)| err);
+        ranked.sort_by_key(|&(key, _)| key);
         // The offered luma tx partitions, per best mode: by default only the 4-way
         // square split at 32x32 and up; AV2_TX_PART=1 also the rect splits and 16x16.
         let tx_opts = tx_options(w, h);
         let mut cands: Vec<(YMode, TxPart)> = Vec::new();
-        let full = full_candidates(self.sh.segmentation_enabled);
+        let full = full_candidates(self.sh.segmentation_enabled, self.sh.header.quant.base_q_idx);
         for &part in &tx_opts {
             for &(_, ym) in ranked.iter().take(full) {
                 cands.push((ym, part));
@@ -2455,7 +2549,6 @@ impl<'a> Ctx<'a> {
             let (ym, part) = cands[i];
             self.full_candidate(pos, 0, ym, part)
         });
-        let rm = self.sh.rate.as_ref();
         let tx_split_cost = scaled_q(TX_SPLIT_COST, self.sh.header);
         let mut y: Option<(i64, Cand)> = None;
         for (i, result) in results.into_iter().enumerate() {
@@ -2474,8 +2567,9 @@ impl<'a> Ctx<'a> {
         }
         let (_, mut y) = y.expect("at least one candidate");
         // The chroma mode is shared by U and V of this block.
-        let uv_results = par_map(UV_MODES.len(), |i| {
-            let uvmode = UV_MODES[i];
+        let uv_modes = uv_modes();
+        let uv_results = par_map(uv_modes.len(), |i| {
+            let uvmode = uv_modes[i];
             let ym = ym(uvmode, 0);
             let u = self.full_candidate(pos, 1, ym, TxPart::None)?;
             let v = self.full_candidate(pos, 2, ym, TxPart::None)?;
@@ -2489,7 +2583,7 @@ impl<'a> Ctx<'a> {
                 None => u.error + v.error,
             };
             if uv.as_ref().is_none_or(|(_, bc, _, _)| cost < *bc) {
-                uv = Some((UV_MODES[i], cost, u, v));
+                uv = Some((uv_modes[i], cost, u, v));
             }
         }
         let (uvmode, _, mut u, mut v) = uv.expect("at least one uv candidate");
@@ -3067,9 +3161,12 @@ fn tx_corners(
     let fx = (x / 4) & (units - 1);
     let fy = (y / 4) & (units - 1);
     let (w4, h4) = (w / 4, h / 4);
-    // At the superblock's top/left edge the neighbor row/column belongs to the previous
-    // superblock, which is fully decoded (the parser pre-fills those flag lines), so the
-    // whole corner region is available — unless it is the frame edge.
+    // At the superblock's top edge the row above belongs to the previous superblock
+    // row, which is fully decoded (the parser pre-fills that whole flag line), so the
+    // whole above-right region is available — unless it is the frame edge. At the
+    // superblock's left edge the column left belongs to the left superblock, but only
+    // down to this superblock's bottom: the row below is not decoded yet, even in
+    // raster order, so below-left is capped there like the parser's flags are.
     let right = if y == 0 {
         0
     } else if fy == 0 {
@@ -3084,7 +3181,7 @@ fn tx_corners(
     let below = if x == 0 {
         0
     } else if fx == 0 {
-        h4
+        h4.min(units.saturating_sub(fy + h4))
     } else {
         (0..h4)
             .take_while(|&i| {

@@ -42,6 +42,19 @@ Ordered by current plan.
    (`AV2_MV_PRECISION=5`) measured slightly worse per bit than the half-pel default
    and stay opt-in. Gate every change on bit-identical streams + AVM SHA-256
    equality.
+   Update (wt-enc13): the high-qp prediction gap is fixed — the root causes were
+   (a) the wavefront diagonals `r+c` reading stale above-right samples from the
+   same-diagonal superblock (r-1, c+1) that the raster decoder has decoded (now
+   wavefronts of level `2r+c`), (b) below-left not capped at the superblock bottom
+   like the parser's flags, (c) only 3 angle deltas searched and only 3 (5) candidates
+   fully evaluated. Now: all 7 angle deltas (`AV2_ANGLE_STEP=3`), up to 61 fully
+   evaluated candidates at qindex >= 192 (`AV2_FULL_CANDIDATES_HI*`). Key-frame
+   prediction-only on gen512 1f qp255: 19.75 -> 28.36 dB (AVM 29.05); gen512 10f
+   qp255 25.41 -> 28.89 dB (AVM 27.82), qp220 31.24 -> 31.69 (AVM 34.16). Luma recon now
+   matches av2dec's reconstruction dump byte-for-byte (`AV2_ENC_DUMP_RECON`); chroma
+   recon still differs by +-1-2 when residuals are coded (open, small). Remaining:
+   inter ME depth on the 9 inter frames of gen512, CfL/palette for chroma, and the
+   chroma recon mismatch.
 
    Findings from a validated default-off experiment bundle (kept unpushed): opt-in
    AV2_FWD_CALIB=1 fixes a forward-transform scale bug (levels were 2-8x off at small
