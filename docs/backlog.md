@@ -66,3 +66,12 @@ Ordered by current plan.
    Still open: add an FFI encoder API + `libav2enc.c` wrapper once encoder parity
    is ready, then transcode representative local movies to AV2 via FFmpeg with our
    codec to validate end-to-end encoding, muxing, and playback.
+
+## Unexplained: driver resets on the Radeon 7900 XT
+
+The device was lost three times in `shown_pictures_match_the_cpu_decoder` (25, 26 and 31 December
+2026), at least twice while other GPU tests or programs ran. Alone, the test passes every time. Checked
+without a result: no picture is freed while the device can still read it, and damaged streams
+decode without a reset. GPU-assisted validation (layer 1.3.275) reports device addresses out of
+bounds now and then; those are inside live buffers, so they are false alarms. Not checked: the
+loop in `predict.comp` in which a workgroup waits for another one, with several devices at once.

@@ -4,11 +4,20 @@ use av2_bitstream::ObuIter;
 use av2_decoder::{Decoder as CpuDecoder, FrameStore, Stage};
 use av2_gpu::{Context, Decoder, Downloader, Error, FramePass};
 use common::{differences, frames, streams};
+use std::sync::{Mutex, MutexGuard};
 
 mod common;
 
+/// The driver of a Radeon 7900 XT was reset while several of these tests ran at the same time
+/// (see docs/backlog.md), so each has the device for itself.
+fn turn() -> MutexGuard<'static, ()> {
+    static DEVICE: Mutex<()> = Mutex::new(());
+    DEVICE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn frames_match_the_cpu_decoder() {
+    let _turn = turn();
     let context = Context::new().expect("this test needs a Vulkan device");
     let mut pass = FramePass::new(&context, 1).unwrap();
     let mut wrong = Vec::new();
@@ -47,6 +56,7 @@ fn frames_match_the_cpu_decoder() {
 /// the FNV-1a hash below, which is also that of the output of AVM's decoder.
 #[test]
 fn copies_in_inter_frames_match_the_cpu_decoder() {
+    let _turn = turn();
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/intrabc_inter.obu");
     let data = std::fs::read(path).unwrap();
     let mut model = CpuDecoder::default();
@@ -93,6 +103,7 @@ fn copies_in_inter_frames_match_the_cpu_decoder() {
 /// The decoder with threads and several frames in flight shows the same pictures.
 #[test]
 fn shown_pictures_match_the_cpu_decoder() {
+    let _turn = turn();
     let context = Context::new().expect("this test needs a Vulkan device");
     let downloader = Downloader::new(&context);
     let mut wrong = Vec::new();
@@ -136,6 +147,7 @@ fn shown_pictures_match_the_cpu_decoder() {
 
 #[test]
 fn shared_present_context_and_zero_copy_picture_accessors() {
+    let _turn = turn();
     use ash::vk;
 
     let context = Context::with_present(None, &[], &[])
@@ -230,6 +242,7 @@ fn rewrite_seq_bit_depth_12(stream: &[u8]) -> Vec<u8> {
 
 #[test]
 fn twelve_bit_stream_matches_cpu_decoder() {
+    let _turn = turn();
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../av2-decoder/tests/data/10bit.obu");
     let data = rewrite_seq_bit_depth_12(&std::fs::read(path).unwrap());
 
@@ -262,6 +275,7 @@ fn twelve_bit_stream_matches_cpu_decoder() {
 
 #[test]
 fn mutated_streams_do_not_panic_or_fail_validation() {
+    let _turn = turn();
     let corpus: Vec<Vec<u8>> = streams().into_iter().map(|p| std::fs::read(p).unwrap()).collect();
     assert!(!corpus.is_empty());
     let context = Context::new().expect("this test needs a Vulkan device");
