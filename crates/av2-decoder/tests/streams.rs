@@ -90,3 +90,74 @@ fn damaged_streams_do_not_panic() {
 }
 
 const ROUNDS: usize = 3;
+
+#[test]
+fn seeded_mutations_respect_pixel_limit_and_never_panic() {
+    let corpus: Vec<Vec<u8>> =
+        streams("").into_iter().chain(streams("inter")).map(|(_, _, data)| data).collect();
+    assert!(!corpus.is_empty());
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u64 = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    const MAX_PIXELS: u64 = 512 * 512;
+
+    for round in 0..200 {
+        let base = &corpus[round % corpus.len()];
+        let mut mutated = base.clone();
+        let edits = 1 + (next_u64() % 4) as usize;
+        for _ in 0..edits {
+            if mutated.is_empty() {
+                break;
+            }
+            match next_u64() % 5 {
+                0 => {
+                    let at = (next_u64() as usize) % mutated.len();
+                    mutated[at] ^= 1u8 << (next_u64() % 8);
+                }
+                1 => {
+                    let at = (next_u64() as usize) % mutated.len();
+                    mutated[at] = next_u64() as u8;
+                }
+                2 => {
+                    let len = (next_u64() as usize) % mutated.len();
+                    mutated.truncate(len);
+                }
+                3 => {
+                    let at = (next_u64() as usize) % mutated.len();
+                    mutated.remove(at);
+                }
+                _ => {
+                    let other = &corpus[(next_u64() as usize) % corpus.len()];
+                    if other.len() > 8 {
+                        let start = (next_u64() as usize) % (other.len() - 8);
+                        let at = (next_u64() as usize) % mutated.len();
+                        mutated.splice(at..at, other[start..start + 8].iter().copied());
+                    }
+                }
+            }
+        }
+
+        let mut parser = av2_bitstream::StreamParser::default();
+        parser.set_max_frame_pixels(MAX_PIXELS);
+        for obu in ObuIter::new(&mutated) {
+            let Ok(obu) = obu else { break };
+            if parser.parse(&obu).is_err() {
+                break;
+            }
+        }
+
+        let mut decoder = Decoder::default();
+        decoder.set_max_frame_pixels(MAX_PIXELS);
+        for obu in ObuIter::new(&mutated) {
+            let Ok(obu) = obu else { break };
+            if decoder.decode(&obu).is_err() {
+                break;
+            }
+        }
+        let _ = decoder.finish();
+    }
+}

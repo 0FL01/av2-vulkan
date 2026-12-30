@@ -160,14 +160,14 @@ impl TileInfo {
             }
             row_starts = uniform_starts(log2, mi_rows, sb_shift);
         } else {
-            let (cols, widest) = explicit_starts(r, sb_cols, max_width)?;
+            let (cols, widest) = explicit_starts(r, sb_cols, max_width, MAX_TILE_COLS)?;
             let area = if min_tiles_log2 > 0 {
                 (sb_rows * sb_cols) >> (min_tiles_log2 + 1)
             } else {
                 sb_rows * sb_cols
             };
             col_starts = cols;
-            row_starts = explicit_starts(r, sb_rows, (area / widest).max(1))?.0;
+            row_starts = explicit_starts(r, sb_rows, (area / widest).max(1), MAX_TILE_ROWS)?.0;
         }
         if col_starts.len() > MAX_TILE_COLS as usize || row_starts.len() > MAX_TILE_ROWS as usize {
             return Err(Error::Invalid("too many tiles"));
@@ -266,10 +266,18 @@ impl TileInfo {
 }
 
 /// Reads explicit tile sizes; returns the starts and the largest size.
-fn explicit_starts(r: &mut BitReader, sbs: u32, max: u32) -> Result<(Vec<u32>, u32)> {
+fn explicit_starts(
+    r: &mut BitReader,
+    sbs: u32,
+    max: u32,
+    max_tiles: u32,
+) -> Result<(Vec<u32>, u32)> {
     let mut starts = Vec::new();
     let (mut start, mut widest) = (0, 1);
     while start < sbs {
+        if starts.len() >= max_tiles as usize {
+            return Err(Error::Invalid("too many tiles"));
+        }
         starts.push(start);
         let size = r.ns((sbs - start).min(max))? + 1;
         widest = widest.max(size);
