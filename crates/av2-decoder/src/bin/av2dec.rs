@@ -3,7 +3,7 @@
 //!
 //! With AV2_DUMP_PLANES=<base> the samples after each stage are appended to
 //! `<base>.<stage>`, always with two bytes.
-use av2_bitstream::ObuIter;
+use av2_bitstream::{ObuIter, extract_obu_bytes};
 use av2_decoder::{Decoder, Frame, Stage, write_raw};
 use std::{
     collections::HashMap,
@@ -15,10 +15,11 @@ use std::{
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [input, output] = &args[..] else {
-        return Err("usage: av2dec <input.obu> <output.yuv>".into());
+        return Err("usage: av2dec <input.obu|input.ivf> <output.yuv>".into());
     };
     let dump = std::env::var("AV2_DUMP_PLANES").ok();
-    let data = std::fs::read(input)?;
+    let raw_input = std::fs::read(input)?;
+    let (_, data) = extract_obu_bytes(&raw_input)?;
     let mut output = BufWriter::new(File::create(output)?);
     let mut decoder = Decoder::default();
     let mut dumps: Vec<(&'static str, Vec<u8>)> = Vec::new();

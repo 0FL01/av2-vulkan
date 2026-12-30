@@ -9,7 +9,7 @@
 
 mod present;
 
-use av2_bitstream::{Obu, leb128};
+use av2_bitstream::{Obu, extract_obu_bytes, leb128};
 use av2_decoder::{Decoder as CpuDecoder, Frame};
 use present::Presenter;
 use std::collections::VecDeque;
@@ -329,29 +329,34 @@ impl ApplicationHandler for App {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut input = None;
-    let mut fps = 25.0f64;
+    let mut fps_override: Option<f64> = None;
     let mut cpu = false;
     let mut looping = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--fps" => fps = args.next().ok_or("--fps needs a value")?.parse()?,
+            "--fps" => fps_override = Some(args.next().ok_or("--fps needs a value")?.parse()?),
             "--cpu" => cpu = true,
             "--loop" => looping = true,
             _ if input.is_none() => input = Some(arg),
             _ => return Err(format!("unexpected argument: {arg}").into()),
         }
     }
-    if !(fps > 0.0 && fps.is_finite()) {
+    if let Some(fps) = fps_override
+        && !(fps > 0.0 && fps.is_finite())
+    {
         return Err(format!("invalid --fps value: {fps}").into());
     }
     let input = input.ok_or(
-        "usage: av2play <input.obu> [--fps N] [--cpu] [--loop]\n\
+        "usage: av2play <input.obu|input.ivf> [--fps N] [--cpu] [--loop]\n\
                              sample clips: clips/tears1080.obu, clips/tears4k.obu",
     )?;
     let input_label =
         Path::new(&input).file_name().map_or_else(|| input.clone(), |n| n.to_string_lossy().into());
-    let data = std::fs::read(&input).map_err(|e| format!("cannot read {input}: {e}"))?;
+    let file_bytes = std::fs::read(&input).map_err(|e| format!("cannot read {input}: {e}"))?;
+    let (ivf_header, obu_cow) = extract_obu_bytes(&file_bytes)?;
+    let data = obu_cow.into_owned();
+    let fps = fps_override.or_else(|| ivf_header.and_then(|h| h.fps())).unwrap_or(25.0);
 
     // Split the stream into OBU byte ranges.
     let mut obus = Vec::new();
