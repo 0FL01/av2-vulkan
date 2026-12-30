@@ -13,10 +13,21 @@ const IDTX: u8 = 9;
 const V_DCT: u8 = 10;
 const H_DCT: u8 = 11;
 
-const NUM_BASE_LEVELS: u8 = 2;
-const LF_NUM_BASE_LEVELS: u8 = 4;
+pub(crate) const NUM_BASE_LEVELS: u8 = 2;
+pub(crate) const LF_NUM_BASE_LEVELS: u8 = 4;
 /// NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1
 const MAX_LEVEL: u8 = 6;
+/// The largest level that symbols with adaptive probabilities can tell, for coefficients that
+/// do not hide parity.
+#[inline]
+pub(crate) fn max_level(low: bool, chroma: bool) -> u8 {
+    match (low, chroma) {
+        (false, _) => MAX_LEVEL,
+        (true, false) => MAX_LEVEL + LF_NUM_BASE_LEVELS - NUM_BASE_LEVELS,
+        (true, true) => LF_NUM_BASE_LEVELS + 1,
+    }
+}
+
 /// PHTHRESH
 const PARITY_HIDING_THRESHOLD: usize = 4;
 /// Longest Golomb prefix that a conforming stream can contain.
@@ -724,15 +735,8 @@ impl<S: Symbols> TileParser<'_, S> {
                 } else {
                     sym.bit()
                 };
-                let max_level = if parity_coded {
-                    NUM_BASE_LEVELS + 1
-                } else if !low {
-                    MAX_LEVEL
-                } else if plane == 0 {
-                    MAX_LEVEL + LF_NUM_BASE_LEVELS - NUM_BASE_LEVELS
-                } else {
-                    LF_NUM_BASE_LEVELS + 1
-                };
+                let max_level =
+                    if parity_coded { NUM_BASE_LEVELS + 1 } else { max_level(low, plane > 0) };
                 if value >= max_level - u8::from(use_tcq) {
                     let shift = u32::from(pos == 0 && hidden);
                     let high = read_high_range(sym, average >> shift)?;

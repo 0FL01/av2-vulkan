@@ -36,6 +36,20 @@ impl Partition {
     }
 }
 
+/// Whether a block of at least 8x8 samples inside the frame can be divided by a horizontal and
+/// by a vertical line, in the shared tree of a sequence that allows blocks 8 times as long as
+/// wide.
+pub(crate) fn allowed_halves(size: B) -> [bool; 2] {
+    [Horz, Vert].map(|partition| {
+        // The longest blocks are never divided.
+        size < B::B4X32
+            && partition.subsize(size).is_some_and(|sub| {
+                let (w, h) = (sub.width(), sub.height());
+                (w / h).max(h / w) <= 8
+            })
+    })
+}
+
 /// What the luma tree of a 64x64 block tells its chroma tree.
 #[derive(Default)]
 pub(super) struct SdpState {

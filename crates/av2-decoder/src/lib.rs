@@ -44,11 +44,13 @@ impl Default for PacketMeta {
 }
 
 /// A decoded frame. Planes contain the coded area, `width` and `height` the
-/// size to show.
+/// size of the frame.
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
+    /// How many luma samples at each side are not shown: left, right, top, bottom
+    pub cropping: [u32; 4],
     pub bit_depth: u8,
     pub chroma_format: ChromaFormat,
     pub order_hint: i32,
@@ -62,14 +64,17 @@ impl Frame {
     /// Appends the visible samples in raster order, with one byte per sample or,
     /// if `wide`, two in little endian order.
     pub fn write_raw(&self, wide: bool, out: &mut Vec<u8>) {
-        write_raw(&self.planes, (self.width, self.height), self.chroma_format, wide, out);
+        let size = (self.width, self.height);
+        write_raw(&self.planes, size, self.cropping, self.chroma_format, wide, out);
     }
 }
 
-/// Appends the top left `width` x `height` samples of a picture to `out`.
+/// Appends the samples of a picture to `out`, without those that `cropping` removes from the
+/// left, the right, the top and the bottom of `width` x `height` luma samples.
 pub fn write_raw(
     planes: &[Plane],
     (width, height): (u32, u32),
+    [left, right, top, bottom]: [u32; 4],
     format: ChromaFormat,
     wide: bool,
     out: &mut Vec<u8>,
@@ -77,9 +82,13 @@ pub fn write_raw(
     for (i, plane) in planes.iter().enumerate() {
         let (ss_x, ss_y) = if i > 0 { format.subsampling() } else { (0, 0) };
         let half = |size: u32, shift: u32| ((size + shift) >> shift) as usize;
-        let (w, h) = (half(width, ss_x), half(height, ss_y));
-        for y in 0..h {
-            let row = &plane.row(y)[..w];
+        // More than everything could be removed.
+        let columns = left.min(width)..width.saturating_sub(right).max(left.min(width));
+        let rows = top.min(height)..height.saturating_sub(bottom).max(top.min(height));
+        let (x, y) = ((columns.start >> ss_x) as usize, (rows.start >> ss_y) as usize);
+        let (w, h) = (half(columns.len() as u32, ss_x), half(rows.len() as u32, ss_y));
+        for y in y..y + h {
+            let row = &plane.row(y)[x..x + w];
             if wide {
                 out.extend(row.iter().flat_map(|sample| sample.to_le_bytes()));
             } else {
@@ -139,6 +148,7 @@ pub fn filter(
     Frame {
         width: header.width,
         height: header.height,
+        cropping: header.cropping(seq),
         bit_depth: seq.bit_depth,
         chroma_format: seq.chroma_format,
         order_hint: header.order_hint,

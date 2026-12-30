@@ -29,12 +29,13 @@ mod symbol_writer;
 pub mod tables;
 mod tile;
 mod tile_data;
+mod tile_writer;
 
 pub use bits::{BitReader, leb128};
 pub use block::*;
 pub use cdfs::Cdfs;
 pub use content_interpretation::{ColorInfo, ContentInterpretation, TimingInfo};
-pub use encode::{Encode, MvAnswer, TileEncoder, encode_tile, mv_answers};
+pub use encode::{Encode, TileEncoder, encode_tile};
 pub use film_grain::{ChromaMix, FilmGrain, GrainModel, GrainPoints};
 pub use frame::*;
 pub use header_writer::{write_obu, write_tiles};
@@ -48,7 +49,7 @@ pub use sequence::{
 pub use stream::{CodedFrame, DEFAULT_MAX_FRAME_PIXELS, Event, FrameIds, FrameTask, StreamParser};
 pub use symbol::Symbols;
 pub use tile::TileInfo;
-pub use tile_data::{uv_mode_index_of, y_mode_index_of};
+pub use tile_writer::{BlockPartition, TileSymbols};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {

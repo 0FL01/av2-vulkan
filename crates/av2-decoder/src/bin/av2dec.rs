@@ -174,7 +174,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if dump.is_some() {
                 let size = (frame.header.width, frame.header.height);
                 let mut bytes = Vec::new();
-                write_raw(planes, size, frame.sequence.chroma_format, true, &mut bytes);
+                write_raw(planes, size, [0; 4], frame.sequence.chroma_format, true, &mut bytes);
                 dumps.push((extension(stage), bytes));
             }
         })?;

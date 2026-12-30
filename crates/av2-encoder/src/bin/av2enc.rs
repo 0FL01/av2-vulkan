@@ -1,144 +1,84 @@
-//! Writes an AV2 stream from a raw YUV 4:2:0 file:
-//! `av2enc <input.yuv|-> <width> <height> <out.obu> [frames] [qp]`.
-//! With `-` a flat gray input is synthesized. The first frame is a key frame with
-//! mode/partition/transform search; the rest are inter frames with motion estimation
-//! against the previous frame. With `AV2_ENC_GPU=1` the forward transform and motion
-//! estimation run on the Vulkan device; `AV2_ENC_THREADS=<n>` sets how many threads
-//! search superblocks (the stream does not depend on either).
-use std::io::Write;
+//! Encodes a Y4M file with 4:2:0 chroma as key frames:
+//! `av2enc <input.y4m> <output.obu> <base_q_idx> [frames]`.
+use av2_dsp::plane::Plane;
+use av2_encoder::{Encoder, Picture, Settings};
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::time::{Duration, Instant};
 
-fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let usage = "usage: av2enc <input.yuv|-> <width> <height> <out.obu> [frames] [qp]";
-    let mut args = std::env::args().skip(1);
-    let input = args.next().ok_or(usage)?;
-    let width: usize = args.next().ok_or(usage)?.parse()?;
-    let height: usize = args.next().ok_or(usage)?.parse()?;
-    let out = args.next().ok_or(usage)?;
-    let frames: usize = match args.next() {
-        Some(s) => s.parse()?,
-        None => usize::MAX,
-    };
-    let qp: i32 = match args.next() {
-        Some(s) => s.parse()?,
-        None => 100,
-    };
+type Error = Box<dyn std::error::Error>;
 
-    let frame_bytes = width * height * 3 / 2;
-    let raw = if input == "-" { Vec::new() } else { std::fs::read(&input)? };
-    let count = if raw.is_empty() {
-        if frames == usize::MAX { 1 } else { frames }
-    } else {
-        frames.min(raw.len() / frame_bytes)
-    };
-
-    // With AV2_ENC_GPU set (to anything but 0), the forward transform and quantization
-    // of each superblock run on the Vulkan device.
-    let gpu = std::env::var_os("AV2_ENC_GPU").is_some_and(|v| v != "0");
-    let context = if gpu { Some(av2_gpu::Context::new()?) } else { None };
-    let mut forward = context.as_ref().map(av2_gpu::ForwardPass::new).transpose()?;
-    if let Some(context) = &context {
-        eprintln!("forward transform on {}", context.device_name());
+/// The size and the bit depth of the pictures in a Y4M file.
+fn read_header(input: &mut impl BufRead) -> Result<(usize, usize, u8), Error> {
+    let mut line = String::new();
+    input.take(1000).read_line(&mut line)?;
+    let mut parts = line.split_whitespace();
+    if parts.next() != Some("YUV4MPEG2") {
+        return Err("not a Y4M file".into());
     }
-
-    let mut stream = Vec::new();
-    // The previous frame as the decoder will have it (loop filters applied): av2enc
-    // decodes its own stream, so inter prediction matches the decoder's reference.
-    let mut decoder = av2_decoder::Decoder::default();
-    let mut prev: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
-    let mut seq = av2_bitstream::SequenceHeader::simple(
-        (width as u32, height as u32),
-        8,
-        av2_bitstream::ChromaFormat::Yuv420,
-    );
-    // AV2_MRL=1 enables multi-reference-line intra prediction (the sequence header's
-    // enable_mrls; the default keeps it off, byte-identical streams).
-    seq.enable_mrls = std::env::var_os("AV2_MRL").is_some_and(|v| v != "0");
-    let seq_obu = av2_bitstream::write_obu(av2_bitstream::ObuType::SequenceHeader, &seq.write()?);
-    for obu in av2_bitstream::ObuIter::new(&seq_obu) {
-        decoder.decode(&obu?)?;
+    let (mut width, mut height, mut bit_depth) = (0, 0, 8);
+    for part in parts {
+        match part.split_at(1) {
+            ("W", value) => width = value.parse()?,
+            ("H", value) => height = value.parse()?,
+            ("C", "420" | "420jpeg" | "420mpeg2" | "420paldv") => {}
+            ("C", "420p10") => bit_depth = 10,
+            ("C", _) => return Err("only 4:2:0 with 8 or 10 bits is supported".into()),
+            _ => {}
+        }
     }
-    stream.extend(&seq_obu);
-    for i in 0..count {
-        let y = if raw.is_empty() {
-            vec![128u8; width * height]
-        } else {
-            raw[i * frame_bytes..i * frame_bytes + width * height].to_vec()
-        };
-        let (u, v) = if raw.is_empty() {
-            (vec![128u8; width * height / 4], vec![128u8; width * height / 4])
-        } else {
-            let off = i * frame_bytes;
-            let chroma = width * height / 4;
-            (
-                raw[off + width * height..off + width * height + chroma].to_vec(),
-                raw[off + width * height + chroma..off + frame_bytes].to_vec(),
-            )
-        };
-        let frame = av2_encoder::intra::Frame { y: &y, u: &u, v: &v, width, height };
-        let (obu_type, payload) = if i == 0 {
-            // The first frame is a key frame with mode/partition/transform search. Like
-            // AVM's `avmenc --end-usage=q --qp=<qp>`, a multi-frame clip codes the key at
-            // the kf-boosted qindex (lower than the qp); the inter frames below use the qp.
-            let key_q = av2_encoder::rate::key_frame_qindex(qp, width as u32, height as u32, count);
-            let header = av2_encoder::key_header(&seq, width as u32, height as u32, key_q, 0);
-            let payload = match &mut forward {
-                Some(pass) => av2_encoder::encode_frame_on_gpu(&seq, &header, &frame, pass)?,
-                None => av2_encoder::encode_frame(
-                    &seq,
-                    &header,
-                    av2_encoder::intra::frame_chooser(&frame, &seq, &header)?,
-                )?,
-            };
-            (av2_bitstream::ObuType::ClosedLoopKey, payload)
-        } else {
-            // Inter frames with motion estimation against the decoded previous frame
-            // (on the GPU with AV2_ENC_GPU=1), or a zero-MV copy when there is none.
-            let header =
-                av2_encoder::inter_header(&seq, width as u32, height as u32, qp, i as i32, 1);
-            let payload = match &prev {
-                Some((py, pu, pv)) => {
-                    let ref_frame =
-                        av2_encoder::intra::Frame { y: py, u: pu, v: pv, width, height };
-                    let mut me = if gpu {
-                        av2_gpu::MotionPass::new(context.as_ref().unwrap()).ok()
-                    } else {
-                        None
-                    };
-                    av2_encoder::encode_inter_frame_me(
-                        &seq,
-                        &header,
-                        &frame,
-                        &ref_frame,
-                        me.as_mut(),
-                    )?
-                }
-                None => av2_encoder::encode_inter_frame_zero_mv(&seq, &header, width, height)?,
-            };
-            (av2_bitstream::ObuType::RegularTileGroup, payload)
-        };
-        let obu = av2_bitstream::write_obu(obu_type, &payload);
-        stream.extend(&obu);
-        // Decode the frame to get the reference for the next one.
-        for parsed in av2_bitstream::ObuIter::new(&obu) {
-            for decoded in decoder.decode(&parsed?)? {
-                let (w, h) = (decoded.width as usize, decoded.height as usize);
-                let mut planes = Vec::with_capacity(3);
-                for (pi, plane) in decoded.planes.iter().enumerate() {
-                    let (pw, ph) = if pi == 0 { (w, h) } else { (w / 2, h / 2) };
-                    let mut v = vec![0u8; pw * ph];
-                    for yy in 0..ph {
-                        let row = &plane.row(yy)[..pw];
-                        for xx in 0..pw {
-                            v[yy * pw + xx] = row[xx] as u8;
-                        }
-                    }
-                    planes.push(v);
-                }
-                prev = Some((planes[0].clone(), planes[1].clone(), planes[2].clone()));
+    if !(1..=65536).contains(&width) || !(1..=65536).contains(&height) {
+        return Err("the picture size is not supported".into());
+    }
+    Ok((width, height, bit_depth))
+}
+
+fn read_picture(
+    input: &mut impl BufRead,
+    (width, height, bit_depth): (usize, usize, u8),
+) -> Result<Option<Picture>, Error> {
+    let mut line = String::new();
+    input.take(1000).read_line(&mut line)?;
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let bytes = if bit_depth > 8 { 2 } else { 1 };
+    let mut planes =
+        [0, 1, 1].map(|ss| Plane::new(width.div_ceil(1 << ss), height.div_ceil(1 << ss)));
+    for plane in &mut planes {
+        let mut row = vec![0; plane.width * bytes];
+        for y in 0..plane.height {
+            input.read_exact(&mut row)?;
+            for (sample, bytes) in plane.block_mut(0, y).iter_mut().zip(row.chunks(bytes)) {
+                *sample = bytes.iter().rev().fold(0, |value, &byte| value << 8 | u16::from(byte));
             }
         }
     }
-    std::fs::File::create(out)?.write_all(&stream)?;
-    eprintln!("wrote {count} frames, {} bytes", stream.len());
+    Ok(Some(Picture { width, height, planes }))
+}
+
+fn main() -> Result<(), Error> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [input, output, q_index, rest @ ..] = &args[..] else {
+        return Err("usage: av2enc <input.y4m> <output.obu> <base_q_idx> [frames]".into());
+    };
+    let limit = rest.first().map_or(Ok(usize::MAX), |frames| frames.parse())?;
+    let mut input = BufReader::new(File::open(input)?);
+    let mut output = BufWriter::new(File::create(output)?);
+    let format @ (width, height, bit_depth) = read_header(&mut input)?;
+    let settings = Settings { q_index: q_index.parse()? };
+    let mut encoder = Encoder::new((width, height), bit_depth, settings)?;
+    let (mut count, mut bytes, mut time) = (0, 0, Duration::ZERO);
+    while count < limit {
+        let Some(picture) = read_picture(&mut input, format)? else { break };
+        let start = Instant::now();
+        let encoded = encoder.encode(&picture)?;
+        time += start.elapsed();
+        output.write_all(&encoded.data)?;
+        bytes += encoded.data.len();
+        count += 1;
+    }
+    output.flush()?;
+    println!("{count} pictures, {bytes} bytes, {:.2} s", time.as_secs_f64());
     Ok(())
 }
