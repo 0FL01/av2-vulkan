@@ -10,6 +10,10 @@ mod partition;
 mod residual;
 mod tx_size;
 
+pub(crate) use coefs::{max_level, LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS};
+pub(crate) use modes::{intra_y_mode, DEFAULT_MODE_LIST_UV};
+pub(crate) use partition::allowed_halves;
+
 use crate::block::*;
 use crate::frame::{WienerNs, WIENER_NS_TAPS_K, WIENER_NS_TAPS_MIN};
 use crate::symbol::Symbols;

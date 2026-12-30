@@ -48,6 +48,8 @@ pub struct HostPicture {
     layouts: Vec<PlaneLayout>,
     pub width: u32,
     pub height: u32,
+    /// How many luma samples at each side are not shown: left, right, top, bottom
+    pub cropping: [u32; 4],
     pub bit_depth: u8,
     pub chroma_format: ChromaFormat,
 }
@@ -133,6 +135,7 @@ impl Downloader {
             layouts: picture.layouts.clone(),
             width: picture.width,
             height: picture.height,
+            cropping: picture.cropping,
             bit_depth: picture.bit_depth,
             chroma_format: picture.chroma_format,
         })

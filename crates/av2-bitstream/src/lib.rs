@@ -21,6 +21,7 @@ mod symbol_writer;
 pub mod tables;
 mod tile;
 mod tile_data;
+mod tile_writer;
 
 pub use bits::BitReader;
 pub use block::*;
@@ -36,6 +37,7 @@ pub use sequence::{
 };
 pub use stream::{CodedFrame, Event, FrameIds, FrameTask, StreamParser};
 pub use tile::TileInfo;
+pub use tile_writer::{BlockPartition, TileSymbols};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {

@@ -68,9 +68,11 @@ pub struct Picture {
     pub(crate) layouts: Vec<PlaneLayout>,
     /// When the samples are complete.
     pub(crate) progress: Progress,
-    /// The size to show. The planes contain the coded area.
+    /// The size of the frame. The planes contain the coded area.
     pub width: u32,
     pub height: u32,
+    /// How many luma samples at each side are not shown: left, right, top, bottom
+    pub cropping: [u32; 4],
     pub bit_depth: u8,
     pub chroma_format: ChromaFormat,
 }
@@ -689,6 +691,7 @@ impl Slot {
             progress: Progress::new(rows.collect()),
             width: header.width,
             height: header.height,
+            cropping: header.cropping(seq),
             bit_depth: seq.bit_depth,
             chroma_format: seq.chroma_format,
         });

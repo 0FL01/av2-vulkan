@@ -29,7 +29,7 @@ const DEFAULT_MODE_LIST_Y: [u8; 56] = [
     18, 44, 46, 2, 4, 9, 11, 23, 25, 30, 32, 37, 39, 51, 53, 14, 20, 42, 48, 0, 6, 7, 13, 21, 27,
     28, 34, 35, 41, 49, 55,
 ];
-const DEFAULT_MODE_LIST_UV: [u8; 13] = [
+pub(crate) const DEFAULT_MODE_LIST_UV: [u8; 13] = [
     mode::DC,
     mode::SMOOTH,
     mode::SMOOTH_V,
@@ -624,7 +624,7 @@ fn set_sizes(sizes: &mut [BlockSize], start: usize, len: usize, size: BlockSize)
 }
 
 /// get_intra_y_mode_set(): modes near those of the neighbors come first.
-fn intra_y_mode(index: usize, size: BlockSize, joint: [u8; 2]) -> Result<u8> {
+pub(crate) fn intra_y_mode(index: usize, size: BlockSize, joint: [u8; 2]) -> Result<u8> {
     let Some(mut index) = index.checked_sub(NON_DIRECTIONAL_MODES.into()) else {
         return Ok(index as u8);
     };

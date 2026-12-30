@@ -1,0 +1,84 @@
+//! Encodes a Y4M file with 4:2:0 chroma as key frames:
+//! `av2enc <input.y4m> <output.obu> <base_q_idx> [frames]`.
+use av2_dsp::plane::Plane;
+use av2_encoder::{Encoder, Picture, Settings};
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::time::{Duration, Instant};
+
+type Error = Box<dyn std::error::Error>;
+
+/// The size and the bit depth of the pictures in a Y4M file.
+fn read_header(input: &mut impl BufRead) -> Result<(usize, usize, u8), Error> {
+    let mut line = String::new();
+    input.take(1000).read_line(&mut line)?;
+    let mut parts = line.split_whitespace();
+    if parts.next() != Some("YUV4MPEG2") {
+        return Err("not a Y4M file".into());
+    }
+    let (mut width, mut height, mut bit_depth) = (0, 0, 8);
+    for part in parts {
+        match part.split_at(1) {
+            ("W", value) => width = value.parse()?,
+            ("H", value) => height = value.parse()?,
+            ("C", "420" | "420jpeg" | "420mpeg2" | "420paldv") => {}
+            ("C", "420p10") => bit_depth = 10,
+            ("C", _) => return Err("only 4:2:0 with 8 or 10 bits is supported".into()),
+            _ => {}
+        }
+    }
+    if !(1..=65536).contains(&width) || !(1..=65536).contains(&height) {
+        return Err("the picture size is not supported".into());
+    }
+    Ok((width, height, bit_depth))
+}
+
+fn read_picture(
+    input: &mut impl BufRead,
+    (width, height, bit_depth): (usize, usize, u8),
+) -> Result<Option<Picture>, Error> {
+    let mut line = String::new();
+    input.take(1000).read_line(&mut line)?;
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let bytes = if bit_depth > 8 { 2 } else { 1 };
+    let mut planes =
+        [0, 1, 1].map(|ss| Plane::new(width.div_ceil(1 << ss), height.div_ceil(1 << ss)));
+    for plane in &mut planes {
+        let mut row = vec![0; plane.width * bytes];
+        for y in 0..plane.height {
+            input.read_exact(&mut row)?;
+            for (sample, bytes) in plane.block_mut(0, y).iter_mut().zip(row.chunks(bytes)) {
+                *sample = bytes.iter().rev().fold(0, |value, &byte| value << 8 | u16::from(byte));
+            }
+        }
+    }
+    Ok(Some(Picture { width, height, planes }))
+}
+
+fn main() -> Result<(), Error> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [input, output, q_index, rest @ ..] = &args[..] else {
+        return Err("usage: av2enc <input.y4m> <output.obu> <base_q_idx> [frames]".into());
+    };
+    let limit = rest.first().map_or(Ok(usize::MAX), |frames| frames.parse())?;
+    let mut input = BufReader::new(File::open(input)?);
+    let mut output = BufWriter::new(File::create(output)?);
+    let format @ (width, height, bit_depth) = read_header(&mut input)?;
+    let settings = Settings { q_index: q_index.parse()? };
+    let mut encoder = Encoder::new((width, height), bit_depth, settings)?;
+    let (mut count, mut bytes, mut time) = (0, 0, Duration::ZERO);
+    while count < limit {
+        let Some(picture) = read_picture(&mut input, format)? else { break };
+        let start = Instant::now();
+        let encoded = encoder.encode(&picture)?;
+        time += start.elapsed();
+        output.write_all(&encoded.data)?;
+        bytes += encoded.data.len();
+        count += 1;
+    }
+    output.flush()?;
+    println!("{count} pictures, {bytes} bytes, {:.2} s", time.as_secs_f64());
+    Ok(())
+}

@@ -474,6 +474,25 @@ impl FrameHeader {
         Ok(h)
     }
 
+    /// A key frame of the largest size, with one tile and without any optional tools.
+    pub fn simple_key_frame(seq: &SequenceHeader, base_q_idx: i32) -> Result<Self> {
+        let mut h = Self::new(seq);
+        h.set_size((seq.max_frame_width, seq.max_frame_height));
+        if seq.superblock_size == SuperblockSize::Sb256 {
+            h.superblock_size = SuperblockSize::Sb128;
+        }
+        h.refresh_frame_flags = ((1u64 << seq.num_ref_frames) - 1) as u32;
+        let size = (h.width, h.height);
+        h.tiles = TileInfo::uniform(size, seq.superblock_size, (seq.tier, seq.level_idx), (0, 0))?;
+        h.tile_size_bytes = 4;
+        h.quant.base_q_idx = base_q_idx;
+        h.quant.dc_delta = [seq.base_y_dc_delta_q, seq.base_uv_dc_delta_q, seq.base_uv_dc_delta_q];
+        h.quant.ac_delta = [0, seq.base_uv_ac_delta_q, seq.base_uv_ac_delta_q];
+        h.allow_tcq = seq.enable_tcq;
+        h.coded_lossless = false;
+        Ok(h)
+    }
+
     /// A header with the inferred value of each element.
     fn new(seq: &SequenceHeader) -> Self {
         Self {
@@ -619,6 +638,15 @@ impl FrameHeader {
         self.height = height;
         self.mi_cols = 2 * width.div_ceil(8);
         self.mi_rows = 2 * height.div_ceil(8);
+    }
+
+    /// How many luma samples at each side are not part of the picture: left, right, top, bottom.
+    pub fn cropping(&self, seq: &SequenceHeader) -> [u32; 4] {
+        let (w, h) = ((self.width, seq.max_frame_width), (self.height, seq.max_frame_height));
+        let [left, right, top, bottom] = seq.cropping_window;
+        [(left, w), (right, w), (top, h), (bottom, h)].map(|(offset, (size, max))| {
+            (u64::from(offset) * u64::from(size) / u64::from(max)) as u32
+        })
     }
 
     /// screen_content_params() and intrabc_params()

@@ -27,6 +27,13 @@ impl BlockSize {
     }
     pub const COUNT: usize = 29;
 
+    /// The block size with this width and height in samples
+    pub fn from_dims((w, h): (usize, usize)) -> Option<Self> {
+        (0..Self::COUNT as u8)
+            .filter_map(Self::from_index)
+            .find(|s| (s.width(), s.height()) == (w, h))
+    }
+
     /// `None` for BLOCK_INVALID.
     pub fn from_index(index: u8) -> Option<Self> {
         (usize::from(index) < Self::COUNT).then_some(Self(index))
@@ -552,6 +559,12 @@ pub struct ParsedFrame {
 }
 
 impl ParsedFrame {
+    pub(crate) fn new(seq: &SequenceHeader, h: &FrameHeader) -> Self {
+        let mut frame = Self::default();
+        frame.reset(seq, h);
+        frame
+    }
+
     /// The coefficients of a transform block with the given number of columns and rows.
     pub fn coefs_in(&self, range: CoefRange, (w, h): (usize, usize)) -> Vec<i32> {
         let columns = usize::from(range.columns);
