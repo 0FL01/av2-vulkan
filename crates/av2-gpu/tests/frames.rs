@@ -133,3 +133,47 @@ fn shown_pictures_match_the_cpu_decoder() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert_eq!(context.validation_errors(), 0);
 }
+
+#[test]
+fn shared_present_context_and_zero_copy_picture_accessors() {
+    use ash::vk;
+
+    let context = Context::with_present(None, &[], &[])
+        .expect("this test needs a Vulkan compute+graphics GPU");
+    let _entry = context.entry();
+    let instance = context.instance();
+    let physical = context.physical_device();
+    assert_ne!(physical, vk::PhysicalDevice::null());
+    let _device = context.device();
+    assert!(context.memory_properties().memory_type_count > 0);
+    let (family, _queue) = context.graphics_queue();
+    let props = unsafe { instance.get_physical_device_queue_family_properties(physical) };
+    let flags = props[family as usize].queue_flags;
+    assert!(
+        flags.contains(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS),
+        "expected COMPUTE | GRAPHICS queue, got {flags:?}"
+    );
+
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/intrabc_inter.obu");
+    let data = std::fs::read(path).unwrap();
+    let mut decoder = Decoder::new(&context).unwrap();
+    let mut pictures = Vec::new();
+    for obu in ObuIter::new(&data) {
+        pictures.extend(decoder.decode(&obu.unwrap()).unwrap());
+    }
+    pictures.extend(decoder.finish().unwrap());
+    assert!(!pictures.is_empty());
+
+    let pic = &pictures[0];
+    pic.wait_ready().unwrap();
+    assert_ne!(pic.raw_buffer(), vk::Buffer::null());
+    let (strides, offsets) = pic.plane_strides_and_offsets();
+    let planes = pic.read().unwrap();
+    let mut expected_offset = 0i32;
+    for (i, plane) in planes.iter().take(3).enumerate() {
+        assert_eq!(strides[i], plane.stride as i32, "plane {i} stride mismatch");
+        assert_eq!(offsets[i], expected_offset, "plane {i} offset mismatch");
+        expected_offset += plane.data.len() as i32;
+    }
+    assert_eq!(context.validation_errors(), 0);
+}

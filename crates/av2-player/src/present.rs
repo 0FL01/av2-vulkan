@@ -34,6 +34,26 @@ struct PushConstants {
     misc: [i32; 2],
 }
 
+fn fit_viewport(extent: vk::Extent2D, frame_w: i32, frame_h: i32) -> (vk::Viewport, vk::Rect2D) {
+    let (ew, eh) = (extent.width as f64, extent.height as f64);
+    let (fw, fh) = (frame_w.max(1) as f64, frame_h.max(1) as f64);
+    let scale = (ew / fw).min(eh / fh);
+    let vw = (fw * scale).round().clamp(1.0, ew) as u32;
+    let vh = (fh * scale).round().clamp(1.0, eh) as u32;
+    let x = extent.width.saturating_sub(vw) / 2;
+    let y = extent.height.saturating_sub(vh) / 2;
+    let viewport = vk::Viewport::default()
+        .x(x as f32)
+        .y(y as f32)
+        .width(vw as f32)
+        .height(vh as f32)
+        .max_depth(1.0);
+    let scissor = vk::Rect2D::default()
+        .offset(vk::Offset2D { x: x as i32, y: y as i32 })
+        .extent(vk::Extent2D { width: vw, height: vh });
+    (viewport, scissor)
+}
+
 fn layout_code(format: ChromaFormat) -> i32 {
     match format {
         ChromaFormat::Monochrome => 1,
@@ -812,12 +832,10 @@ impl Presenter {
                 vk::PipelineBindPoint::GRAPHICS,
                 self.pipeline,
             );
-            let viewports = [vk::Viewport::default()
-                .width(extent.width as f32)
-                .height(extent.height as f32)
-                .max_depth(1.0)];
+            let (viewport, scissor) = fit_viewport(extent, pc.size[0], pc.size[1]);
+            let viewports = [viewport];
             device.cmd_set_viewport(command_buffer, 0, &viewports);
-            let scissors = [render_area];
+            let scissors = [scissor];
             device.cmd_set_scissor(command_buffer, 0, &scissors);
             device.cmd_push_constants(
                 command_buffer,
