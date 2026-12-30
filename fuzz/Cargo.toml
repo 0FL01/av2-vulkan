@@ -1,0 +1,28 @@
+[package]
+name = "av2-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+av2-bitstream = { path = "../crates/av2-bitstream" }
+av2-decoder = { path = "../crates/av2-decoder" }
+av2-ffi = { path = "../crates/av2-ffi", default-features = false }
+
+[[bin]]
+name = "parse_stream"
+path = "fuzz_targets/parse_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ffi_decode"
+path = "fuzz_targets/ffi_decode.rs"
+test = false
+doc = false
+bench = false

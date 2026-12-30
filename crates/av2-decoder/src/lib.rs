@@ -26,6 +26,23 @@ pub enum Stage {
     Restoration,
 }
 
+/// Metadata carried alongside an input packet and delivered with its decoded frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketMeta {
+    pub pts: i64,
+    pub user_data: usize,
+}
+
+impl PacketMeta {
+    pub const NOPTS: i64 = i64::MIN;
+}
+
+impl Default for PacketMeta {
+    fn default() -> Self {
+        Self { pts: Self::NOPTS, user_data: 0 }
+    }
+}
+
 /// A decoded frame. Planes contain the coded area, `width` and `height` the
 /// size to show.
 #[derive(Clone, Debug)]
@@ -34,6 +51,7 @@ pub struct Frame {
     pub height: u32,
     pub bit_depth: u8,
     pub chroma_format: ChromaFormat,
+    pub order_hint: i32,
     pub planes: Vec<Plane>,
 }
 
@@ -120,6 +138,7 @@ pub fn filter(
         height: header.height,
         bit_depth: seq.bit_depth,
         chroma_format: seq.chroma_format,
+        order_hint: header.order_hint,
         planes,
     }
 }
@@ -194,11 +213,20 @@ pub struct FrameStore<R> {
     parser: StreamParser,
     /// Decoded frames that are still referenced, by their id.
     frames: HashMap<u64, R>,
+    /// Packet metadata for decoded frames, by their id.
+    meta: HashMap<u64, PacketMeta>,
 }
 
 impl<R> Default for FrameStore<R> {
     fn default() -> Self {
-        Self { parser: StreamParser::default(), frames: HashMap::new() }
+        Self { parser: StreamParser::default(), frames: HashMap::new(), meta: HashMap::new() }
+    }
+}
+
+impl<R> FrameStore<R> {
+    /// Sets the maximum allowed frame area in luma pixels. `0` resets to the default.
+    pub fn set_max_frame_pixels(&mut self, max_pixels: u64) {
+        self.parser.set_max_frame_pixels(max_pixels);
     }
 }
 
@@ -208,11 +236,26 @@ impl<R: Clone> FrameStore<R> {
     pub fn decode<E: From<Error>>(
         &mut self,
         obu: Option<&Obu>,
-        mut decode: impl FnMut(&Arc<CodedFrame>, &[Option<R>]) -> std::result::Result<R, E>,
+        decode: impl FnMut(&Arc<CodedFrame>, &[Option<R>]) -> std::result::Result<R, E>,
     ) -> std::result::Result<Vec<Shown<R>>, E> {
+        self.decode_with_meta(obu, PacketMeta::default(), decode)
+            .map(|shown| shown.into_iter().map(|(frame, _)| frame).collect())
+    }
+
+    /// Like [`FrameStore::decode`], but tracks [`PacketMeta`] per decoded frame.
+    pub fn decode_with_meta<E: From<Error>>(
+        &mut self,
+        obu: Option<&Obu>,
+        meta: PacketMeta,
+        mut decode: impl FnMut(&Arc<CodedFrame>, &[Option<R>]) -> std::result::Result<R, E>,
+    ) -> std::result::Result<Vec<(Shown<R>, PacketMeta)>, E> {
         let part = ParsedPart::new(&mut self.parser, obu)?;
         let part = part.try_map(|frame| Ok::<_, E>(Arc::<CodedFrame>::from(frame)))?;
-        self.apply(part, |frame, refs| decode(&frame, refs))
+        let override_show = matches!(
+            obu.map(|o| o.header.obu_type),
+            Some(ObuType::LeadingSef | ObuType::RegularSef)
+        );
+        self.apply_with_meta(part, meta, override_show, |frame, refs| decode(&frame, refs))
     }
 
     /// Calls `decode` for each frame with its references in the order of
@@ -221,8 +264,24 @@ impl<R: Clone> FrameStore<R> {
     pub fn apply<F, E>(
         &mut self,
         part: ParsedPart<F>,
-        mut decode: impl FnMut(F, &[Option<R>]) -> std::result::Result<R, E>,
+        decode: impl FnMut(F, &[Option<R>]) -> std::result::Result<R, E>,
     ) -> std::result::Result<Vec<Shown<R>>, E>
+    where
+        E: From<Error>,
+        for<'a> &'a F: Into<FrameIds>,
+    {
+        self.apply_with_meta(part, PacketMeta::default(), false, decode)
+            .map(|shown| shown.into_iter().map(|(frame, _)| frame).collect())
+    }
+
+    /// Like [`FrameStore::apply`], but tracks and returns [`PacketMeta`] for each shown frame.
+    pub fn apply_with_meta<F, E>(
+        &mut self,
+        part: ParsedPart<F>,
+        input_meta: PacketMeta,
+        override_show_meta: bool,
+        mut decode: impl FnMut(F, &[Option<R>]) -> std::result::Result<R, E>,
+    ) -> std::result::Result<Vec<(Shown<R>, PacketMeta)>, E>
     where
         E: From<Error>,
         for<'a> &'a F: Into<FrameIds>,
@@ -236,6 +295,7 @@ impl<R: Clone> FrameStore<R> {
                     let refs: Vec<_> = ids.refs.into_iter().map(get).collect();
                     let decoded = decode(frame, &refs)?;
                     self.frames.insert(ids.own, decoded);
+                    self.meta.insert(ids.own, input_meta);
                 }
                 Event::Show(id, grain) => {
                     let frame = self
@@ -243,11 +303,18 @@ impl<R: Clone> FrameStore<R> {
                         .get(&id)
                         .cloned()
                         .ok_or(Error::Invalid("missing shown frame"))?;
-                    shown.push((frame, grain));
+                    let stored = self.meta.get(&id).copied().unwrap_or_default();
+                    let meta = if override_show_meta && input_meta != PacketMeta::default() {
+                        input_meta
+                    } else {
+                        stored
+                    };
+                    shown.push(((frame, grain), meta));
                 }
             }
         }
         self.frames.retain(|id, _| part.referenced.contains(id));
+        self.meta.retain(|id, _| part.referenced.contains(id));
         Ok(shown)
     }
 }
@@ -267,9 +334,26 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    /// Sets the maximum allowed frame area in luma pixels. `0` resets to the default.
+    pub fn set_max_frame_pixels(&mut self, max_pixels: u64) {
+        self.store.set_max_frame_pixels(max_pixels);
+    }
+
     /// Reads one OBU. Returns the frames that can be shown now.
     pub fn decode(&mut self, obu: &Obu) -> Result<Vec<Arc<Frame>>> {
         self.decode_with(obu, &mut |_, _, _| ())
+    }
+
+    /// Like [`Decoder::decode`], but preserves [`PacketMeta`] across reordering.
+    pub fn decode_with_meta(
+        &mut self,
+        obu: &Obu,
+        meta: PacketMeta,
+    ) -> Result<Vec<(Arc<Frame>, PacketMeta)>> {
+        let shown = self.store.decode_with_meta(Some(obu), meta, |frame, refs| {
+            reconstruct(frame, refs, &mut |_, _| ())
+        })?;
+        Ok(shown.into_iter().map(|(frame, meta)| (finished_picture(frame), meta)).collect())
     }
 
     /// Like [`Decoder::decode`], but calls `inspect` after each stage.
@@ -287,6 +371,14 @@ impl Decoder {
     /// The remaining frames at the end of the stream.
     pub fn finish(&mut self) -> Result<Vec<Arc<Frame>>> {
         self.finish_with(&mut |_, _, _| ())
+    }
+
+    /// Like [`Decoder::finish`], but returns [`PacketMeta`] for each remaining frame.
+    pub fn finish_with_meta(&mut self) -> Result<Vec<(Arc<Frame>, PacketMeta)>> {
+        let shown = self.store.decode_with_meta(None, PacketMeta::default(), |frame, refs| {
+            reconstruct(frame, refs, &mut |_, _| ())
+        })?;
+        Ok(shown.into_iter().map(|(frame, meta)| (finished_picture(frame), meta)).collect())
     }
 
     /// Like [`Decoder::finish`], but calls `inspect` after each stage.

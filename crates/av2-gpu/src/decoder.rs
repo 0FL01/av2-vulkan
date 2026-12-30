@@ -7,8 +7,8 @@ use crate::{
     trace::Trace,
     transform::TransformPass,
 };
-use av2_bitstream::{FrameTask, Obu, ObuHeader, StreamParser};
-use av2_decoder::{FrameStore, ParsedPart, Shown, Stage};
+use av2_bitstream::{DEFAULT_MAX_FRAME_PIXELS, FrameTask, Obu, ObuHeader, ObuType, StreamParser};
+use av2_decoder::{FrameStore, PacketMeta, ParsedPart, Shown, Stage};
 use std::{
     collections::VecDeque,
     sync::{
@@ -313,16 +313,19 @@ impl Workshop {
 ///
 /// With `AV2_TRACE` set to a path, writes there at the end when each frame was decoded, and
 /// each slice of refined motion vectors.
+/// A ready-to-display GPU picture paired with its packet metadata.
+type OutputPicture = (Arc<Picture>, PacketMeta);
+
 pub struct Decoder {
     /// `None` at the end of the stream.
-    input: Option<SyncSender<(ObuHeader, Vec<u8>)>>,
-    output: Receiver<Result<Vec<Arc<Picture>>>>,
+    input: Option<SyncSender<(ObuHeader, Vec<u8>, PacketMeta)>>,
+    output: Receiver<Result<Vec<OutputPicture>>>,
     threads: Vec<JoinHandle<()>>,
     times: Arc<Mutex<(FrameTimes, Waits)>>,
 }
 
 /// The pictures that a part of the stream decodes, and those that it shows.
-type OutputPart = (Vec<PendingPicture>, Vec<Shown<PendingPicture>>);
+type OutputPart = (Vec<PendingPicture>, Vec<(Shown<PendingPicture>, PacketMeta)>);
 
 /// Creates all pipelines that most streams need, each on its own thread. The context keeps them.
 /// Compiling them one after another takes some seconds, until the driver has stored the results.
@@ -344,6 +347,10 @@ fn compile_shaders(context: &Arc<Context>) -> Result<()> {
 
 impl Decoder {
     pub fn new(context: &Arc<Context>) -> Result<Self> {
+        Self::with_max_frame_pixels(context, DEFAULT_MAX_FRAME_PIXELS)
+    }
+
+    pub fn with_max_frame_pixels(context: &Arc<Context>, max_frame_pixels: u64) -> Result<Self> {
         // The AV2_* settings are for measurements.
         let in_flight = crate::env_usize("AV2_FRAMES", FRAMES_IN_FLIGHT).max(1);
         compile_shaders(context)?;
@@ -352,8 +359,10 @@ impl Decoder {
             .map(|_| TransformPass::for_residuals(context));
         let uploads = uploads.collect::<Result<_>>()?;
         let mut grain_pass = GrainPass::new(context, in_flight)?;
-        let (input, obus) =
-            sync_channel::<(ObuHeader, Vec<u8>)>(crate::env_usize("AV2_QUEUE", QUEUE_LENGTH));
+        let (input, obus) = sync_channel::<(ObuHeader, Vec<u8>, PacketMeta)>(crate::env_usize(
+            "AV2_QUEUE",
+            QUEUE_LENGTH,
+        ));
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         // Many of them wait for the symbols or motion vectors of earlier frames.
         let frame_threads =
@@ -376,23 +385,29 @@ impl Decoder {
 
         let parse = move || {
             let mut parser = StreamParser::default();
+            parser.set_max_frame_pixels(max_frame_pixels);
             let mut store = FrameStore::<PendingPicture>::default();
             let mut numbers = 0..;
-            let mut read = |obu: Option<&Obu>| -> Result<OutputPart> {
+            let mut read = |obu: Option<&Obu>, meta: PacketMeta| -> Result<OutputPart> {
                 let part = ParsedPart::read(&mut parser, obu)?;
+                let override_show = matches!(
+                    obu.map(|o| o.header.obu_type),
+                    Some(ObuType::LeadingSef | ObuType::RegularSef)
+                );
                 let mut decoded = Vec::new();
-                let shown = store.apply(part, |task: FrameTask, refs| {
-                    let picture = PendingPicture::default();
-                    decoded.push(picture.clone());
-                    let (task, refs) = (Some(task), refs.to_vec());
-                    let number = numbers.next().unwrap_or_default();
-                    sender.0.push(Job { number, task, refs, picture: picture.clone() });
-                    Ok::<_, Error>(picture)
-                })?;
+                let shown =
+                    store.apply_with_meta(part, meta, override_show, |task: FrameTask, refs| {
+                        let picture = PendingPicture::default();
+                        decoded.push(picture.clone());
+                        let (task, refs) = (Some(task), refs.to_vec());
+                        let number = numbers.next().unwrap_or_default();
+                        sender.0.push(Job { number, task, refs, picture: picture.clone() });
+                        Ok::<_, Error>(picture)
+                    })?;
                 Ok((decoded, shown))
             };
-            for (header, payload) in obus {
-                let part = read(Some(&Obu { header, payload: &payload }));
+            for (header, payload, meta) in obus {
+                let part = read(Some(&Obu { header, payload: &payload }), meta);
                 if matches!(&part, Ok((decoded, shown)) if decoded.is_empty() && shown.is_empty()) {
                     continue;
                 }
@@ -401,15 +416,16 @@ impl Decoder {
                 }
             }
             // The other thread ends early only if nobody waits for its output.
-            let _ = parts.send(read(None));
+            let _ = parts.send(read(None, PacketMeta::default()));
         };
         let collect = move || {
-            let mut finish = |(picture, grain): Shown<PendingPicture>| {
+            let mut finish = |((picture, grain), meta): (Shown<PendingPicture>, PacketMeta)| {
                 let picture = picture.result()?;
-                match grain {
-                    Some(grain) => grain_pass.start(&picture, &grain),
-                    None => Ok(picture),
-                }
+                let picture = match grain {
+                    Some(grain) => grain_pass.start(&picture, &grain)?,
+                    None => picture,
+                };
+                Ok::<_, Error>((picture, meta))
             };
             for part in waiting {
                 let shown = part.and_then(|(decoded, shown)| {
@@ -443,8 +459,18 @@ impl Decoder {
     ///
     /// Waits if the decoder is too far behind.
     pub fn decode(&mut self, obu: &Obu) -> Result<Vec<Arc<Picture>>> {
+        self.decode_with_meta(obu, PacketMeta::default())
+            .map(|shown| shown.into_iter().map(|(picture, _)| picture).collect())
+    }
+
+    /// Like [`Decoder::decode`], but preserves [`PacketMeta`] across reordering.
+    pub fn decode_with_meta(
+        &mut self,
+        obu: &Obu,
+        meta: PacketMeta,
+    ) -> Result<Vec<(Arc<Picture>, PacketMeta)>> {
         let input = self.input.as_ref().expect("finish() was not called");
-        if input.send((obu.header, obu.payload.to_vec())).is_err() {
+        if input.send((obu.header, obu.payload.to_vec(), meta)).is_err() {
             for pictures in self.output.try_iter() {
                 pictures?;
             }
@@ -458,7 +484,12 @@ impl Decoder {
     }
 
     /// The remaining pictures at the end of the stream. Waits until the device is done.
-    pub fn finish(mut self) -> Result<Vec<Arc<Picture>>> {
+    pub fn finish(self) -> Result<Vec<Arc<Picture>>> {
+        self.finish_with_meta().map(|shown| shown.into_iter().map(|(picture, _)| picture).collect())
+    }
+
+    /// Like [`Decoder::finish`], but returns [`PacketMeta`] for each remaining picture.
+    pub fn finish_with_meta(mut self) -> Result<Vec<(Arc<Picture>, PacketMeta)>> {
         self.input = None;
         let mut shown = Vec::new();
         for pictures in &self.output {

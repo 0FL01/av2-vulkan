@@ -2,18 +2,19 @@
 //! and the output must match the AVM v1.0.0 hashes in reference.txt.
 
 use av2::{
-    AV2_EAGAIN, AV2_ERROR, AV2_OK, Av2Decoder, Av2Picture, Av2Settings, av2_decoder_close,
-    av2_decoder_open, av2_get_picture, av2_last_error, av2_picture_unref, av2_send_data,
-    av2_version,
+    AV2_EAGAIN, AV2_ERROR, AV2_NOPTS_VALUE, AV2_OK, Av2Decoder, Av2Picture, Av2Settings,
+    av2_decoder_close, av2_decoder_open, av2_default_settings, av2_get_picture, av2_last_error,
+    av2_picture_unref, av2_send_data, av2_send_data_with_pts, av2_version,
 };
-use std::ffi::CStr;
+use std::ffi::{CStr, c_void};
+use std::mem::MaybeUninit;
 use std::path::Path;
 use std::ptr;
 
 const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../av2-decoder/tests/data");
 
 fn open(use_gpu: i32) -> Result<*mut Av2Decoder, String> {
-    let settings = Av2Settings { use_gpu, gpu_name: ptr::null() };
+    let settings = Av2Settings { use_gpu, gpu_name: ptr::null(), max_frame_pixels: 0 };
     let mut dec = ptr::null_mut();
     let r = unsafe { av2_decoder_open(&mut dec, &settings) };
     if r == AV2_OK { Ok(dec) } else { Err(format!("av2_decoder_open failed: {r}")) }
@@ -82,20 +83,26 @@ fn decode(dec: *mut Av2Decoder, data: &[u8], chunk: usize) -> Result<Vec<u8>, St
     Ok(out)
 }
 
+fn empty_picture() -> Av2Picture {
+    Av2Picture {
+        data: [ptr::null_mut(); 3],
+        stride: [0; 3],
+        width: 0,
+        height: 0,
+        coded_width: 0,
+        coded_height: 0,
+        bpc: 0,
+        layout: 0,
+        order_hint: 0,
+        internal: ptr::null_mut(),
+        pts: AV2_NOPTS_VALUE,
+        user_data: ptr::null_mut(),
+    }
+}
+
 fn drain(dec: *mut Av2Decoder, out: &mut Vec<u8>) {
     loop {
-        let mut pic = Av2Picture {
-            data: [ptr::null_mut(); 3],
-            stride: [0; 3],
-            width: 0,
-            height: 0,
-            coded_width: 0,
-            coded_height: 0,
-            bpc: 0,
-            layout: 0,
-            order_hint: 0,
-            internal: ptr::null_mut(),
-        };
+        let mut pic = empty_picture();
         let r = unsafe { av2_get_picture(dec, &mut pic) };
         if r == AV2_EAGAIN {
             break;
@@ -177,28 +184,15 @@ fn errors_are_reported() {
     let r = unsafe { av2_send_data(dec, garbage.as_ptr(), garbage.len()) };
     assert_eq!(r, AV2_ERROR);
     assert!(!err(dec).is_empty());
-    let mut pic = Av2Picture {
-        data: [ptr::null_mut(); 3],
-        stride: [0; 3],
-        width: 0,
-        height: 0,
-        coded_width: 0,
-        coded_height: 0,
-        bpc: 0,
-        layout: 0,
-        order_hint: 0,
-        internal: ptr::null_mut(),
-    };
+    let mut pic = empty_picture();
     assert_eq!(unsafe { av2_get_picture(dec, &mut pic) }, AV2_ERROR);
     unsafe { av2_decoder_close(dec) };
 }
 
 #[test]
 fn uninit_picture_and_invalid_settings_and_single_chunk() {
-    use std::mem::MaybeUninit;
-
     for invalid in [-1, 3] {
-        let settings = Av2Settings { use_gpu: invalid, gpu_name: ptr::null() };
+        let settings = Av2Settings { use_gpu: invalid, gpu_name: ptr::null(), max_frame_pixels: 0 };
         let mut dec = std::ptr::dangling_mut::<Av2Decoder>();
         assert_eq!(unsafe { av2_decoder_open(&mut dec, &settings) }, AV2_ERROR);
         assert!(dec.is_null());
@@ -246,8 +240,296 @@ fn uninit_picture_and_invalid_settings_and_single_chunk() {
 #[cfg(not(feature = "gpu"))]
 #[test]
 fn gpu_only_fails_without_gpu_feature() {
-    let settings = Av2Settings { use_gpu: 2, gpu_name: ptr::null() };
+    let settings = Av2Settings { use_gpu: 2, gpu_name: ptr::null(), max_frame_pixels: 0 };
     let mut dec = std::ptr::dangling_mut::<Av2Decoder>();
     assert_eq!(unsafe { av2_decoder_open(&mut dec, &settings) }, AV2_ERROR);
     assert!(dec.is_null());
+}
+
+#[test]
+fn default_settings_initializes_uninit() {
+    let mut settings = MaybeUninit::<Av2Settings>::uninit();
+    unsafe { av2_default_settings(settings.as_mut_ptr()) };
+    let settings = unsafe { settings.assume_init() };
+    assert_eq!(settings.use_gpu, 1);
+    assert!(settings.gpu_name.is_null());
+    assert_eq!(settings.max_frame_pixels, 0);
+}
+
+#[derive(Default)]
+struct TestBits {
+    bytes: Vec<u8>,
+    used: u32,
+}
+
+impl TestBits {
+    fn flag(&mut self, value: bool) {
+        if self.used == 0 {
+            self.bytes.push(0);
+        }
+        if let Some(last) = self.bytes.last_mut() {
+            *last |= u8::from(value) << (7 - self.used);
+        }
+        self.used = (self.used + 1) % 8;
+    }
+
+    fn f(&mut self, bits: u32, value: u32) {
+        for bit in (0..bits).rev() {
+            self.flag((value >> bit) & 1 != 0);
+        }
+    }
+
+    fn uvlc(&mut self, value: u32) {
+        let bits = (value + 1).ilog2();
+        self.f(bits, 0);
+        self.f(bits + 1, value + 1);
+    }
+
+    fn trailing_bits(&mut self) {
+        self.flag(true);
+        while self.used != 0 {
+            self.flag(false);
+        }
+    }
+}
+
+/// Builds a valid length-delimited SequenceHeader OBU declaring `width x height`
+/// (single picture, monochrome, 8-bit).
+fn make_sequence_header_obu(width: u32, height: u32) -> Vec<u8> {
+    let mut b = TestBits::default();
+    b.uvlc(0); // seq_header_id
+    b.f(5, 0); // profile_idc
+    b.flag(true); // single_picture_header
+    b.f(5, 0); // level_idx
+    b.uvlc(1); // chroma_format_idc = monochrome
+    b.uvlc(1); // bit_depth_idc = 8
+    b.f(4, 15); // frame_width_bits = 16
+    b.f(4, 15); // frame_height_bits = 16
+    b.f(16, width - 1); // max_frame_width
+    b.f(16, height - 1); // max_frame_height
+    b.flag(false); // cropping_window_flag
+    // mlayer/tlayer dependency absent for single=true
+    // sequence_partition_config
+    b.flag(false); // Sb256
+    b.flag(false); // Sb128 -> Sb64
+    // enable_sdp absent (mono)
+    b.flag(false); // enable_ext_partitions
+    b.flag(false); // max_pb_aspect_ratio_log2 present
+    // sequence_segment_config
+    b.flag(false); // enable_ext_seg
+    b.flag(false); // segmentation present
+    // sequence_intra_config
+    b.flag(false); // enable_dip
+    b.flag(false); // enable_intra_edge_filter
+    b.flag(false); // enable_mrls
+    b.flag(false); // enable_cfl_intra
+    // cfl_ds_filter_index absent (mono)
+    b.flag(false); // enable_mhccp
+    b.flag(false); // enable_ibp
+    // sequence_inter_config
+    b.flag(false); // enable_refmvbank
+    b.flag(true); // drl_reorder = Disabled
+    b.flag(false); // max_bvp_drl_bits (ns(3) -> 0: 1 bit)
+    b.flag(false); // allow_frame_max_bvp_drl_bits
+    b.flag(false); // enable_bawp
+    // sequence_transform_quant_entropy_config
+    b.flag(false); // enable_fsc
+    b.flag(false); // enable_idtx_intra
+    b.flag(false); // enable_intra_ist
+    b.flag(false); // enable_inter_ist
+    // enable_chroma_dctonly absent (mono)
+    b.flag(false); // reduced_tx_part_set
+    // enable_cctx absent (mono)
+    b.flag(false); // enable_tcq
+    b.flag(false); // enable_parity_hiding
+    // separate_uv_delta_q absent (mono)
+    b.flag(true); // equal_ac_dc_q
+    // sequence_filter_config
+    b.flag(false); // disable_loopfilters_across_tiles
+    b.flag(false); // enable_cdef
+    b.flag(false); // enable_gdf
+    b.flag(false); // enable_restoration
+    b.flag(false); // enable_ccso
+    b.f(2, 0); // df_par_bits
+    // sequence_tile_config
+    b.flag(false); // tile_info present
+    b.flag(false); // film_grain_params_present
+    b.flag(false); // extension_data
+    b.trailing_bits();
+
+    let mut obu = Vec::with_capacity(1 + b.bytes.len());
+    obu.push(0x04); // extension=0, obu_type=SequenceHeader(1), tlayer_id=0
+    obu.extend_from_slice(&b.bytes);
+    let mut len = obu.len();
+    let mut out = Vec::new();
+    while len >= 0x80 {
+        out.push((len as u8) | 0x80);
+        len >>= 7;
+    }
+    out.push(len as u8);
+    out.extend_from_slice(&obu);
+    out
+}
+
+#[test]
+fn oversized_header_is_rejected() {
+    let mut settings = Av2Settings { use_gpu: 0, gpu_name: ptr::null(), max_frame_pixels: 0 };
+    let dec = {
+        let mut ptr_dec = ptr::null_mut();
+        assert_eq!(unsafe { av2_decoder_open(&mut ptr_dec, &settings) }, AV2_OK);
+        ptr_dec
+    };
+    let huge = make_sequence_header_obu(65536, 65536);
+    assert_eq!(unsafe { av2_send_data(dec, huge.as_ptr(), huge.len()) }, AV2_ERROR);
+    assert!(err(dec).contains("frame size exceeds limit"), "got: {}", err(dec));
+    unsafe { av2_decoder_close(dec) };
+
+    // A small custom cap also rejects a normal reference stream.
+    settings.max_frame_pixels = 64 * 64;
+    let dec = {
+        let mut ptr_dec = ptr::null_mut();
+        assert_eq!(unsafe { av2_decoder_open(&mut ptr_dec, &settings) }, AV2_OK);
+        ptr_dec
+    };
+    let (name, _) = reference(".").into_iter().next().unwrap();
+    let data = std::fs::read(Path::new(DATA).join(format!("{name}.obu"))).unwrap();
+    assert_eq!(unsafe { av2_send_data(dec, data.as_ptr(), data.len()) }, AV2_ERROR);
+    assert!(err(dec).contains("frame size exceeds limit"), "got: {}", err(dec));
+    unsafe { av2_decoder_close(dec) };
+}
+
+fn leb128_bytes(mut value: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+    out
+}
+
+fn check_pts_reordering(use_gpu: i32) {
+    let entries = reference("inter");
+    let (name, _) = entries
+        .iter()
+        .find(|(n, _)| n.contains("bframe") || n.contains("reorder"))
+        .unwrap_or(&entries[0]);
+    let data = std::fs::read(Path::new(DATA).join("inter").join(format!("{name}.obu"))).unwrap();
+
+    // Split the annex-B stream into individual length-delimited OBUs.
+    let mut packets = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let mut len = 0usize;
+        let mut shift = 0;
+        let mut used = 0;
+        loop {
+            let byte = data[pos + used];
+            used += 1;
+            len |= usize::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+        let end = pos + used + len;
+        packets.push(data[pos..end].to_vec());
+        pos = end;
+    }
+
+    let dec = open(use_gpu).unwrap();
+    let mut got = Vec::new();
+    let mut expected_by_pts = std::collections::HashMap::new();
+    let mut pts = 1000i64;
+    for packet in packets {
+        let user_tag = (pts as usize) ^ 0x5a5a;
+        expected_by_pts.insert(pts, user_tag);
+        // Feed in two pieces to test mark tracking across split packets.
+        let split = packet.len() / 2;
+        if split > 0 {
+            let r = unsafe {
+                av2_send_data_with_pts(
+                    dec,
+                    packet[..split].as_ptr(),
+                    split,
+                    pts,
+                    user_tag as *mut c_void,
+                )
+            };
+            assert_eq!(r, AV2_OK, "send part 1: {}", err(dec));
+        }
+        let rest = &packet[split..];
+        let r = unsafe {
+            av2_send_data_with_pts(dec, rest.as_ptr(), rest.len(), pts, user_tag as *mut c_void)
+        };
+        assert_eq!(r, AV2_OK, "send part 2: {}", err(dec));
+        pts += 100;
+        loop {
+            let mut pic = empty_picture();
+            let r = unsafe { av2_get_picture(dec, &mut pic) };
+            if r == AV2_EAGAIN {
+                break;
+            }
+            assert_eq!(r, AV2_OK, "get: {}", err(dec));
+            got.push((pic.pts, pic.user_data as usize, pic.order_hint));
+            unsafe { av2_picture_unref(&mut pic) };
+        }
+    }
+    assert_eq!(unsafe { av2_send_data(dec, ptr::null(), 0) }, AV2_OK);
+    loop {
+        let mut pic = empty_picture();
+        let r = unsafe { av2_get_picture(dec, &mut pic) };
+        if r == AV2_EAGAIN {
+            break;
+        }
+        assert_eq!(r, AV2_OK, "flush get: {}", err(dec));
+        got.push((pic.pts, pic.user_data as usize, pic.order_hint));
+        unsafe { av2_picture_unref(&mut pic) };
+    }
+    unsafe { av2_decoder_close(dec) };
+
+    assert!(!got.is_empty(), "expected decoded pictures for {name}");
+    for (p, tag, _oh) in &got {
+        assert_ne!(*p, AV2_NOPTS_VALUE);
+        assert_eq!(expected_by_pts.get(p), Some(tag), "pts/user_data mismatch for {name}");
+    }
+}
+
+#[test]
+fn pts_and_user_data_survive_reordering() {
+    check_pts_reordering(0);
+    if open(2).is_ok() {
+        check_pts_reordering(2);
+    }
+}
+
+#[test]
+fn malformed_streams_never_crash_ffi() {
+    let mut settings =
+        Av2Settings { use_gpu: 0, gpu_name: ptr::null(), max_frame_pixels: 256 * 256 };
+    let inputs: Vec<Vec<u8>> = vec![
+        vec![],
+        vec![0xff; 16],
+        vec![0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01],
+        {
+            let mut v = leb128_bytes(4);
+            v.extend_from_slice(&[0x04, 0xde, 0xad, 0xbe]);
+            v
+        },
+        make_sequence_header_obu(512, 512),
+    ];
+    for input in inputs {
+        let mut dec = ptr::null_mut();
+        settings.use_gpu = 0;
+        assert_eq!(unsafe { av2_decoder_open(&mut dec, &settings) }, AV2_OK);
+        if !input.is_empty() {
+            let _ = unsafe { av2_send_data(dec, input.as_ptr(), input.len()) };
+        }
+        let _ = unsafe { av2_send_data(dec, ptr::null(), 0) };
+        let mut pic = empty_picture();
+        while unsafe { av2_get_picture(dec, &mut pic) } == AV2_OK {
+            unsafe { av2_picture_unref(&mut pic) };
+        }
+        unsafe { av2_decoder_close(dec) };
+    }
 }

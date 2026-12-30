@@ -9,6 +9,7 @@ members = [
     "crates/av2-gpu",
     "crates/av2-player",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

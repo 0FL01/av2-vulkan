@@ -39,6 +39,9 @@ enum {
     AV2_ERROR = -1, /* every function: see av2_last_error() */
 };
 
+/* Sentinel timestamp value meaning "no timestamp provided". */
+#define AV2_NOPTS_VALUE INT64_MIN
+
 /* A decoded picture. Samples are 16-bit, one per array element of data[], even
  * for 8-bit streams (the value then fits in a byte). data[p] points into
  * read-only memory owned by the decoder until av2_picture_unref(); callers must
@@ -50,17 +53,23 @@ typedef struct Av2Picture {
     int coded_width, coded_height; /* coded luma size; the planes are this large */
     int bpc;                    /* bits per sample: 8 or 10 */
     int layout;                 /* AV2_PIXEL_LAYOUT_* */
-    uint64_t order_hint;        /* reserved, currently 0 */
+    uint64_t order_hint;        /* frame order hint (sign-extended from i32) */
     void *internal;             /* owned by the library */
+    int64_t pts;                /* presentation timestamp, or AV2_NOPTS_VALUE */
+    void *user_data;            /* opaque pointer passed to av2_send_data_with_pts() */
 } Av2Picture;
 
-/* Settings for av2_decoder_open(). Pass NULL for the defaults. */
+/* Settings for av2_decoder_open(). Pass NULL or initialize with av2_default_settings(). */
 typedef struct Av2Settings {
     int use_gpu;                /* 0: CPU. 1 (default): GPU when a Vulkan 1.3 device
                                    is available, else CPU. 2: GPU only. */
     const char *gpu_name;       /* only use a GPU whose name contains this string;
                                    NULL accepts any device (like AV2_GPU) */
+    uint64_t max_frame_pixels;  /* maximum allowed luma pixels; 0 uses default */
 } Av2Settings;
+
+/* Initializes *settings to default values. */
+void av2_default_settings(Av2Settings *settings);
 
 /* Opens a decoder. Returns AV2_OK and stores it in *out, or AV2_ERROR. */
 int av2_decoder_open(Av2Decoder **out, const Av2Settings *settings);
@@ -68,6 +77,11 @@ int av2_decoder_open(Av2Decoder **out, const Av2Settings *settings);
 /* Feeds stream bytes. data NULL or size 0 flushes (end of stream).
  * Returns AV2_OK or AV2_ERROR. */
 int av2_send_data(Av2Decoder *dec, const uint8_t *data, size_t size);
+
+/* Feeds stream bytes with a presentation timestamp and opaque user_data that
+ * are returned on the corresponding Av2Picture after reordering. */
+int av2_send_data_with_pts(Av2Decoder *dec, const uint8_t *data, size_t size,
+                           int64_t pts, void *user_data);
 
 /* Takes the next picture in output order into *out. Returns AV2_OK, AV2_EAGAIN
  * when more input is needed, or AV2_ERROR. */

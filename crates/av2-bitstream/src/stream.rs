@@ -249,8 +249,10 @@ fn ref_symbols(cx: TileContext, parsed: &ParsedFrame, mut ends: Vec<Cdfs>) -> Re
     RefSymbols { cdfs, segment_ids, ccso_blocks: Arc::new(parsed.ccso_blocks.clone()) }
 }
 
+/// Default maximum allowed frame area in luma pixels (16384 x 9216).
+pub const DEFAULT_MAX_FRAME_PIXELS: u64 = 16384 * 9216;
+
 /// Decodes the headers and symbols of a stream.
-#[derive(Default)]
 pub struct StreamParser {
     sequence: Option<Arc<SequenceHeader>>,
     current: Option<PendingFrame>,
@@ -268,9 +270,42 @@ pub struct StreamParser {
     open_loop_hint: i32,
     grain_models: GrainModels,
     multi_frame_headers: MultiFrameHeaders,
+    max_frame_pixels: u64,
+}
+
+impl Default for StreamParser {
+    fn default() -> Self {
+        Self {
+            sequence: None,
+            current: None,
+            refs: RefSlots::default(),
+            pool: FramePool::default(),
+            next_id: 0,
+            hidden: Vec::new(),
+            first_in_unit: false,
+            open_loop: None,
+            open_loop_hint: 0,
+            grain_models: GrainModels::default(),
+            multi_frame_headers: MultiFrameHeaders::default(),
+            max_frame_pixels: DEFAULT_MAX_FRAME_PIXELS,
+        }
+    }
 }
 
 impl StreamParser {
+    /// Sets the maximum allowed frame area in luma pixels. `0` resets to
+    /// [`DEFAULT_MAX_FRAME_PIXELS`].
+    pub fn set_max_frame_pixels(&mut self, max_pixels: u64) {
+        self.max_frame_pixels = if max_pixels == 0 { DEFAULT_MAX_FRAME_PIXELS } else { max_pixels };
+    }
+
+    fn check_size(&self, width: u32, height: u32) -> Result<()> {
+        if u64::from(width) * u64::from(height) > self.max_frame_pixels {
+            return Err(Error::Invalid("frame size exceeds limit"));
+        }
+        Ok(())
+    }
+
     /// The reference slots. Frames that are in none of them can be dropped.
     pub fn refs(&self) -> &RefSlots {
         &self.refs
@@ -291,7 +326,11 @@ impl StreamParser {
         let mut events = Vec::new();
         match obu.header.obu_type {
             TemporalDelimiter => self.first_in_unit = true,
-            SequenceHeader => self.sequence = Some(Arc::new(crate::SequenceHeader::parse(obu)?)),
+            SequenceHeader => {
+                let seq = crate::SequenceHeader::parse(obu)?;
+                self.check_size(seq.max_frame_width, seq.max_frame_height)?;
+                self.sequence = Some(Arc::new(seq));
+            }
             FilmGrain => self.grain_models.update(obu.payload)?,
             QuantizationMatrix => {
                 return Err(Error::Unsupported("user defined quantizer matrices"));
@@ -304,7 +343,7 @@ impl StreamParser {
                 let seq = self.sequence()?;
                 let r = &mut BitReader::new(obu.payload);
                 let header = Arc::new(FrameHeader::parse(r, &self.context(&seq, obu))?);
-                self.add_frame(obu, &seq, header);
+                self.add_frame(obu, &seq, header)?;
                 if let (BridgeFrame, Some(pending)) = (t, &mut self.current) {
                     pending.task.tiles.push((Vec::new(), false));
                 }
@@ -414,7 +453,7 @@ impl StreamParser {
         #[cfg(test)]
         tests::write_header_again(obu, &seq, &group);
         if let Some(header) = group.header {
-            self.add_frame(obu, &seq, header);
+            self.add_frame(obu, &seq, header)?;
         }
         let pending = self.current.as_mut().ok_or(Error::Invalid("missing frame header"))?;
         let tiles = &mut pending.task.tiles;
@@ -456,7 +495,13 @@ impl StreamParser {
     }
 
     /// Handles a new frame header.
-    fn add_frame(&mut self, obu: &Obu, seq: &Arc<SequenceHeader>, header: Arc<FrameHeader>) {
+    fn add_frame(
+        &mut self,
+        obu: &Obu,
+        seq: &Arc<SequenceHeader>,
+        header: Arc<FrameHeader>,
+    ) -> Result<()> {
+        self.check_size(header.width, header.height)?;
         let layer = usize::from(obu.header.mlayer_id);
         let shown = header.immediate_output || header.implicit_output;
         match (obu.header.obu_type, &mut self.open_loop) {
@@ -490,6 +535,7 @@ impl StreamParser {
         };
         let (tlayer_id, mlayer_id) = (obu.header.tlayer_id, obu.header.mlayer_id);
         self.current = Some(PendingFrame { task, tlayer_id, mlayer_id });
+        Ok(())
     }
 
     /// The reference frame update process of section 7.23 and the output of the frame.

@@ -29,7 +29,7 @@
 //! ```
 
 use av2_bitstream::{ChromaFormat, Error as StreamError, Obu, leb128};
-use av2_decoder::{Decoder as CpuDecoder, Frame};
+use av2_decoder::{Decoder as CpuDecoder, Frame, PacketMeta};
 use std::{
     any::Any,
     collections::VecDeque,
@@ -56,6 +56,9 @@ pub const AV2_EAGAIN: c_int = 1;
 /// Return code of every function: an error, see [`av2_last_error`].
 pub const AV2_ERROR: c_int = -1;
 
+/// Sentinel timestamp value meaning "no timestamp provided".
+pub const AV2_NOPTS_VALUE: i64 = PacketMeta::NOPTS;
+
 /// A decoded picture. Samples are 16-bit, one per array element of `data`,
 /// even for 8-bit streams (the value then fits in a byte). `data[p]` points
 /// into read-only memory owned by the decoder until [`av2_picture_unref`];
@@ -77,13 +80,17 @@ pub struct Av2Picture {
     pub bpc: c_int,
     /// One of `AV2_PIXEL_LAYOUT_*`.
     pub layout: c_int,
-    /// Reserved, currently 0.
+    /// Frame order hint (sign-extended from `i32`).
     pub order_hint: u64,
     /// Owned by the library.
     pub internal: *mut c_void,
+    /// Presentation timestamp, or [`AV2_NOPTS_VALUE`].
+    pub pts: i64,
+    /// Opaque pointer passed to [`av2_send_data_with_pts`].
+    pub user_data: *mut c_void,
 }
 
-/// Settings for [`av2_decoder_open`]. Pass NULL for the defaults.
+/// Settings for [`av2_decoder_open`]. Pass NULL or initialize with [`av2_default_settings`].
 #[repr(C)]
 pub struct Av2Settings {
     /// 0: decode on the CPU. 1 (default): on the GPU when a Vulkan 1.3 device is
@@ -92,14 +99,18 @@ pub struct Av2Settings {
     /// Only use a GPU whose name contains this string. NULL accepts any device
     /// (equivalent to the `AV2_GPU` environment variable).
     pub gpu_name: *const c_char,
+    /// Maximum allowed luma pixels per frame; `0` uses the default limit.
+    pub max_frame_pixels: u64,
 }
 
 /// The decoder. Opaque to C callers.
 pub struct Av2Decoder {
     /// Stream bytes that do not yet form a whole OBU.
     pending: Vec<u8>,
+    /// End offsets within `pending` paired with their packet metadata.
+    marks: VecDeque<(usize, PacketMeta)>,
     /// Pictures that can be shown now, in output order.
-    ready: VecDeque<Arc<Frame>>,
+    ready: VecDeque<(Arc<Frame>, PacketMeta)>,
     backend: Backend,
     error: Option<CString>,
     /// The decoder is not thread-safe.
@@ -112,42 +123,53 @@ enum Backend {
     Gpu {
         context: Arc<Context>,
         decoder: Option<Box<GpuDecoder>>,
+        max_frame_pixels: u64,
     },
 }
 
 impl Backend {
-    fn decode(&mut self, obu: &Obu, ready: &mut VecDeque<Arc<Frame>>) -> Result<(), String> {
+    fn decode(
+        &mut self,
+        obu: &Obu,
+        meta: PacketMeta,
+        ready: &mut VecDeque<(Arc<Frame>, PacketMeta)>,
+    ) -> Result<(), String> {
         match self {
             Backend::Cpu(decoder) => {
-                ready.extend(decoder.decode(obu).map_err(|e| e.to_string())?);
+                ready.extend(decoder.decode_with_meta(obu, meta).map_err(|e| e.to_string())?);
             }
             #[cfg(feature = "gpu")]
-            Backend::Gpu { context, decoder: slot } => {
+            Backend::Gpu { context, decoder: slot, max_frame_pixels } => {
                 let decoder = match slot {
                     Some(decoder) => decoder,
                     None => {
-                        let new = GpuDecoder::new(context).map_err(|e| e.to_string())?;
+                        let new = GpuDecoder::with_max_frame_pixels(context, *max_frame_pixels)
+                            .map_err(|e| e.to_string())?;
                         slot.insert(Box::new(new))
                     }
                 };
-                for picture in decoder.decode(obu).map_err(|e| e.to_string())? {
-                    ready.push_back(Arc::new(host_frame(&picture)?));
+                for (picture, out_meta) in
+                    decoder.decode_with_meta(obu, meta).map_err(|e| e.to_string())?
+                {
+                    ready.push_back((Arc::new(host_frame(&picture)?), out_meta));
                 }
             }
         }
         Ok(())
     }
 
-    fn flush(&mut self, ready: &mut VecDeque<Arc<Frame>>) -> Result<(), String> {
+    fn flush(&mut self, ready: &mut VecDeque<(Arc<Frame>, PacketMeta)>) -> Result<(), String> {
         match self {
             Backend::Cpu(decoder) => {
-                ready.extend(decoder.finish().map_err(|e| e.to_string())?);
+                ready.extend(decoder.finish_with_meta().map_err(|e| e.to_string())?);
             }
             #[cfg(feature = "gpu")]
             Backend::Gpu { decoder: slot, .. } => {
                 if let Some(decoder) = slot.take() {
-                    for picture in decoder.finish().map_err(|e| e.to_string())? {
-                        ready.push_back(Arc::new(host_frame(&picture)?));
+                    for (picture, out_meta) in
+                        decoder.finish_with_meta().map_err(|e| e.to_string())?
+                    {
+                        ready.push_back((Arc::new(host_frame(&picture)?), out_meta));
                     }
                 }
             }
@@ -164,22 +186,35 @@ fn host_frame(picture: &av2_gpu::Picture) -> Result<Frame, String> {
         height: picture.height,
         bit_depth: picture.bit_depth,
         chroma_format: picture.chroma_format,
+        order_hint: picture.order_hint,
         planes: picture.read().map_err(|e| e.to_string())?,
     })
 }
 
-fn open_backend(use_gpu: c_int, _gpu_name: Option<String>) -> Result<Backend, String> {
+fn open_backend(
+    use_gpu: c_int,
+    _gpu_name: Option<String>,
+    max_frame_pixels: u64,
+) -> Result<Backend, String> {
     match use_gpu {
-        0 => return Ok(Backend::Cpu(Box::default())),
+        0 => {
+            let mut cpu = Box::<CpuDecoder>::default();
+            cpu.set_max_frame_pixels(max_frame_pixels);
+            return Ok(Backend::Cpu(cpu));
+        }
         1 | 2 => {}
         _ => return Err("invalid use_gpu setting".into()),
     }
     #[cfg(feature = "gpu")]
     {
         match Context::with_device_filter(_gpu_name) {
-            Ok(context) => match GpuDecoder::new(&context) {
+            Ok(context) => match GpuDecoder::with_max_frame_pixels(&context, max_frame_pixels) {
                 Ok(decoder) => {
-                    return Ok(Backend::Gpu { context, decoder: Some(Box::new(decoder)) });
+                    return Ok(Backend::Gpu {
+                        context,
+                        decoder: Some(Box::new(decoder)),
+                        max_frame_pixels,
+                    });
                 }
                 Err(e) if use_gpu == 2 => return Err(e.to_string()),
                 Err(_) => {}
@@ -192,7 +227,9 @@ fn open_backend(use_gpu: c_int, _gpu_name: Option<String>) -> Result<Backend, St
     if use_gpu == 2 {
         return Err("GPU support is not enabled".into());
     }
-    Ok(Backend::Cpu(Box::default()))
+    let mut cpu = Box::<CpuDecoder>::default();
+    cpu.set_max_frame_pixels(max_frame_pixels);
+    Ok(Backend::Cpu(cpu))
 }
 
 fn set_error(decoder: &mut Av2Decoder, message: String) {
@@ -208,6 +245,25 @@ fn panic_message(payload: Box<dyn Any + Send>) -> String {
     } else {
         "internal panic".to_string()
     }
+}
+
+/// Initializes `*settings` to default values.
+///
+/// # Safety
+/// If not NULL, `settings` must be valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn av2_default_settings(settings: *mut Av2Settings) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !settings.is_null() {
+            unsafe {
+                settings.write(Av2Settings {
+                    use_gpu: 1,
+                    gpu_name: ptr::null(),
+                    max_frame_pixels: 0,
+                });
+            }
+        }
+    }));
 }
 
 /// Opens a decoder. `settings` may be NULL for the defaults. Returns [`AV2_OK`]
@@ -226,8 +282,8 @@ pub unsafe extern "C" fn av2_decoder_open(
     }
     unsafe { *out = ptr::null_mut() };
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let (use_gpu, gpu_name) = if settings.is_null() {
-            (1, None)
+        let (use_gpu, gpu_name, max_frame_pixels) = if settings.is_null() {
+            (1, None, 0)
         } else {
             let settings = unsafe { &*settings };
             let name = if settings.gpu_name.is_null() {
@@ -235,14 +291,15 @@ pub unsafe extern "C" fn av2_decoder_open(
             } else {
                 Some(unsafe { CStr::from_ptr(settings.gpu_name) }.to_string_lossy().into_owned())
             };
-            (settings.use_gpu, name)
+            (settings.use_gpu, name, settings.max_frame_pixels)
         };
-        let backend = match open_backend(use_gpu, gpu_name) {
+        let backend = match open_backend(use_gpu, gpu_name, max_frame_pixels) {
             Ok(backend) => backend,
             Err(_) => return AV2_ERROR,
         };
         let decoder = Av2Decoder {
             pending: Vec::new(),
+            marks: VecDeque::new(),
             ready: VecDeque::new(),
             backend,
             error: None,
@@ -273,6 +330,24 @@ pub unsafe extern "C" fn av2_send_data(
     data: *const u8,
     size: usize,
 ) -> c_int {
+    unsafe { av2_send_data_with_pts(dec, data, size, AV2_NOPTS_VALUE, ptr::null_mut()) }
+}
+
+/// Feeds stream bytes with a presentation timestamp and opaque `user_data`
+/// pointer that are delivered on the corresponding [`Av2Picture`] after
+/// reordering. `data` NULL or `size` 0 flushes the decoder.
+///
+/// # Safety
+/// `dec` must come from [`av2_decoder_open`], and `data` must be readable for
+/// `size` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn av2_send_data_with_pts(
+    dec: *mut Av2Decoder,
+    data: *const u8,
+    size: usize,
+    pts: i64,
+    user_data: *mut c_void,
+) -> c_int {
     if dec.is_null() {
         return AV2_ERROR;
     }
@@ -281,6 +356,7 @@ pub unsafe extern "C" fn av2_send_data(
         decoder.error = None;
         if data.is_null() || size == 0 {
             decoder.pending.clear();
+            decoder.marks.clear();
             return match decoder.backend.flush(&mut decoder.ready) {
                 Ok(()) => AV2_OK,
                 Err(e) => {
@@ -294,6 +370,8 @@ pub unsafe extern "C" fn av2_send_data(
             return AV2_ERROR;
         }
         decoder.pending.extend_from_slice(unsafe { std::slice::from_raw_parts(data, size) });
+        let meta = PacketMeta { pts, user_data: user_data as usize };
+        decoder.marks.push_back((decoder.pending.len(), meta));
         let mut offset = 0usize;
         let mut err = None;
         loop {
@@ -303,6 +381,7 @@ pub unsafe extern "C" fn av2_send_data(
                 Err(StreamError::UnexpectedEnd) => break,
                 Err(e) => {
                     decoder.pending.clear();
+                    decoder.marks.clear();
                     offset = 0;
                     err = Some(e.to_string());
                     break;
@@ -310,12 +389,14 @@ pub unsafe extern "C" fn av2_send_data(
             };
             let Ok(len) = usize::try_from(len) else {
                 decoder.pending.clear();
+                decoder.marks.clear();
                 offset = 0;
                 err = Some("OBU size overflow".into());
                 break;
             };
             let Some(end) = offset.checked_add(used).and_then(|v| v.checked_add(len)) else {
                 decoder.pending.clear();
+                decoder.marks.clear();
                 offset = 0;
                 err = Some("OBU size overflow".into());
                 break;
@@ -323,6 +404,10 @@ pub unsafe extern "C" fn av2_send_data(
             if decoder.pending.len() < end {
                 break;
             }
+            while decoder.marks.front().is_some_and(|&(mark_end, _)| mark_end <= offset) {
+                decoder.marks.pop_front();
+            }
+            let obu_meta = decoder.marks.front().map(|&(_, m)| m).unwrap_or_default();
             let obu = match Obu::parse(&decoder.pending[offset + used..end]) {
                 Ok(obu) => obu,
                 Err(e) => {
@@ -332,13 +417,21 @@ pub unsafe extern "C" fn av2_send_data(
                 }
             };
             offset = end;
-            if let Err(e) = decoder.backend.decode(&obu, &mut decoder.ready) {
+            if let Err(e) = decoder.backend.decode(&obu, obu_meta, &mut decoder.ready) {
                 err = Some(e);
                 break;
             }
         }
         if offset > 0 {
             decoder.pending.drain(..offset);
+            decoder.marks.retain_mut(|(mark_end, _)| {
+                if *mark_end <= offset {
+                    false
+                } else {
+                    *mark_end -= offset;
+                    true
+                }
+            });
         }
         if let Some(e) = err {
             set_error(decoder, e);
@@ -371,9 +464,12 @@ pub unsafe extern "C" fn av2_get_picture(dec: *mut Av2Decoder, out: *mut Av2Pict
     let result = catch_unwind(AssertUnwindSafe(|| {
         let decoder = unsafe { &mut *dec };
         match decoder.ready.pop_front() {
-            Some(frame) => {
-                let pic =
-                    fill_picture(&frame, Box::into_raw(Box::new(frame.clone())) as *mut c_void);
+            Some((frame, meta)) => {
+                let pic = fill_picture(
+                    &frame,
+                    meta,
+                    Box::into_raw(Box::new(frame.clone())) as *mut c_void,
+                );
                 unsafe { out.write(pic) };
                 AV2_OK
             }
@@ -396,7 +492,7 @@ pub unsafe extern "C" fn av2_get_picture(dec: *mut Av2Decoder, out: *mut Av2Pict
     }
 }
 
-fn fill_picture(frame: &Frame, internal: *mut c_void) -> Av2Picture {
+fn fill_picture(frame: &Frame, meta: PacketMeta, internal: *mut c_void) -> Av2Picture {
     let mut data = [ptr::null_mut(); 3];
     let mut stride = [0; 3];
     for (i, plane) in frame.planes.iter().enumerate() {
@@ -419,8 +515,10 @@ fn fill_picture(frame: &Frame, internal: *mut c_void) -> Av2Picture {
         coded_height: luma.map_or(0, |p| p.height as c_int),
         bpc: frame.bit_depth as c_int,
         layout,
-        order_hint: 0,
+        order_hint: frame.order_hint as u64,
         internal,
+        pts: meta.pts,
+        user_data: meta.user_data as *mut c_void,
     }
 }
 

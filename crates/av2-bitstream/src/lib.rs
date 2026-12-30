@@ -41,7 +41,7 @@ pub use obu::{GLOBAL_XLAYER_ID, Obu, ObuHeader, ObuIter, ObuType};
 pub use sequence::{
     ChromaFormat, DrlReorder, OpflRefine, SegmentationParams, SequenceHeader, SuperblockSize,
 };
-pub use stream::{CodedFrame, Event, FrameIds, FrameTask, StreamParser};
+pub use stream::{CodedFrame, DEFAULT_MAX_FRAME_PIXELS, Event, FrameIds, FrameTask, StreamParser};
 pub use symbol::Symbols;
 pub use tile::TileInfo;
 pub use tile_data::{uv_mode_index_of, y_mode_index_of};

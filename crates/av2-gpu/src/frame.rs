@@ -73,6 +73,7 @@ pub struct Picture {
     pub height: u32,
     pub bit_depth: u8,
     pub chroma_format: ChromaFormat,
+    pub order_hint: i32,
 }
 
 impl Picture {
@@ -81,6 +82,27 @@ impl Picture {
         let Self { context, layouts, .. } = self;
         let progress = Progress::complete(ready);
         Self { context: context.clone(), samples, layouts: layouts.clone(), progress, ..*self }
+    }
+
+    /// The backing Vulkan buffer holding all planes as 16-bit samples.
+    pub fn raw_buffer(&self) -> ash::vk::Buffer {
+        self.samples.raw
+    }
+
+    /// Returns `(strides, offsets)` for planes 0..3 in 16-bit sample units.
+    pub fn plane_strides_and_offsets(&self) -> ([i32; 3], [i32; 3]) {
+        let mut strides = [0i32; 3];
+        let mut offsets = [0i32; 3];
+        for (i, layout) in self.layouts.iter().take(3).enumerate() {
+            strides[i] = layout.stride as i32;
+            offsets[i] = layout.offset as i32;
+        }
+        (strides, offsets)
+    }
+
+    /// Waits on the host until the GPU has finished writing this picture.
+    pub fn wait_ready(&self) -> Result<()> {
+        self.context.wait(self.progress.end()?)
     }
 
     /// Copies the samples to the host.
@@ -787,6 +809,7 @@ impl Slot {
             height: header.height,
             bit_depth: seq.bit_depth,
             chroma_format: seq.chroma_format,
+            order_hint: header.order_hint,
         });
         pictures.push(picture.clone());
         announce(&picture);
