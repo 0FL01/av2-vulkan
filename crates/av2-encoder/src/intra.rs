@@ -547,6 +547,7 @@ pub fn inter_chooser_me(
             );
         }
     }
+    let tx_select = header.tx_mode_select;
     for tree in &trees {
         emit_inter_node(
             &mut out,
@@ -557,6 +558,7 @@ pub fn inter_chooser_me(
             mi_rows,
             bit_depth,
             segmentation,
+            tx_select,
             mv_precision,
             smooth,
         );
@@ -1090,7 +1092,10 @@ fn finish_inter_leaf(
                 head += rm.seg_bits(0, 0);
             }
             let skip_rd = rm.rd(skip_err, head + rm.skip_bits(0, true));
-            let mut res_bits = head + rm.skip_bits(0, false) + rm.tx_part_bits(bsize, None, true);
+            // With tx_mode_select off the parser reads no tx-partition symbol here.
+            let tx_bits =
+                if header.tx_mode_select { rm.tx_part_bits(bsize, None, true) } else { 0.0 };
+            let mut res_bits = head + rm.skip_bits(0, false) + tx_bits;
             res_bits += rm.coef_bits(0, y_tx, &ly, true, false, true)
                 + rm.coef_bits(1, uv_tx, &lu, true, false, true)
                 + rm.coef_bits(2, uv_tx, &lv, true, false, true);
@@ -1188,6 +1193,7 @@ fn emit_inter_node(
     mi_rows: usize,
     bit_depth: u32,
     segmentation: bool,
+    tx_select: bool,
     mv_precision: u8,
     smooth: bool,
 ) {
@@ -1205,6 +1211,7 @@ fn emit_inter_node(
                     mi_rows,
                     bit_depth,
                     segmentation,
+                    tx_select,
                     mv_precision,
                     smooth,
                 );
@@ -1224,6 +1231,7 @@ fn emit_inter_node(
                     mi_rows,
                     bit_depth,
                     segmentation,
+                    tx_select,
                     mv_precision,
                     smooth,
                 );
@@ -1247,6 +1255,7 @@ fn emit_inter_node(
                         mi_rows,
                         bit_depth,
                         segmentation,
+                        tx_select,
                         mv_precision,
                         smooth,
                     );
@@ -1358,7 +1367,11 @@ fn emit_inter_node(
             }
             return;
         }
-        out.sym(0); // tx_do_partition: no
+        // With tx_mode_select off in the header (high qindex) the parser reads no
+        // tx-partition symbol for a non-lossless block: the max transform is implied.
+        if tx_select {
+            out.sym(0); // tx_do_partition: no
+        }
         tx_answers(out, 0, tx_size(w, h), &sb.ly, bit_depth, true, false);
         tx_answers(out, 1, tx_size(w / 2, h / 2), &sb.lu, bit_depth, false, false);
         tx_answers(out, 2, tx_size(w / 2, h / 2), &sb.lv, bit_depth, false, false);
@@ -1728,7 +1741,8 @@ fn uv_modes() -> &'static [u8] {
 /// pass ranks them (8 with the rate model: more candidates win on the bench clips at
 /// equal or fewer bits, e.g. gen512 qp100 6758 B / 30.85 dB vs 7723 B / 28.69 dB at 5).
 /// AV2_FULL_CANDIDATES / AV2_FULL_CANDIDATES_LOSSY override the two counts; the
-/// LOSSY one applies while segmentation is off (qp < 128). At high qindex the residual
+/// LOSSY one applies while segmentation is off (the default; see AV2_SEG_QMIN in
+/// lib.rs). At high qindex the residual
 /// quantizes away, so the mode choice is nearly pure prediction and more of the ranked
 /// candidates are fully evaluated: from AV2_FULL_CANDIDATES_HI_Q (default 192) up,
 /// AV2_FULL_CANDIDATES_HI (default 61 = all of them) fully evaluates that many.
@@ -1875,8 +1889,13 @@ fn tx_blocks(w: usize, h: usize, part: TxPart) -> Vec<(TxSize, usize, usize)> {
 /// The luma tx partitions offered for a block of these sample dimensions: by default
 /// the 4-way square split at 32x32 and up plus (with AV2_TX_PART, on by default) the
 /// 2-way HORZ/VERT (rect) splits and splits at 16x16, wherever the sub-transforms exist.
-fn tx_options(w: usize, h: usize) -> Vec<TxPart> {
+/// With `tx_select` off (the header's tx_mode_select = 0, at high qindex) only the
+/// max-size transform is offered: the parser then reads no tx-partition symbol at all.
+fn tx_options(w: usize, h: usize, tx_select: bool) -> Vec<TxPart> {
     let mut options = vec![TxPart::None];
+    if !tx_select {
+        return options;
+    }
     if w == h && w >= 32 {
         options.push(TxPart::Split);
     }
@@ -2819,7 +2838,8 @@ impl<'a> Ctx<'a> {
         ranked.sort_by_key(|&(key, _)| key);
         // The offered luma tx partitions, per best mode: by default only the 4-way
         // square split at 32x32 and up; AV2_TX_PART=1 also the rect splits and 16x16.
-        let tx_opts = tx_options(w, h);
+        // With tx_mode_select off in the header (high qindex) there is no split at all.
+        let tx_opts = tx_options(w, h, self.sh.header.tx_mode_select);
         let mut cands: Vec<(YMode, TxPart)> = Vec::new();
         let full = full_candidates(self.sh.segmentation_enabled, self.sh.header.quant.base_q_idx);
         for &part in &tx_opts {
@@ -3220,20 +3240,23 @@ impl<'a> Ctx<'a> {
             return Ok(());
         }
         // The transform partition of the luma block (tx_do_partition, then the
-        // partition type: 0 = 4-way split, 1 = HORZ, 2 = VERT).
-        match leaf.y.tx_part {
-            TxPart::None => out.sym(0),
-            TxPart::Split => {
-                out.sym(1);
-                out.sym(0);
-            }
-            TxPart::Horz => {
-                out.sym(1);
-                out.sym(1);
-            }
-            TxPart::Vert => {
-                out.sym(1);
-                out.sym(2);
+        // partition type: 0 = 4-way split, 1 = HORZ, 2 = VERT). With tx_mode_select off
+        // in the header the parser reads none of these: every block uses the max tx.
+        if sh.header.tx_mode_select {
+            match leaf.y.tx_part {
+                TxPart::None => out.sym(0),
+                TxPart::Split => {
+                    out.sym(1);
+                    out.sym(0);
+                }
+                TxPart::Horz => {
+                    out.sym(1);
+                    out.sym(1);
+                }
+                TxPart::Vert => {
+                    out.sym(1);
+                    out.sym(2);
+                }
             }
         }
         let txs = tx_blocks(w, h, leaf.y.tx_part);
@@ -3318,7 +3341,10 @@ impl<'a> Ctx<'a> {
         let mut bits = 0.0;
         if let Some(rm) = self.sh.rate.as_ref()
             && plane == 0
+            && self.sh.header.tx_mode_select
         {
+            // With tx_mode_select off the parser reads no tx-partition symbol, so the
+            // candidate's only luma transform is the max-size one and costs nothing.
             let sym = match tx_part {
                 TxPart::None => None,
                 TxPart::Split => Some(0),

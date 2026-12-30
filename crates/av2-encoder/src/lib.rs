@@ -28,8 +28,28 @@ impl Symbols for Flat {
     }
 }
 
+/// AV2_SEG_QMIN: the base qindex from which segmentation (two segments, segment 1 at
+/// qindex 0 = lossless) is enabled. Default 256, i.e. off: on the bench clips the lossless
+/// candidate never wins the RD at any qindex (the lambda grows with q^2 while the raw
+/// residual's bits do not), so every block codes the predicted segment and the per-block
+/// segment-id symbol is pure overhead — AVM's avmenc does not use segmentation either.
+/// AV2_SEG_QMIN=128 restores the old behaviour (on from qindex 128).
+fn seg_qmin() -> i32 {
+    std::env::var("AV2_SEG_QMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(256)
+}
+
+/// AV2_TX_SELECT_QMAX: the base qindex below which `tx_mode_select` is signaled, so the
+/// per-block luma transform partition is searched. Default 256 (always on): at high
+/// qindex the tx splits still carry real residual on the bench clips, so forcing the
+/// max transform there (no tx-partition symbol at all, like AVM's avmenc, which gets
+/// away with it through better prediction) trades a lot of PSNR for the saved symbols.
+/// AV2_TX_SELECT_QMAX=128 signals tx_mode_select only below qindex 128.
+fn tx_select_qmax() -> i32 {
+    std::env::var("AV2_TX_SELECT_QMAX").ok().and_then(|v| v.parse().ok()).unwrap_or(256)
+}
+
 /// The frame header of a key frame with one tile, no filters, and segmentation only
-/// at high qp (for per-block lossless).
+/// above AV2_SEG_QMIN (off by default, for per-block lossless).
 pub fn key_header(
     seq: &SequenceHeader,
     width: u32,
@@ -62,11 +82,12 @@ pub fn key_header(
         context_update_tile_id: 0,
         tile_size_bytes: 4,
         quant: QuantParams { base_q_idx, dc_delta: [0; 3], ac_delta: [0; 3], max_q: 255 },
-        // Two segments at high qp: 0 at the frame's qp, 1 at qp 0 (lossless) — the
-        // chooser moves blocks to segment 1 when lossless coding beats the quantized
-        // residual. At low qp lossless can never win, and the per-block segment symbol
-        // would only cost bits, so segmentation stays off there.
-        segmentation: (base_q_idx >= 128).then(|| av2_bitstream::SegmentationParams {
+        // Two segments above AV2_SEG_QMIN: 0 at the frame's qp, 1 at qp 0 (lossless) —
+        // the chooser moves blocks to segment 1 when lossless coding beats the quantized
+        // residual. Off by default: the per-block segment-id symbol is read for every
+        // luma block whenever segmentation is on, and the lossless candidate never wins
+        // the RD, so the symbol is pure overhead (see seg_qmin).
+        segmentation: (base_q_idx >= seg_qmin()).then(|| av2_bitstream::SegmentationParams {
             allow_change: false,
             features: {
                 let mut f = vec![[None; 3]; 8];
@@ -76,7 +97,7 @@ pub fn key_header(
         }),
         // No primary reference is derived, so the parser implies update_map on (no
         // flag in the bitstream); the in-memory header must match.
-        segmentation_update_map: base_q_idx >= 128,
+        segmentation_update_map: base_q_idx >= seg_qmin(),
         segmentation_temporal_update: false,
         qm: None,
         delta_q_present: false,
@@ -84,7 +105,7 @@ pub fn key_header(
         coded_lossless: false,
         lossless: {
             let mut l = [false; 16];
-            if base_q_idx >= 128 {
+            if base_q_idx >= seg_qmin() {
                 l[1] = true;
             }
             l
@@ -102,8 +123,10 @@ pub fn key_header(
         subclass_lookup: None,
         ccso: [None, None, None],
         ccso_luma_size_log2: 6,
-        // The encoder searches the transform partition, so the header selects it per block.
-        tx_mode_select: true,
+        // The encoder searches the transform partition below AV2_TX_SELECT_QMAX (always,
+        // by default), so the header selects it per block; above it every block would use
+        // the max transform and no tx-partition symbol would be read.
+        tx_mode_select: base_q_idx < tx_select_qmax(),
         reduced_tx_set: 0,
         film_grain: None,
         inter: None,
@@ -214,12 +237,7 @@ pub fn inter_header(
     let mut h = key_header(seq, width, height, base_q_idx, order_hint);
     h.frame_type = FrameType::Inter;
     h.refresh_frame_flags = refresh_frame_flags;
-    // Segmentation (per-block lossless) stays on at high qp, as in key frames.
-    if base_q_idx < 128 {
-        h.segmentation = None;
-        h.lossless = [false; 16];
-        h.segmentation_update_map = false;
-    }
+    // Segmentation (per-block lossless) follows the same AV2_SEG_QMIN gate as key frames.
     let mut order_hints = [0; REFS_PER_FRAME];
     order_hints[0] = 0; // the key frame
     let mut frame_distance = [0; REFS_PER_FRAME];
