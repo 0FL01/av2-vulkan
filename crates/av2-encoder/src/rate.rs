@@ -288,6 +288,19 @@ impl RateModel {
             + cdf_bits(&m.drl_mode[0][usize::from(new_mv)], 0)
     }
 
+    /// The bits of the single_mode, drl and mvd symbols of one inter leaf, without
+    /// is_inter (common to every candidate of a block, so it cancels in comparisons):
+    /// `new_mv` selects NEWMV (symbol 2) over NEARMV (symbol 0), `drl` the DRL index of
+    /// a NEARMV/NEWMV block (the base MV is candidates[drl]), and `mvd` is coded only
+    /// for NEWMV, relative to that base.
+    pub fn mv_mode_bits(&self, new_mv: bool, drl: usize, mvd: [i32; 2], precision: u8) -> f64 {
+        let m = &self.modes;
+        let mode_sym = if new_mv { 2 } else { 0 };
+        cdf_bits(&m.single_mode[0], mode_sym)
+            + cdf_bits(&m.drl_mode[0][usize::from(new_mv)], drl.min(2))
+            + if new_mv { self.mv_bits(mvd, precision) } else { 0.0 }
+    }
+
     /// The bits of a motion vector difference, mirroring read_mv() with the default MV
     /// CDFs (context 0). `mvd` is in 1/8 luma samples, `precision` the coded mv_precision.
     pub fn mv_bits(&self, mvd: [i32; 2], precision: u8) -> f64 {

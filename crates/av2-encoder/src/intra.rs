@@ -488,7 +488,7 @@ pub fn inter_chooser_me(
     // Per superblock, choose a partition tree (square leaves down to 16x16). Superblocks
     // are independent — ME is against the reference frame, not the current one — so
     // they are chosen on the pool.
-    let trees: Vec<InterNode> = par_map(count, |i| {
+    let mut trees: Vec<InterNode> = par_map(count, |i| {
         let (r, c) = (i / sb_cols, i % sb_cols);
         choose_inter_node(
             cur,
@@ -515,6 +515,38 @@ pub fn inter_chooser_me(
     let mut mi_segs = vec![0u8; mi_rows * mi_cols];
     let segmentation = header.segmentation.is_some();
     let mv_precision = header.inter.as_ref().map_or(4, |i| i.mv_precision);
+    // AV2_MV_SMOOTH (default on; =0 keeps the search-time MV): re-choose each leaf's
+    // MV at emit time, where the real neighbor MVs are known — NEARMV on the first
+    // (drl=0) or second (drl=1) mv-stack candidate beats NEWMV+mvd when its RD cost is
+    // lower, which smooths the MV field and cuts the inter MV symbol bits at high qp.
+    // The pass runs in raster order on one thread, exactly like the emission below, so
+    // the CPU and GPU ME paths produce identical streams either way.
+    let smooth = mv_smooth_on() && f64::from(header.quant.base_q_idx) >= mv_smooth_qmin();
+    if smooth {
+        let mut stats = SmoothStats::default();
+        for tree in &mut trees {
+            smooth_inter_node(
+                tree,
+                cur,
+                header,
+                rate.as_ref(),
+                &ref_y,
+                &ref_u,
+                &ref_v,
+                &mut mi_mvs,
+                &mut mi_segs,
+                mi_cols,
+                mi_rows,
+                &mut stats,
+            );
+        }
+        if env_flag("AV2_ENC_STATS") {
+            eprintln!(
+                "inter mv smooth: leaves={} near0={} near1={} round8={} newmv={} newdrl1={}",
+                stats.leaves, stats.near0, stats.near1, stats.round8, stats.newmv, stats.newdrl1
+            );
+        }
+    }
     for tree in &trees {
         emit_inter_node(
             &mut out,
@@ -526,15 +558,34 @@ pub fn inter_chooser_me(
             bit_depth,
             segmentation,
             mv_precision,
+            smooth,
         );
     }
     Ok(out)
 }
 
-/// The MV a block is predicted from with drl=0: the first neighbor block in the
-/// find-mv-stack scan order (section 7.12.2.1) that exists, else zero. `mi_mvs` holds the
-/// MV of every already-emitted 4x4 unit.
-fn inter_refmv(
+/// The find-mv-stack scan cells of a block (section 7.12.2.1), in order, as (row, col)
+/// in 4x4 units. The below-left cell is never decoded yet, so it is not in the list.
+fn inter_refmv_cells(mr: usize, mc: usize, h4: usize, w4: usize) -> [Option<(isize, isize)>; 6] {
+    let border = mr.is_multiple_of(16);
+    let b4 = usize::from(border);
+    let (mr, mc) = (mr as isize, mc as isize);
+    let (h4, w4) = (h4 as isize, w4 as isize);
+    [
+        Some((mr + h4 - 1, mc - 1)),
+        Some((mr - 1, mc + w4 - 1 - b4 as isize)),
+        (h4 >= 2).then_some((mr, mc - 1)),
+        (w4 >= if border { 4 } else { 2 }).then_some((mr - 1, mc)),
+        (w4 <= 16).then_some((mr - 1, mc + if border { w4.max(2) } else { w4 })),
+        Some((mr - 1, mc - 1 - b4 as isize)),
+    ]
+}
+
+/// The first two distinct MVs of the scan: candidates[0] (coded with drl=0) and, when
+/// a second distinct neighbor MV exists, candidates[1] (drl=1). With the sequence
+/// header's drl_reorder disabled, no refmvbank and no ref-frame MVs, the decoder's
+/// stack holds exactly the distinct scan-point MVs in this order.
+fn inter_refmvs(
     mi_mvs: &[[i32; 2]],
     mi_cols: usize,
     mi_rows: usize,
@@ -542,26 +593,22 @@ fn inter_refmv(
     mc: usize,
     h4: usize,
     w4: usize,
-) -> [i32; 2] {
-    let border = mr.is_multiple_of(16);
-    let b4 = usize::from(border);
-    let (mr, mc) = (mr as isize, mc as isize);
-    let (h4, w4) = (h4 as isize, w4 as isize);
-    let cells = [
-        Some((mr + h4 - 1, mc - 1)),
-        Some((mr - 1, mc + w4 - 1 - b4 as isize)),
-        (h4 >= 2).then_some((mr, mc - 1)),
-        (w4 >= if border { 4 } else { 2 }).then_some((mr - 1, mc)),
-        // (mr + h4, mc - 1) is below the block: not decoded yet, so never a candidate.
-        (w4 <= 16).then_some((mr - 1, mc + if border { w4.max(2) } else { w4 })),
-        Some((mr - 1, mc - 1 - b4 as isize)),
-    ];
-    for (r, c) in cells.into_iter().flatten() {
+) -> ([i32; 2], Option<[i32; 2]>) {
+    let mut found = false;
+    let mut first = [0i32; 2];
+    let mut second = None;
+    for (r, c) in inter_refmv_cells(mr, mc, h4, w4).into_iter().flatten() {
         if r >= 0 && c >= 0 && (r as usize) < mi_rows && (c as usize) < mi_cols {
-            return mi_mvs[r as usize * mi_cols + c as usize];
+            let mv = mi_mvs[r as usize * mi_cols + c as usize];
+            if !found {
+                first = mv;
+                found = true;
+            } else if mv != first && second.is_none() {
+                second = Some(mv);
+            }
         }
     }
-    [0, 0]
+    (first, second)
 }
 
 /// The partition of an inter node: a leaf, a 2-way split (HORZ/VERT), or the 4-way
@@ -888,10 +935,75 @@ fn eval_inter_leaf(
             let zero_err = sse_clamped(cur.y, width, bx, by, w, h, &pred_at(parent_mv8));
             if best_err as f64 + cost >= zero_err as f64 {
                 mv8 = parent_mv8;
-                best_err = zero_err;
             }
         }
     }
+    // Price the MV symbols against the search-time base (the parent MV): NEWMV with
+    // the coded mvd, or NEARMV when it is zero. The legacy path adds no MV cost here;
+    // the high-qp check above already snapped the MV when its bits did not pay.
+    let mv_precision = header.inter.as_ref().map_or(4, |i| i.mv_precision);
+    let mvd = [mv8[0] - parent_mv8[0], mv8[1] - parent_mv8[1]];
+    let new_mv = mvd != [0, 0];
+    let (mv_bits, mv_cost) = match rate {
+        Some(rm) => (
+            rm.inter_mode_bits(new_mv) + if new_mv { rm.mv_bits(mvd, mv_precision) } else { 0.0 },
+            0,
+        ),
+        None => (0.0, 0),
+    };
+    let mut sb = finish_inter_leaf(
+        cur, header, rate, mv8, bx, by, w, h, ref_y, ref_u, ref_v, mv_bits, mv_cost,
+    );
+    sb.near_drl = (mvd == [0, 0]).then_some(0);
+    sb
+}
+
+/// The DRL base of a candidate: NEWMV codes its mvd against candidates[drl] (drl 1 is
+/// the second stack candidate), NEARMV is candidates[drl] itself with no mvd.
+fn cand_base(cand0: [i32; 2], cand1: Option<[i32; 2]>, drl: u8) -> [i32; 2] {
+    if drl == 1 { cand1.unwrap_or(cand0) } else { cand0 }
+}
+
+/// Evaluates one inter leaf with a fixed MV: the (clipped) prediction, residuals,
+/// quantized levels, the skip decision, the lossless-segment candidate and the RD
+/// `error`, with the MV symbols priced in — `mv_bits` (rate-model bits of single_mode,
+/// drl and mvd) or `mv_cost` (legacy symbol cost in squared-error units). The search
+/// passes zero for both (its MV was already RD-checked against the parent); the
+/// emit-time MV smoothing passes the real per-candidate cost, so the candidates
+/// compare on their true RD.
+#[allow(clippy::too_many_arguments)]
+fn finish_inter_leaf(
+    cur: &Frame,
+    header: &FrameHeader,
+    rate: Option<&RateModel>,
+    mv8: [i32; 2],
+    bx: usize,
+    by: usize,
+    w: usize,
+    h: usize,
+    ref_y: &Plane,
+    ref_u: &Plane,
+    ref_v: &Plane,
+    mv_bits: f64,
+    mv_cost: i64,
+) -> InterSb {
+    let width = cur.width;
+    let bounds = av2_dsp::inter::Bounds::of(ref_y);
+    let pred_at = |mv8: [i32; 2]| {
+        let pos = av2_dsp::inter::Position::new(
+            (bx, by),
+            [mv8[0] * 2, mv8[1] * 2], // Position mvs are in 1/16 luma samples
+            [av2_bitstream::UNSCALED; 2],
+        );
+        av2_dsp::inter::translate(
+            ref_y,
+            &bounds,
+            &pos,
+            (w, h),
+            0, // EIGHTTAP
+            av2_dsp::inter::Precision::Single,
+        )
+    };
     // The decoder clips the prediction to the sample range when storing it.
     let pred_y = pred_at(mv8).into_iter().map(|v| v.clamp(0, 255)).collect::<Vec<i32>>();
     // Chroma at half resolution: 1/16 chroma samples = 1/8 luma samples.
@@ -917,8 +1029,8 @@ fn eval_inter_leaf(
     let uv_tx = tx_size(w / 2, h / 2);
     let y_quant = Quant::of(header, 0, w, h);
     let uv_quant = Quant::of(header, 1, w / 2, h / 2);
-    // `best_err` is exactly the luma SSE of the final clipped prediction (`pred_y`).
-    let skip_err = best_err
+    // The luma SSE of the final clipped prediction (`pred_y`), plus chroma.
+    let skip_err = sse_clamped(cur.y, width, bx, by, w, h, &pred_y)
         + sse(cur.u, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_u)
         + sse(cur.v, width / 2, bx / 2, by / 2, w / 2, h / 2, &pred_v);
     // Inter residuals are only consumed here (quantized levels are what gets coded), so
@@ -971,12 +1083,7 @@ fn eval_inter_leaf(
             // The leaf's symbols: do_split=0, is_inter, skip, [segment], the mode and MV,
             // then (unless skipped) the tx partition flag and the coefficients.
             let bsize = sub_block(w, h);
-            let mv_precision = header.inter.as_ref().map_or(4, |i| i.mv_precision);
-            let mvd = [mv8[0] - parent_mv8[0], mv8[1] - parent_mv8[1]];
-            let new_mv = mvd != [0, 0];
-            let mut head = rm.partition_bits(bsize, PartKind::Leaf)
-                + rm.inter_mode_bits(new_mv)
-                + if new_mv { rm.mv_bits(mvd, mv_precision) } else { 0.0 };
+            let mut head = rm.partition_bits(bsize, PartKind::Leaf) + mv_bits;
             if header.segmentation.is_some() {
                 // The segment context is approximated (the neighbor segments are not
                 // tracked per mi here); the coded value follows the predicted segment 0.
@@ -993,7 +1100,7 @@ fn eval_inter_leaf(
         }
         None => {
             skip = res_err + scaled_q(rate_cost, header) >= skip_err;
-            error = if skip { skip_err } else { res_err };
+            error = (if skip { skip_err } else { res_err }) + mv_cost;
         }
     }
     // Lossless candidate (segment 1, qindex 0): inter blocks predict as a whole, and
@@ -1008,12 +1115,8 @@ fn eval_inter_leaf(
         let lossless_rd = match rate {
             Some(rm) => {
                 let bsize = sub_block(w, h);
-                let mv_precision = header.inter.as_ref().map_or(4, |i| i.mv_precision);
-                let mvd = [mv8[0] - parent_mv8[0], mv8[1] - parent_mv8[1]];
-                let new_mv = mvd != [0, 0];
                 let mut b = rm.partition_bits(bsize, PartKind::Leaf)
-                    + rm.inter_mode_bits(new_mv)
-                    + if new_mv { rm.mv_bits(mvd, mv_precision) } else { 0.0 }
+                    + mv_bits
                     + rm.skip_bits(0, false)
                     + rm.seg_bits(0, 1)
                     + rm.lossless_tx_size_bits(bsize);
@@ -1042,7 +1145,7 @@ fn eval_inter_leaf(
                 }
                 rm.rd(0, b)
             }
-            None => lossless_cost,
+            None => lossless_cost + mv_cost,
         };
         if lossless_rd < error {
             seg = 1;
@@ -1069,11 +1172,12 @@ fn eval_inter_leaf(
             error = lossless_rd;
         }
     }
-    InterSb { mv8, skip, seg, ly, lu, lv, error }
+    InterSb { mv8, skip, seg, ly, lu, lv, error, near_drl: None, new_drl: 0 }
 }
 
 /// Emits one inter node: partition symbols, then per leaf the mode, MV, segment and
-/// coefficients.
+/// coefficients. With `smooth`, a leaf whose MV smoothing picked a NEARMV candidate
+/// (drl 0 or 1) codes NEARMV with that drl even when its MV differs from the drl=0 base.
 #[allow(clippy::too_many_arguments)]
 fn emit_inter_node(
     out: &mut Chooser,
@@ -1085,6 +1189,7 @@ fn emit_inter_node(
     bit_depth: u32,
     segmentation: bool,
     mv_precision: u8,
+    smooth: bool,
 ) {
     match node.kind {
         InterPart::Horz => {
@@ -1101,6 +1206,7 @@ fn emit_inter_node(
                     bit_depth,
                     segmentation,
                     mv_precision,
+                    smooth,
                 );
             }
             return;
@@ -1119,6 +1225,7 @@ fn emit_inter_node(
                     bit_depth,
                     segmentation,
                     mv_precision,
+                    smooth,
                 );
             }
             return;
@@ -1141,6 +1248,7 @@ fn emit_inter_node(
                         bit_depth,
                         segmentation,
                         mv_precision,
+                        smooth,
                     );
                 }
             }
@@ -1154,14 +1262,26 @@ fn emit_inter_node(
     // (section 7.12.2.1) that exists, else zero. The cells are all above or left of the
     // block, so their MVs are already emitted.
     let (mr, mc) = (by / 4, bx / 4);
-    let refmv = inter_refmv(mi_mvs, mi_cols, mi_rows, mr, mc, h / 4, w / 4);
+    let (refmv, cand1) = inter_refmvs(mi_mvs, mi_cols, mi_rows, mr, mc, h / 4, w / 4);
     for j in 0..h / 4 {
         for i in 0..w / 4 {
             mi_mvs[(mr + j) * mi_cols + mc + i] = sb.mv8;
             mi_segs[(mr + j) * mi_cols + mc + i] = sb.seg;
         }
     }
-    let mvd = [sb.mv8[0] - refmv[0], sb.mv8[1] - refmv[1]]; // in 1/8 sample units
+    // The mvd of a NEWMV block is coded against candidates[new_drl] (the drl=0 base,
+    // or the second stack candidate when the smoothing picked drl=1).
+    let base = if sb.new_drl == 1 { cand1.unwrap_or(refmv) } else { refmv };
+    let mvd = [sb.mv8[0] - base[0], sb.mv8[1] - base[1]]; // in 1/8 sample units
+    // NEARMV when the mvd to the drl=0 base is zero — or, with MV smoothing, when the
+    // smoothing picked a NEARMV candidate (drl 0 or 1) whose MV differs from that base.
+    let near = if mvd == [0, 0] && sb.new_drl == 0 {
+        Some(sb.near_drl.unwrap_or(0))
+    } else if smooth {
+        sb.near_drl
+    } else {
+        None
+    };
     out.sym(0); // do_split: no
     out.sym(1); // is_inter
     out.sym(usize::from(sb.skip)); // skip
@@ -1191,16 +1311,19 @@ fn emit_inter_node(
         let diff = if predicted == 0 { sb.seg } else { 1 - sb.seg };
         out.sym(usize::from(diff));
     }
-    if mvd == [0, 0] {
-        out.sym(0); // single_mode: NEARMV
-        out.sym(0); // drl: none
-    } else {
-        out.sym(2); // single_mode: NEWMV (NEARMV + 2)
-        out.sym(0); // drl: none
-        for answer in av2_bitstream::mv_answers(mvd, mv_precision) {
-            match answer {
-                av2_bitstream::MvAnswer::Sym(s) => out.sym(s),
-                av2_bitstream::MvAnswer::Bit(b) => out.bit(b),
+    match near {
+        Some(drl) => {
+            out.sym(0); // single_mode: NEARMV
+            out.sym(usize::from(drl)); // drl: stack candidate 0 or 1
+        }
+        None => {
+            out.sym(2); // single_mode: NEWMV (NEARMV + 2)
+            out.sym(usize::from(sb.new_drl)); // drl: mvd base is candidates[0] or [1]
+            for answer in av2_bitstream::mv_answers(mvd, mv_precision) {
+                match answer {
+                    av2_bitstream::MvAnswer::Sym(s) => out.sym(s),
+                    av2_bitstream::MvAnswer::Bit(b) => out.bit(b),
+                }
             }
         }
     }
@@ -1245,6 +1368,9 @@ fn emit_inter_node(
 /// What one inter leaf contributes to the stream: the chosen MV (1/8 luma samples,
 /// half-pel grid), the skip decision, the coded levels, the chosen segment (1 =
 /// lossless: raw residual levels in 4x4 IDTX transforms) and the resulting error.
+/// `near_drl` is `Some(drl)` when the MV is coded as NEARMV on stack candidate `drl`
+/// (set by the emit-time MV smoothing; `None` means NEWMV), and `new_drl` the DRL
+/// index a NEWMV block codes its mvd against (1 = candidates[1] + mvd).
 #[derive(Clone)]
 struct InterSb {
     mv8: [i32; 2],
@@ -1254,6 +1380,162 @@ struct InterSb {
     lu: Vec<i32>,
     lv: Vec<i32>,
     error: i64,
+    near_drl: Option<u8>,
+    new_drl: u8,
+}
+
+/// AV2_MV_SMOOTH: re-choose each inter leaf's MV at emit time (default on; =0 keeps
+/// the search-time MV, byte-identical to the plain build).
+fn mv_smooth_on() -> bool {
+    std::env::var_os("AV2_MV_SMOOTH").is_none_or(|v| v != "0")
+}
+
+/// AV2_MV_SMOOTH_QMIN: the base qindex from which the emit-time MV smoothing runs.
+/// Default AV2_QP_SCALE_START (128): below it the legacy fixed MV symbol costs are not
+/// qp-calibrated (they would trade too much PSNR for bits — at low qindex the real
+/// lambda makes the mvd bits cheap, so NEWMV wins a proper RD); with the rate model
+/// on, AV2_MV_SMOOTH_QMIN=0 enables the smoothing at every qindex.
+fn mv_smooth_qmin() -> f64 {
+    env_f64("AV2_MV_SMOOTH_QMIN").unwrap_or_else(qp_scale_start)
+}
+
+/// Counters of the emit-time MV smoothing, printed with AV2_ENC_STATS=1.
+#[derive(Default)]
+struct SmoothStats {
+    leaves: u64,
+    near0: u64,
+    near1: u64,
+    round8: u64,
+    newmv: u64,
+    newdrl1: u64,
+}
+
+/// The legacy (no rate model) MV symbol cost of one leaf, in squared-error units:
+/// the single_mode and drl symbols, plus a rough mvd count for NEWMV (as in the
+/// high-qp check of [`eval_inter_leaf`]).
+fn mv_sym_cost(header: &FrameHeader, new_mv: bool, drl: u8, mvd: [i32; 2]) -> i64 {
+    if !new_mv {
+        return scaled_q(SYM * (2 + i64::from(drl)), header);
+    }
+    let m = mvd[0].unsigned_abs().max(mvd[1].unsigned_abs());
+    scaled_q(SYM * (2 + 6 + 2 * m.max(1).ilog2() as i64), header)
+}
+
+/// Re-chooses one node's leaves' MVs at emit time, in raster order (so the neighbor
+/// MVs the find-mv-stack scans are the emitted, already-smoothed ones). Per leaf, the
+/// candidates are the search MV and its integer-pel rounding (both NEWMV, mvd against
+/// the drl=0 base) and the first two stack candidates (NEARMV, drl 0/1, no mvd); the
+/// RD-cheapest wins, with AV2_MV_SMOOTH_EPS as an extra bias (in error units) toward
+/// the NEARMV candidates so a near-tie smooths the MV field. The chosen leaf replaces
+/// the search-time one, so the emitted residuals always match the emitted MV.
+#[allow(clippy::too_many_arguments)]
+fn smooth_inter_node(
+    node: &mut InterNode,
+    cur: &Frame,
+    header: &FrameHeader,
+    rate: Option<&RateModel>,
+    ref_y: &Plane,
+    ref_u: &Plane,
+    ref_v: &Plane,
+    mi_mvs: &mut [[i32; 2]],
+    mi_segs: &mut [u8],
+    mi_cols: usize,
+    mi_rows: usize,
+    stats: &mut SmoothStats,
+) {
+    if node.kind != InterPart::Leaf {
+        for kid in &mut node.kids {
+            smooth_inter_node(
+                kid, cur, header, rate, ref_y, ref_u, ref_v, mi_mvs, mi_segs, mi_cols, mi_rows,
+                stats,
+            );
+        }
+        return;
+    }
+    let sb = node.leaf.as_mut().expect("a leaf");
+    let (bx, by, w, h) = (node.bx, node.by, node.w, node.h);
+    let (mr, mc) = (by / 4, bx / 4);
+    let (cand0, cand1) = inter_refmvs(mi_mvs, mi_cols, mi_rows, mr, mc, h / 4, w / 4);
+    stats.leaves += 1;
+    if sb.mv8 != cand0 {
+        let mv_precision = header.inter.as_ref().map_or(4, |i| i.mv_precision);
+        let eps = env_f64("AV2_MV_SMOOTH_EPS").unwrap_or(0.0);
+        // The search MV rounded to integer pel (a cheaper mvd class at high qp).
+        let round8 = [sb.mv8[0] / 8 * 8, sb.mv8[1] / 8 * 8];
+        // (mv, drl, new_mv): NEWMV candidates code mvd against candidates[drl] (drl 0
+        // or 1 — the second stack candidate can give a smaller mvd, and the default
+        // drl CDF even prices drl=1 cheaper for NEWMV), NEARMV ones are the stack
+        // candidate itself with no mvd. NEWMV on a stack candidate is dominated by
+        // its NEARMV, so those are not offered.
+        let mut cands: Vec<([i32; 2], u8, bool)> = Vec::new();
+        // AV2_MV_NEWDRL1=1 also offers NEWMV with drl=1 (mvd against the second stack
+        // candidate). Measured slightly worse than the default on the gate clips at
+        // high qp (smaller mvd, but the adapted drl CDF and the changed MV propagation
+        // cost more), so it stays off by default.
+        let newdrl1 = env_flag("AV2_MV_NEWDRL1");
+        for mv in [sb.mv8, round8] {
+            if mv == cand0 || Some(mv) == cand1 {
+                continue;
+            }
+            cands.push((mv, 0, true));
+            if newdrl1 && cand1.is_some_and(|c1| c1 != cand0) {
+                cands.push((mv, 1, true));
+            }
+        }
+        cands.push((cand0, 0, false));
+        if let Some(c1) = cand1.filter(|&c1| c1 != cand0) {
+            cands.push((c1, 1, false));
+        }
+        // (leaf, drl, new_mv, biased error) of the best candidate so far.
+        let mut best: Option<(InterSb, u8, bool, f64)> = None;
+        for &(mv, drl, new_mv) in &cands {
+            let base = cand_base(cand0, cand1, drl);
+            let mvd = [mv[0] - base[0], mv[1] - base[1]];
+            let (mv_bits, mv_cost) = match rate {
+                Some(rm) => (rm.mv_mode_bits(new_mv, usize::from(drl), mvd, mv_precision), 0),
+                None => (0.0, mv_sym_cost(header, new_mv, drl, mvd)),
+            };
+            let cand = finish_inter_leaf(
+                cur, header, rate, mv, bx, by, w, h, ref_y, ref_u, ref_v, mv_bits, mv_cost,
+            );
+            let err = cand.error as f64 - if new_mv { 0.0 } else { eps };
+            let replace = match &best {
+                None => true,
+                // Ties go to the NEARMV candidate: a smooth MV field codes cheaper
+                // for the following blocks too.
+                Some((_, _, best_new, e)) => err < *e || (err == *e && !new_mv && *best_new),
+            };
+            if replace {
+                best = Some((cand, drl, new_mv, err));
+            }
+        }
+        if let Some((mut cand, drl, new_mv, _)) = best {
+            if new_mv {
+                stats.newmv += 1;
+                if drl == 1 {
+                    stats.newdrl1 += 1;
+                }
+                if cand.mv8 == round8 && round8 != sb.mv8 {
+                    stats.round8 += 1;
+                }
+            } else if drl == 0 {
+                stats.near0 += 1;
+            } else {
+                stats.near1 += 1;
+            }
+            cand.near_drl = (!new_mv).then_some(drl);
+            cand.new_drl = if new_mv { drl } else { 0 };
+            *sb = cand;
+        }
+    }
+    // Publish this block's (possibly smoothed) MV and segment for the later blocks.
+    let sb = node.leaf.as_ref().expect("a leaf");
+    for j in 0..h / 4 {
+        for i in 0..w / 4 {
+            mi_mvs[(mr + j) * mi_cols + mc + i] = sb.mv8;
+            mi_segs[(mr + j) * mi_cols + mc + i] = sb.seg;
+        }
+    }
 }
 
 /// The squared error of a prediction against the original block.

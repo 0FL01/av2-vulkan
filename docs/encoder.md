@@ -20,6 +20,18 @@ are inter frames with integer + half-pel motion estimation against the previous
   only when the distortion gain beats the bit cost of the mvd symbols, so at high qp
   the leaf falls back to the predicted MV (NEARMV) instead of spending bits on small
   refinements — like AVM's inter frames at high qp.
+- `AV2_MV_SMOOTH` (default on) re-chooses each inter leaf's MV at emit time, where the
+  real neighbor MVs are known: among the search MV, its integer-pel rounding (both
+  NEWMV), the first mv-stack candidate (NEARMV, drl=0) and the second (NEARMV, drl=1),
+  the RD-cheapest wins, smoothing the MV field and cutting the NEWMV+mvd symbol bits at
+  high qp. Runs from `AV2_MV_SMOOTH_QMIN` (default `AV2_QP_SCALE_START` = 128; below
+  it the legacy fixed MV costs are not qp-calibrated and would trade PSNR for bits;
+  `=0` enables it everywhere). `=0` disables it entirely (byte-identical to the plain
+  build). `AV2_MV_SMOOTH_EPS=<n>` adds an RD bias (in error units) toward the NEARMV
+  candidates; `AV2_MV_NEWDRL1=1` also offers NEWMV with drl=1 (mvd against the second
+  stack candidate; measured slightly worse on the bench clips, so off). The pass runs
+  in raster order on one thread, identically for the CPU and GPU ME paths.
+  `AV2_ENC_STATS=1` prints the per-frame pick counters.
 - `AV2_QP_SCALE_MAX` / `AV2_QP_SCALE_INTER_MAX` — an extra per-qindex multiplier of the
   RD symbol costs (the rate-model lambda with `AV2_RD_MODEL=1`, else the fixed
   per-symbol costs), ramped in linearly from `AV2_QP_SCALE_START` (default 128) to the
