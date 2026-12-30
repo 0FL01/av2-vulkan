@@ -57,6 +57,10 @@ typedef struct Av2Picture {
     void *internal;             /* owned by the library */
     int64_t pts;                /* presentation timestamp, or AV2_NOPTS_VALUE */
     void *user_data;            /* opaque pointer passed to av2_send_data_with_pts() */
+    uint8_t color_primaries;    /* CICP color primaries (2 = unspecified) */
+    uint8_t transfer_characteristics; /* CICP transfer characteristics (2 = unspecified) */
+    uint8_t matrix_coefficients; /* CICP matrix coefficients (2 = unspecified) */
+    uint8_t full_range;         /* 1 for full range, 0 for limited/video range */
 } Av2Picture;
 
 /* Settings for av2_decoder_open(). Pass NULL or initialize with av2_default_settings(). */

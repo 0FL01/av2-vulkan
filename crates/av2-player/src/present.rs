@@ -24,14 +24,14 @@ use ash::khr::{wayland_surface, xlib_surface};
 const BLIT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blit.spv"));
 const YUV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/yuv.spv"));
 
-/// The push constants of yuv.frag, 48 bytes.
+/// The push constants of yuv.frag, 64 bytes.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PushConstants {
     stride: [i32; 4],
     offset: [i32; 4],
-    size: [i32; 2],
-    misc: [i32; 2],
+    size_fmt: [i32; 4],
+    color: [i32; 4],
 }
 
 fn fit_viewport(extent: vk::Extent2D, frame_w: i32, frame_h: i32) -> (vk::Viewport, vk::Rect2D) {
@@ -710,8 +710,18 @@ impl Presenter {
         let pc = PushConstants {
             stride: [strides(0), strides(1), strides(2), 0],
             offset: [0, 0, 0, 0],
-            size: [frame.width as i32, frame.height as i32],
-            misc: [frame.bit_depth as i32, layout_code(frame.chroma_format)],
+            size_fmt: [
+                frame.width as i32,
+                frame.height as i32,
+                frame.bit_depth as i32,
+                layout_code(frame.chroma_format),
+            ],
+            color: [
+                i32::from(frame.color.matrix_coefficients),
+                i32::from(frame.color.full_range),
+                0,
+                0,
+            ],
         };
         self.record_and_present(size, &pc, false)
     }
@@ -757,8 +767,18 @@ impl Presenter {
         let pc = PushConstants {
             stride: [strides[0], strides[1], strides[2], 0],
             offset: [offsets[0], offsets[1], offsets[2], 0],
-            size: [picture.width as i32, picture.height as i32],
-            misc: [picture.bit_depth as i32, layout_code(picture.chroma_format)],
+            size_fmt: [
+                picture.width as i32,
+                picture.height as i32,
+                picture.bit_depth as i32,
+                layout_code(picture.chroma_format),
+            ],
+            color: [
+                i32::from(picture.color.matrix_coefficients),
+                i32::from(picture.color.full_range),
+                0,
+                0,
+            ],
         };
         self.record_and_present(size, &pc, true)?;
         self.in_flight_picture = Some(picture.clone());
@@ -832,7 +852,7 @@ impl Presenter {
                 vk::PipelineBindPoint::GRAPHICS,
                 self.pipeline,
             );
-            let (viewport, scissor) = fit_viewport(extent, pc.size[0], pc.size[1]);
+            let (viewport, scissor) = fit_viewport(extent, pc.size_fmt[0], pc.size_fmt[1]);
             let viewports = [viewport];
             device.cmd_set_viewport(command_buffer, 0, &viewports);
             let scissors = [scissor];

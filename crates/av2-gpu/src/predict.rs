@@ -798,7 +798,7 @@ impl Piece {
         layouts: &[PlaneLayout],
         (band, first): (usize, usize),
         txs: &[TxBlock],
-        blended: &std::collections::HashSet<u32>,
+        blended: &BlendedSet,
     ) -> Self {
         let blocks = Vec::with_capacity(txs.len());
         let transforms = TransformBatch::default();
@@ -817,7 +817,7 @@ impl Piece {
         reconstruction: &Reconstruction,
         layout: &PlaneLayout,
         tx: &TxBlock,
-        blended: &std::collections::HashSet<u32>,
+        blended: &BlendedSet,
     ) -> Option<(Block, Reads)> {
         let site = reconstruction.site(tx);
         let inter = reconstruction.is_inter(tx);
@@ -839,7 +839,7 @@ impl Piece {
             None => {}
             Some(Residual::Transform(kind, coefs)) => {
                 block.info |= RESIDUAL;
-                add_in_transform = inter && !blended.contains(&tx.block);
+                add_in_transform = inter && !blended.contains(tx.block);
                 let start = layout.offset + site.y * layout.stride + site.x;
                 let transforms = &mut self.transforms;
                 match coefs {
@@ -878,6 +878,33 @@ impl Piece {
     }
 }
 
+/// Dense bitset of block indices whose prediction is modified by a blend step.
+pub(crate) struct BlendedSet(Vec<u64>);
+
+impl BlendedSet {
+    pub fn from_bands(block_count: usize, band_steps: &[Vec<BlendStep>]) -> Self {
+        if band_steps.iter().all(Vec::is_empty) {
+            return Self(Vec::new());
+        }
+        let mut words = vec![0u64; block_count.div_ceil(64)];
+        for steps in band_steps {
+            for step in steps {
+                let idx = step.block as usize;
+                if idx / 64 < words.len() {
+                    words[idx / 64] |= 1u64 << (idx % 64);
+                }
+            }
+        }
+        Self(words)
+    }
+
+    #[inline(always)]
+    pub fn contains(&self, block: u32) -> bool {
+        let idx = block as usize;
+        self.0.get(idx / 64).is_some_and(|&word| (word >> (idx % 64)) & 1 != 0)
+    }
+}
+
 /// What the transform blocks of a frame need, apart from their order. This does not
 /// depend on motion vectors.
 pub(crate) struct PreparedBlocks {
@@ -895,7 +922,7 @@ impl PreparedBlocks {
         frame: &CodedFrame,
         layouts: &[PlaneLayout],
         bands: Bands,
-        blended: &std::collections::HashSet<u32>,
+        blended: &BlendedSet,
         team: &crate::team::Team,
     ) -> (Self, TransformBatch) {
         let CodedFrame { sequence: seq, header, parsed, .. } = frame;
@@ -993,7 +1020,7 @@ impl PredictInput {
         frame: &CodedFrame,
         prepared: PreparedBlocks,
         bands: Bands,
-        blends: impl Fn(usize) -> Vec<BlendStep>,
+        mut blends: impl FnMut(usize) -> Vec<BlendStep>,
         layouts: &[PlaneLayout],
         can_wait: bool,
         pool: &WriterPool,

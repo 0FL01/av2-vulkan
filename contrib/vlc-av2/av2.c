@@ -79,6 +79,32 @@ static int UpdateFormat(decoder_t *dec, const Av2Picture *pic)
     if (unlikely(dec->fmt_out.i_codec == 0))
         return -1;
     v->i_chroma = dec->fmt_out.i_codec;
+    switch (pic->color_primaries)
+    {
+        case 1:  v->primaries = COLOR_PRIMARIES_BT709; break;
+        case 5:  v->primaries = COLOR_PRIMARIES_BT601_625; break;
+        case 6:  v->primaries = COLOR_PRIMARIES_BT601_525; break;
+        case 9:  v->primaries = COLOR_PRIMARIES_BT2020; break;
+        default: v->primaries = COLOR_PRIMARIES_UNDEF; break;
+    }
+    switch (pic->transfer_characteristics)
+    {
+        case 1:  v->transfer = TRANSFER_FUNC_BT709; break;
+        case 13: v->transfer = TRANSFER_FUNC_SRGB; break;
+        case 16: v->transfer = TRANSFER_FUNC_SMPTE_ST2084; break;
+        case 18: v->transfer = TRANSFER_FUNC_HLG; break;
+        default: v->transfer = TRANSFER_FUNC_UNDEF; break;
+    }
+    switch (pic->matrix_coefficients)
+    {
+        case 1:  v->space = COLOR_SPACE_BT709; break;
+        case 5:
+        case 6:  v->space = COLOR_SPACE_BT601; break;
+        case 9:
+        case 10: v->space = COLOR_SPACE_BT2020; break;
+        default: v->space = COLOR_SPACE_UNDEF; break;
+    }
+    v->color_range = pic->full_range ? COLOR_RANGE_FULL : COLOR_RANGE_LIMITED;
     if (!v->i_sar_num || !v->i_sar_den)
     {
         v->i_sar_num = 1;

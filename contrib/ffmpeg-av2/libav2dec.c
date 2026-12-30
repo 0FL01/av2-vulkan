@@ -139,6 +139,10 @@ static int libav2_receive_frame(AVCodecContext *avctx, AVFrame *frame)
             frame->width = pic.width;
             frame->height = pic.height;
             frame->format = pix_fmt;
+            frame->color_primaries = (enum AVColorPrimaries)pic.color_primaries;
+            frame->color_trc = (enum AVColorTransferCharacteristic)pic.transfer_characteristics;
+            frame->colorspace = (enum AVColorSpace)pic.matrix_coefficients;
+            frame->color_range = pic.full_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
             av2_picture_unref(&pic);
             return 0;
         }

@@ -97,6 +97,10 @@ fn empty_picture() -> Av2Picture {
         internal: ptr::null_mut(),
         pts: AV2_NOPTS_VALUE,
         user_data: ptr::null_mut(),
+        color_primaries: 2,
+        transfer_characteristics: 2,
+        matrix_coefficients: 2,
+        full_range: 0,
     }
 }
 
@@ -621,6 +625,10 @@ int main(void) {{
     assert(offsetof(Av2Picture, internal) == {pic_internal});
     assert(offsetof(Av2Picture, pts) == {pic_pts});
     assert(offsetof(Av2Picture, user_data) == {pic_user_data});
+    assert(offsetof(Av2Picture, color_primaries) == {pic_cp});
+    assert(offsetof(Av2Picture, transfer_characteristics) == {pic_tc});
+    assert(offsetof(Av2Picture, matrix_coefficients) == {pic_mc});
+    assert(offsetof(Av2Picture, full_range) == {pic_fr});
 
     assert(sizeof(Av2Settings) == {set_size});
     assert(offsetof(Av2Settings, use_gpu) == {set_use_gpu});
@@ -649,6 +657,10 @@ int main(void) {{
         pic_internal = std::mem::offset_of!(Av2Picture, internal),
         pic_pts = std::mem::offset_of!(Av2Picture, pts),
         pic_user_data = std::mem::offset_of!(Av2Picture, user_data),
+        pic_cp = std::mem::offset_of!(Av2Picture, color_primaries),
+        pic_tc = std::mem::offset_of!(Av2Picture, transfer_characteristics),
+        pic_mc = std::mem::offset_of!(Av2Picture, matrix_coefficients),
+        pic_fr = std::mem::offset_of!(Av2Picture, full_range),
         set_size = std::mem::size_of::<Av2Settings>(),
         set_use_gpu = std::mem::offset_of!(Av2Settings, use_gpu),
         set_gpu_name = std::mem::offset_of!(Av2Settings, gpu_name),
@@ -676,4 +688,45 @@ int main(void) {{
     );
     let run = run.unwrap();
     assert!(run.status.success(), "ABI check failed: {}", String::from_utf8_lossy(&run.stderr));
+}
+
+#[test]
+fn content_interpretation_sets_picture_color() {
+    // OBU_CONTENT_INTERPRETATION: progressive(1), color_desc=1, csp/sar/timing=0, reserved=0,
+    // rice_golomb(k=2) value 2 (BT.2100 PQ: 9, 16, 9) = 0_10, full_range=1, ext=0, trailing=1.
+    let mut b = TestBits::default();
+    b.f(2, 1); // scan_type_idc
+    b.flag(true); // color_description_present_flag
+    b.flag(false); // chroma_sample_position_present_flag
+    b.flag(false); // aspect_ratio_info_present_flag
+    b.flag(false); // timing_info_present_flag
+    b.f(2, 0); // reserved
+    b.flag(false); // rice2 quotient 0
+    b.f(2, 2); // rice2 remainder 2 -> idc = 2 (BT.2100 PQ)
+    b.flag(true); // full_range
+    b.flag(false); // extension_present
+    b.trailing_bits();
+
+    let mut obu = Vec::with_capacity(1 + b.bytes.len());
+    obu.push(0x60); // extension=0, obu_type=ContentInterpretation(24), tlayer_id=0
+    obu.extend_from_slice(&b.bytes);
+    let mut stream = leb128_bytes(obu.len());
+    stream.extend_from_slice(&obu);
+
+    let (name, _) = reference(".").into_iter().next().unwrap();
+    stream.extend_from_slice(&std::fs::read(Path::new(DATA).join(format!("{name}.obu"))).unwrap());
+
+    let dec = open(0).unwrap();
+    assert_eq!(unsafe { av2_send_data(dec, stream.as_ptr(), stream.len()) }, AV2_OK);
+    assert_eq!(unsafe { av2_send_data(dec, ptr::null(), 0) }, AV2_OK);
+    let mut pic = empty_picture();
+    assert_eq!(unsafe { av2_get_picture(dec, &mut pic) }, AV2_OK);
+    assert_eq!(pic.color_primaries, 9);
+    assert_eq!(pic.transfer_characteristics, 16);
+    assert_eq!(pic.matrix_coefficients, 9);
+    assert_eq!(pic.full_range, 1);
+    unsafe {
+        av2_picture_unref(&mut pic);
+        av2_decoder_close(dec);
+    }
 }

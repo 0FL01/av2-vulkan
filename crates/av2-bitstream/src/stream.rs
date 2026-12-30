@@ -5,6 +5,7 @@
 //! can run ahead of the reconstruction. They depend on the symbols of only a few other
 //! frames, so threads can decode those of several frames at the same time.
 use crate::block::FramePool;
+use crate::content_interpretation::ColorInfo;
 use crate::film_grain::GrainModels;
 use crate::inter_header::{
     HeaderContext, InterHeader, NUM_REF_FRAMES, RESTRICTED, RefSymbols, SharedMotion,
@@ -34,6 +35,7 @@ pub struct CodedFrame {
     pub id: u64,
     pub sequence: Arc<SequenceHeader>,
     pub header: Arc<FrameHeader>,
+    pub color: ColorInfo,
     pub parsed: ParsedFrame,
     /// The reference slots before this frame changes them.
     pub refs: RefSlots,
@@ -166,6 +168,7 @@ pub struct FrameTask {
     id: u64,
     sequence: Arc<SequenceHeader>,
     header: Arc<FrameHeader>,
+    color: ColorInfo,
     refs: RefSlots,
     pool: FramePool,
     /// The data of each tile and [`TileData::active`].
@@ -211,6 +214,7 @@ impl FrameTask {
             id: self.id,
             sequence: seq.clone(),
             header: h.clone(),
+            color: self.color,
             parsed: self.pool.take(seq, h),
             refs: refs.clone(),
             motion: self.motion.clone(),
@@ -270,6 +274,7 @@ pub struct StreamParser {
     open_loop_hint: i32,
     grain_models: GrainModels,
     multi_frame_headers: MultiFrameHeaders,
+    color: [ColorInfo; 8],
     max_frame_pixels: u64,
 }
 
@@ -287,6 +292,7 @@ impl Default for StreamParser {
             open_loop_hint: 0,
             grain_models: GrainModels::default(),
             multi_frame_headers: MultiFrameHeaders::default(),
+            color: [ColorInfo::default(); 8],
             max_frame_pixels: DEFAULT_MAX_FRAME_PIXELS,
         }
     }
@@ -332,6 +338,10 @@ impl StreamParser {
                 self.sequence = Some(Arc::new(seq));
             }
             FilmGrain => self.grain_models.update(obu.payload)?,
+            ContentInterpretation => {
+                let ci = crate::ContentInterpretation::parse(obu.payload)?;
+                self.color[usize::from(obu.header.mlayer_id)] = ci.color;
+            }
             QuantizationMatrix => {
                 return Err(Error::Unsupported("user defined quantizer matrices"));
             }
@@ -528,6 +538,7 @@ impl StreamParser {
             sequence: seq.clone(),
             motion: Arc::new(MotionSource(Arc::new(SharedMotion::new(&header)))),
             header,
+            color: self.color[layer],
             refs: self.refs.clone(),
             pool: self.pool.clone(),
             tiles: Vec::new(),

@@ -5,13 +5,13 @@ use crate::{
     context::{ANY_ACCESS, HOST_READ, Point, SHADER_ACCESS, SHADER_WRITE, Submission, barrier},
     filters::{FilterInput, FilterPass, final_rows, result_index},
     inter::{InterInput, InterPass, NeededRows, Reference, RefinedMotion, UsedReferences},
-    predict::{PredictInput, PredictPass, PreparedBlocks, SharedBuffers},
+    predict::{BlendedSet, PredictInput, PredictPass, PreparedBlocks, SharedBuffers},
     team::Handle,
     trace::Trace,
     transform::{TransformBatch, TransformPass},
 };
 use av2_bitstream::{
-    BlockDeriver, ChromaFormat, CodedFrame, FrameMotion, MotionDeriver, REFS_PER_FRAME,
+    BlockDeriver, ChromaFormat, CodedFrame, ColorInfo, FrameMotion, MotionDeriver, REFS_PER_FRAME,
     UnrefinedMotion, derive_copies,
 };
 use av2_decoder::{
@@ -74,6 +74,7 @@ pub struct Picture {
     pub bit_depth: u8,
     pub chroma_format: ChromaFormat,
     pub order_hint: i32,
+    pub color: ColorInfo,
 }
 
 impl Picture {
@@ -168,19 +169,23 @@ impl PreparedFrame {
             Submissions::Frame => Bands::whole(&frame),
         };
         let filters = FilterInput::new(&frame, &layouts);
-        let blends = |band| band_blends(&frame, &motion, bands, band);
-        // Blocks whose prediction a blend step changes; the others can get their
-        // residual added by the transform stage already.
-        let blended: std::collections::HashSet<u32> = (0..bands.count())
-            .flat_map(|band| blends(band).into_iter().map(|step| step.block))
-            .collect();
+        let mut band_steps = all_band_blends(&frame, &motion, bands);
+        let blended = BlendedSet::from_bands(parsed.blocks.len(), &band_steps);
         let (blocks, transforms) =
             PreparedBlocks::new(&frame, &layouts, bands, &blended, &context.team);
         let can_wait = context.runs_all_workgroups;
         let pool = &context.writers;
         let exact = !has_copies || header.inter.is_none();
         let (predict, deferred) = if exact {
-            let input = PredictInput::new(&frame, blocks, bands, blends, &layouts, can_wait, pool);
+            let input = PredictInput::new(
+                &frame,
+                blocks,
+                bands,
+                |band| std::mem::take(&mut band_steps[band]),
+                &layouts,
+                can_wait,
+                pool,
+            );
             (Some(input), None)
         } else {
             (None, Some(blocks))
@@ -193,6 +198,15 @@ impl PreparedFrame {
     pub fn upload(&self, transform: &mut TransformPass) -> Result<()> {
         transform.prepare(&self.transforms, &self.frame.parsed.coefs)
     }
+}
+
+/// Computes the blend steps of all bands in a single pass over `frame.parsed.blocks`.
+fn all_band_blends(frame: &CodedFrame, motion: &FrameMotion, bands: Bands) -> Vec<Vec<BlendStep>> {
+    let mut by_band = vec![Vec::new(); bands.count()];
+    for (index, block) in frame.parsed.blocks.iter().enumerate() {
+        by_band[bands.at(block.mi_row.into())].push(index);
+    }
+    by_band.into_iter().map(|indices| plan::blends(frame, motion, indices.into_iter())).collect()
 }
 
 /// The steps of the inter blocks in a band.
@@ -816,6 +830,7 @@ impl Slot {
             bit_depth: seq.bit_depth,
             chroma_format: seq.chroma_format,
             order_hint: header.order_hint,
+            color: frame.color,
         });
         pictures.push(picture.clone());
         announce(&picture);

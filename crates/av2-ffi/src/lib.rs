@@ -88,6 +88,14 @@ pub struct Av2Picture {
     pub pts: i64,
     /// Opaque pointer passed to [`av2_send_data_with_pts`].
     pub user_data: *mut c_void,
+    /// CICP color primaries (`2` = unspecified).
+    pub color_primaries: u8,
+    /// CICP transfer characteristics (`2` = unspecified).
+    pub transfer_characteristics: u8,
+    /// CICP matrix coefficients (`2` = unspecified).
+    pub matrix_coefficients: u8,
+    /// `1` for full range, `0` for limited/video range.
+    pub full_range: u8,
 }
 
 /// Settings for [`av2_decoder_open`]. Pass NULL or initialize with [`av2_default_settings`].
@@ -204,6 +212,7 @@ fn host_frame(picture: &av2_gpu::Picture) -> Result<Frame, String> {
         bit_depth: picture.bit_depth,
         chroma_format: picture.chroma_format,
         order_hint: picture.order_hint,
+        color: picture.color,
         planes: picture.read().map_err(|e| e.to_string())?,
     })
 }
@@ -536,6 +545,10 @@ fn fill_picture(frame: &Frame, meta: PacketMeta, internal: *mut c_void) -> Av2Pi
         internal,
         pts: meta.pts,
         user_data: meta.user_data as *mut c_void,
+        color_primaries: frame.color.color_primaries,
+        transfer_characteristics: frame.color.transfer_characteristics,
+        matrix_coefficients: frame.color.matrix_coefficients,
+        full_range: u8::from(frame.color.full_range),
     }
 }
 

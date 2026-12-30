@@ -52,6 +52,7 @@ pub struct Frame {
     pub bit_depth: u8,
     pub chroma_format: ChromaFormat,
     pub order_hint: i32,
+    pub color: ColorInfo,
     pub planes: Vec<Plane>,
 }
 
@@ -139,6 +140,7 @@ pub fn filter(
         bit_depth: seq.bit_depth,
         chroma_format: seq.chroma_format,
         order_hint: header.order_hint,
+        color: frame.color,
         planes,
     }
 }

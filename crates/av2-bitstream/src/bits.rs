@@ -96,6 +96,23 @@ impl<'a> BitReader<'a> {
         Ok(v)
     }
 
+    /// Rice-Golomb code with parameter `k` (`<= 26`), matching AVM's
+    /// `avm_rb_read_rice_golomb()`: counts leading 1-bits (< 32), followed by `f(k)`.
+    pub fn rice_golomb(&mut self, k: u32) -> Result<u32> {
+        if k > 26 {
+            return Err(Error::Invalid("rice_golomb(k) with k > 26"));
+        }
+        let mut quotient = 0u32;
+        while self.flag()? {
+            quotient += 1;
+            if quotient == 32 {
+                return Err(Error::Invalid("rice_golomb quotient >= 32"));
+            }
+        }
+        let remainder = self.f(k)?;
+        Ok((quotient << k) + remainder)
+    }
+
     /// byte_alignment(): zeros up to the next byte boundary.
     pub fn byte_alignment(&mut self) -> Result<()> {
         while !self.position().is_multiple_of(8) {
@@ -167,5 +184,16 @@ mod tests {
         assert!(matches!(r.ns(0), Err(Error::Invalid(_))));
         assert!(matches!(r.su(0), Err(Error::Invalid(_))));
         assert!(matches!(r.su(32), Err(Error::Invalid(_))));
+        assert!(matches!(r.rice_golomb(27), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn rice_golomb_matches_avm() {
+        // q=0, r=1 (0_01) -> 1; q=1, r=2 (10_10) -> 6; q=2, r=0 (110_00) -> 8.
+        let mut r = BitReader::new(&[0b0011_0101, 0b1000_0000]);
+        assert_eq!(r.rice_golomb(2).unwrap(), 1);
+        assert_eq!(r.rice_golomb(2).unwrap(), 6);
+        assert_eq!(r.rice_golomb(2).unwrap(), 8);
+        assert!(BitReader::new(&[0xff; 5]).rice_golomb(2).is_err());
     }
 }

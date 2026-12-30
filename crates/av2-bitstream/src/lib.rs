@@ -10,6 +10,7 @@
 mod bits;
 mod block;
 mod cdfs;
+mod content_interpretation;
 mod encode;
 mod film_grain;
 mod frame;
@@ -31,6 +32,7 @@ mod tile_data;
 pub use bits::{BitReader, leb128};
 pub use block::*;
 pub use cdfs::Cdfs;
+pub use content_interpretation::{ColorInfo, ContentInterpretation, TimingInfo};
 pub use encode::{Encode, MvAnswer, TileEncoder, encode_tile, mv_answers};
 pub use film_grain::{ChromaMix, FilmGrain, GrainModel, GrainPoints};
 pub use frame::*;
