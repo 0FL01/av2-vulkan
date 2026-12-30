@@ -283,7 +283,7 @@ impl Context {
         if regions.is_empty() {
             return;
         }
-        barrier(&self.device, commands, ALL_WRITES, COPY_ACCESS);
+        barrier(&self.device, commands, commands.all_writes, COPY_ACCESS);
         unsafe { self.device.cmd_copy_buffer(commands.raw, from, to, &regions) };
         barrier(&self.device, commands, TRANSFER_WRITE, commands.any_access);
     }
@@ -534,6 +534,8 @@ pub(crate) struct Commands {
     queries: vk::QueryPool,
     /// All that commands on this kind of queue can do with a buffer
     pub any_access: Access,
+    /// All writes that commands on this kind of queue can produce
+    pub all_writes: Access,
 }
 
 /// A queue with the number of its last submission.
@@ -562,6 +564,7 @@ pub(crate) struct Submission {
     context: Arc<Context>,
     pool: vk::CommandPool,
     any_access: Access,
+    all_writes: Access,
     /// `TIMESTAMPS` queries; null if the queue does not support them.
     queries: vk::QueryPool,
     buffers: Vec<vk::CommandBuffer>,
@@ -572,24 +575,32 @@ pub(crate) struct Submission {
 
 impl Submission {
     pub fn new(context: &Arc<Context>) -> Result<Self> {
-        Self::with_family(context, context.families[0], ANY_ACCESS, context.timestamp_bits != 0)
+        Self::with_family(
+            context,
+            context.families[0],
+            ANY_ACCESS,
+            ALL_WRITES,
+            context.timestamp_bits != 0,
+        )
     }
 
     /// For [`Context::copy_queue`].
     pub fn for_copies(context: &Arc<Context>) -> Result<Self> {
-        Self::with_family(context, context.families[1], COPY_ACCESS, false)
+        Self::with_family(context, context.families[1], COPY_ACCESS, TRANSFER_WRITE, false)
     }
 
     fn with_family(
         context: &Arc<Context>,
         family: u32,
         any_access: Access,
+        all_writes: Access,
         has_timestamps: bool,
     ) -> Result<Self> {
         let mut new = Self {
             context: context.clone(),
             pool: vk::CommandPool::null(),
             any_access,
+            all_writes,
             queries: vk::QueryPool::null(),
             buffers: Vec::new(),
             used: 0,
@@ -643,6 +654,7 @@ impl Submission {
             raw: self.buffers[self.used],
             queries: self.queries,
             any_access: self.any_access,
+            all_writes: self.all_writes,
         };
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
@@ -651,7 +663,7 @@ impl Submission {
             let count = TIMESTAMPS as u32;
             unsafe { device.cmd_reset_query_pool(commands.raw, self.queries, 0, count) };
         }
-        barrier(device, commands, ALL_WRITES, self.any_access);
+        barrier(device, commands, self.all_writes, self.any_access);
         record(commands);
         unsafe { device.end_command_buffer(commands.raw)? };
         self.used += 1;
@@ -848,11 +860,10 @@ pub(crate) const SHADER_WRITE: Access =
 /// Writes of transfer commands (copy, fill).
 pub(crate) const TRANSFER_WRITE: Access =
     (vk::PipelineStageFlags2::ALL_TRANSFER, vk::AccessFlags2::TRANSFER_WRITE);
-/// The writes of all earlier commands, whatever wrote them, as the source of a barrier.
-/// ALL_COMMANDS is a valid stage on every queue family and access flags are not limited
-/// by the family, so this also makes the writes of compute shaders on other queues
-/// available on a queue that only copies. A semaphore wait alone orders execution
-/// only; it does not make writes available.
+/// The writes of all earlier commands on compute+transfer queues as the source of a barrier.
+/// Transfer-only queues use [`TRANSFER_WRITE`] instead because `ALL_COMMANDS` on those queues
+/// does not include shader stages (cross-queue writes are made available and visible by the
+/// timeline semaphore signal/wait).
 pub(crate) const ALL_WRITES: Access = (
     vk::PipelineStageFlags2::ALL_COMMANDS,
     vk::AccessFlags2::from_raw(
