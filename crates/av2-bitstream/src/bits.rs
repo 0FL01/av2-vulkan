@@ -21,6 +21,14 @@ impl<'a> BitReader<'a> {
         self.data.len().saturating_mul(8).saturating_sub(self.pos)
     }
 
+    pub fn skip(&mut self, n: usize) -> Result<()> {
+        if n > self.remaining() {
+            return Err(Error::UnexpectedEnd);
+        }
+        self.pos += n;
+        Ok(())
+    }
+
     pub fn flag(&mut self) -> Result<bool> {
         let byte = *self.data.get(self.pos / 8).ok_or(Error::UnexpectedEnd)?;
         let bit = byte >> (7 - self.pos % 8) & 1;

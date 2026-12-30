@@ -55,15 +55,18 @@ typedef struct
 
 static vlc_fourcc_t ChromaOf(const Av2Picture *pic)
 {
-    static const vlc_fourcc_t table[5][2] = {
-        [AV2_PIXEL_LAYOUT_I400] = { VLC_CODEC_GREY, VLC_CODEC_GREY_10L },
-        [AV2_PIXEL_LAYOUT_I420] = { VLC_CODEC_I420, VLC_CODEC_I420_10L },
-        [AV2_PIXEL_LAYOUT_I422] = { VLC_CODEC_I422, VLC_CODEC_I422_10L },
-        [AV2_PIXEL_LAYOUT_I444] = { VLC_CODEC_I444, VLC_CODEC_I444_10L },
+    static const vlc_fourcc_t table[5][3] = {
+        [AV2_PIXEL_LAYOUT_I400] = { VLC_CODEC_GREY, VLC_CODEC_GREY_10L, VLC_CODEC_GREY_12L },
+        [AV2_PIXEL_LAYOUT_I420] = { VLC_CODEC_I420, VLC_CODEC_I420_10L, VLC_CODEC_I420_12L },
+        [AV2_PIXEL_LAYOUT_I422] = { VLC_CODEC_I422, VLC_CODEC_I422_10L, VLC_CODEC_I422_12L },
+        [AV2_PIXEL_LAYOUT_I444] = { VLC_CODEC_I444, VLC_CODEC_I444_10L, VLC_CODEC_I444_12L },
     };
-    if (pic->layout < 1 || pic->layout > 4 || (pic->bpc != 8 && pic->bpc != 10))
+    if (pic->layout < 1 || pic->layout > 4)
         return 0;
-    return table[pic->layout][pic->bpc == 10];
+    int col = pic->bpc == 8 ? 0 : pic->bpc == 10 ? 1 : pic->bpc == 12 ? 2 : -1;
+    if (col < 0)
+        return 0;
+    return table[pic->layout][col];
 }
 
 static int UpdateFormat(decoder_t *dec, const Av2Picture *pic)

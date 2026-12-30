@@ -205,11 +205,12 @@ ivec4 gdfErrors(ivec2 block, ivec4 sums, int category) {
             for (int i = 0; i < 4; i++) {
                 ivec2 at = block + ivec2(i & 1, i >> 1);
                 ivec2 pair = ivec2(source(at - GDF_TAPS[k]), source(at + GDF_TAPS[k])) - center[i];
-                pair = clamp(pair << (10 - bitDepth), -alpha, alpha);
+                pair = clamp(bitDepth <= 10 ? pair << (10 - bitDepth) : pair >> (bitDepth - 10),
+                    -alpha, alpha);
                 index[i] += clamp(pair.x + pair.y, -512, 511) * weights;
             }
         } else {
-            ivec3 equal = min(sums[k - 18] >> (bitDepth == 8 ? 2 : 4), alpha) * weights;
+            ivec3 equal = min(sums[k - 18] >> (bitDepth - 6), alpha) * weights;
             for (int i = 0; i < 4; i++) index[i] += equal;
         }
     }

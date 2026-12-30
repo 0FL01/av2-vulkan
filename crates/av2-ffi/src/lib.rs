@@ -76,7 +76,7 @@ pub struct Av2Picture {
     /// Coded size of the luma plane; the planes are this large.
     pub coded_width: c_int,
     pub coded_height: c_int,
-    /// Bits per sample: 8 or 10.
+    /// Bits per sample: 8, 10, or 12.
     pub bpc: c_int,
     /// One of `AV2_PIXEL_LAYOUT_*`.
     pub layout: c_int,

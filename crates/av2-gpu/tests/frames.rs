@@ -177,3 +177,85 @@ fn shared_present_context_and_zero_copy_picture_accessors() {
     }
     assert_eq!(context.validation_errors(), 0);
 }
+
+fn rewrite_seq_bit_depth_12(stream: &[u8]) -> Vec<u8> {
+    use av2_bitstream::{BitReader, ObuType, write_obu};
+    let mut out = Vec::with_capacity(stream.len() + 2);
+    for obu in ObuIter::new(stream) {
+        let obu = obu.unwrap();
+        if obu.header.obu_type != ObuType::SequenceHeader {
+            out.extend(write_obu(obu.header.obu_type, obu.payload));
+            continue;
+        }
+        let mut r = BitReader::new(obu.payload);
+        let _seq_header_id = r.uvlc().unwrap();
+        let _profile_idc = r.f(5).unwrap();
+        let single = r.flag().unwrap();
+        let level_idx = r.f(5).unwrap();
+        if level_idx > 3 && !single {
+            let _tier = r.flag().unwrap();
+        }
+        let _chroma_idc = r.uvlc().unwrap();
+        let idc_start = r.position();
+        let _old_idc = r.uvlc().unwrap();
+        let idc_end = r.position();
+
+        let mut bits = Vec::new();
+        let mut reader = BitReader::new(obu.payload);
+        for _ in 0..idc_start {
+            bits.push(reader.flag().unwrap());
+        }
+        // uvlc(2) = 011
+        bits.extend([false, true, true]);
+        reader.skip(idc_end - idc_start).unwrap();
+        while reader.remaining() > 0 {
+            bits.push(reader.flag().unwrap());
+        }
+        while bits.last() == Some(&false) {
+            bits.pop();
+        }
+        while !bits.len().is_multiple_of(8) {
+            bits.push(false);
+        }
+        let mut payload = vec![0u8; bits.len() / 8];
+        for (i, b) in bits.into_iter().enumerate() {
+            if b {
+                payload[i / 8] |= 1 << (7 - i % 8);
+            }
+        }
+        out.extend(write_obu(ObuType::SequenceHeader, &payload));
+    }
+    out
+}
+
+#[test]
+fn twelve_bit_stream_matches_cpu_decoder() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../av2-decoder/tests/data/10bit.obu");
+    let data = rewrite_seq_bit_depth_12(&std::fs::read(path).unwrap());
+
+    let mut cpu = CpuDecoder::default();
+    let mut expected = Vec::new();
+    for obu in ObuIter::new(&data) {
+        expected.extend(cpu.decode(&obu.unwrap()).unwrap());
+    }
+    expected.extend(cpu.finish().unwrap());
+    assert!(!expected.is_empty());
+    assert_eq!(expected[0].bit_depth, 12);
+
+    let context = Context::new().expect("this test needs a Vulkan device");
+    let mut gpu = Decoder::new(&context).unwrap();
+    let mut actual = Vec::new();
+    for obu in ObuIter::new(&data) {
+        actual.extend(gpu.decode(&obu.unwrap()).unwrap());
+    }
+    actual.extend(gpu.finish().unwrap());
+    assert_eq!(actual.len(), expected.len());
+    let mut wrong = Vec::new();
+    for (i, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+        assert_eq!(actual.bit_depth, 12);
+        let found = differences(&actual.read().unwrap(), &expected.planes);
+        wrong.extend(found.iter().map(|d| format!("12-bit frame {i}: {d}")));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(context.validation_errors(), 0);
+}

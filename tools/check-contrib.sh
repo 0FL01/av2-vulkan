@@ -21,12 +21,16 @@ typedef struct vlc_object_t { int unused; } vlc_object_t;
 #define VLC_FOURCC(a,b,c,d) ((vlc_fourcc_t)(a) | ((vlc_fourcc_t)(b)<<8) | ((vlc_fourcc_t)(c)<<16) | ((vlc_fourcc_t)(d)<<24))
 #define VLC_CODEC_GREY VLC_FOURCC('G','R','E','Y')
 #define VLC_CODEC_GREY_10L VLC_FOURCC('G','0','L','1')
+#define VLC_CODEC_GREY_12L VLC_FOURCC('G','2','L','1')
 #define VLC_CODEC_I420 VLC_FOURCC('I','4','2','0')
 #define VLC_CODEC_I420_10L VLC_FOURCC('I','0','L','1')
+#define VLC_CODEC_I420_12L VLC_FOURCC('I','2','L','2')
 #define VLC_CODEC_I422 VLC_FOURCC('I','4','2','2')
 #define VLC_CODEC_I422_10L VLC_FOURCC('I','2','L','1')
+#define VLC_CODEC_I422_12L VLC_FOURCC('I','2','L','3')
 #define VLC_CODEC_I444 VLC_FOURCC('I','4','4','4')
 #define VLC_CODEC_I444_10L VLC_FOURCC('I','4','L','1')
+#define VLC_CODEC_I444_12L VLC_FOURCC('I','4','L','2')
 #define VLC_SUCCESS 0
 #define VLC_EGENERIC -1
 #define VLC_ENOMEM -2
@@ -128,10 +132,10 @@ EOF
 cat > "$tmp/ff/libavutil/pixfmt.h" <<'EOF'
 enum AVPixelFormat {
     AV_PIX_FMT_NONE = -1,
-    AV_PIX_FMT_GRAY8, AV_PIX_FMT_GRAY10LE,
-    AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV420P10LE,
-    AV_PIX_FMT_YUV422P, AV_PIX_FMT_YUV422P10LE,
-    AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P10LE,
+    AV_PIX_FMT_GRAY8, AV_PIX_FMT_GRAY10LE, AV_PIX_FMT_GRAY12LE,
+    AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_YUV420P12LE,
+    AV_PIX_FMT_YUV422P, AV_PIX_FMT_YUV422P10LE, AV_PIX_FMT_YUV422P12LE,
+    AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV444P10LE, AV_PIX_FMT_YUV444P12LE,
 };
 enum AVColorPrimaries { AVCOL_PRI_UNSPECIFIED = 2 };
 enum AVColorTransferCharacteristic { AVCOL_TRC_UNSPECIFIED = 2 };
@@ -221,7 +225,7 @@ int main(void) {
 
     Av2Picture pic;
     assert(av2_get_picture(dec, &pic) == AV2_OK);
-    assert(pic.width > 0 && pic.height > 0 && (pic.bpc == 8 || pic.bpc == 10));
+    assert(pic.width > 0 && pic.height > 0 && (pic.bpc == 8 || pic.bpc == 10 || pic.bpc == 12));
     assert(pic.pts == 12345 && pic.user_data == &tag);
     av2_picture_unref(&pic);
 

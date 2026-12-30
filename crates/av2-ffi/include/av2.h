@@ -51,7 +51,7 @@ typedef struct Av2Picture {
     ptrdiff_t stride[3];       /* row stride in samples (16-bit units); bytes = 2*stride */
     int width, height;          /* visible size in luma samples */
     int coded_width, coded_height; /* coded luma size; the planes are this large */
-    int bpc;                    /* bits per sample: 8 or 10 */
+    int bpc;                    /* bits per sample: 8, 10, or 12 */
     int layout;                 /* AV2_PIXEL_LAYOUT_* */
     uint64_t order_hint;        /* frame order hint (sign-extended from i32) */
     void *internal;             /* owned by the library */

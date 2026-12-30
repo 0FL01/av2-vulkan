@@ -158,6 +158,7 @@ pub enum Event<F = Box<CodedFrame>> {
 /// A frame whose tiles are arriving.
 struct PendingFrame {
     task: FrameTask,
+    header_bits: usize,
     tlayer_id: u8,
     mlayer_id: u8,
 }
@@ -353,7 +354,7 @@ impl StreamParser {
                 let seq = self.sequence()?;
                 let r = &mut BitReader::new(obu.payload);
                 let header = Arc::new(FrameHeader::parse(r, &self.context(&seq, obu))?);
-                self.add_frame(obu, &seq, header)?;
+                self.add_frame(obu, &seq, header, 0)?;
                 if let (BridgeFrame, Some(pending)) = (t, &mut self.current) {
                     pending.task.tiles.push((Vec::new(), false));
                 }
@@ -458,12 +459,16 @@ impl StreamParser {
             }
         }
         let seq = self.sequence()?;
-        let header = self.current.as_ref().map(|c| c.task.header.clone());
-        let group = TileGroup::parse(obu, &self.context(&seq, obu), header.as_deref())?;
+        let current = self.current.as_ref().map(|c| (c.task.header.clone(), c.header_bits));
+        let group = TileGroup::parse(
+            obu,
+            &self.context(&seq, obu),
+            current.as_ref().map(|(h, bits)| (&**h, *bits)),
+        )?;
         #[cfg(test)]
         tests::write_header_again(obu, &seq, &group);
         if let Some(header) = group.header {
-            self.add_frame(obu, &seq, header)?;
+            self.add_frame(obu, &seq, header, group.header_bits)?;
         }
         let pending = self.current.as_mut().ok_or(Error::Invalid("missing frame header"))?;
         let tiles = &mut pending.task.tiles;
@@ -510,6 +515,7 @@ impl StreamParser {
         obu: &Obu,
         seq: &Arc<SequenceHeader>,
         header: Arc<FrameHeader>,
+        header_bits: usize,
     ) -> Result<()> {
         self.check_size(header.width, header.height)?;
         let layer = usize::from(obu.header.mlayer_id);
@@ -545,14 +551,14 @@ impl StreamParser {
             symbols: SharedSymbols::default(),
         };
         let (tlayer_id, mlayer_id) = (obu.header.tlayer_id, obu.header.mlayer_id);
-        self.current = Some(PendingFrame { task, tlayer_id, mlayer_id });
+        self.current = Some(PendingFrame { task, header_bits, tlayer_id, mlayer_id });
         Ok(())
     }
 
     /// The reference frame update process of section 7.23 and the output of the frame.
     fn finish_frame(&mut self, events: &mut Vec<Event<FrameTask>>) -> Result<()> {
         let pending = self.current.take().ok_or(Error::Invalid("missing frame header"))?;
-        let PendingFrame { task, tlayer_id, mlayer_id } = pending;
+        let PendingFrame { task, tlayer_id, mlayer_id, .. } = pending;
         let h = &task.header;
         let reference = Arc::new(RefFrame {
             id: task.id,
@@ -931,5 +937,229 @@ mod tests {
         }
         println!("{headers} sequence headers, {FRAME_HEADERS:?} frame headers");
         assert!(count > 20 && headers > 20);
+    }
+
+    /// Rewrites `bit_depth_idc` in a sequence header payload (`1` = 8-bit, `0` = 10-bit,
+    /// `2` = 12-bit) and returns the new payload with trailing bits.
+    fn rewrite_seq_bit_depth(payload: &[u8], new_idc: u32) -> Vec<u8> {
+        let mut r = BitReader::new(payload);
+        let _seq_header_id = r.uvlc().unwrap();
+        let _profile_idc = r.f(5).unwrap();
+        let single = r.flag().unwrap();
+        let level_idx = r.f(5).unwrap();
+        if level_idx > 3 && !single {
+            let _tier = r.flag().unwrap();
+        }
+        let _chroma_idc = r.uvlc().unwrap();
+        let idc_start = r.position();
+        let _old_idc = r.uvlc().unwrap();
+        let idc_end = r.position();
+
+        // Copy bits before bit_depth_idc, emit new uvlc, copy remaining bits up to trailing 1.
+        let mut bits = Vec::new();
+        let mut reader = BitReader::new(payload);
+        for _ in 0..idc_start {
+            bits.push(reader.flag().unwrap());
+        }
+        let code = new_idc + 1;
+        let len = 32 - code.leading_zeros();
+        for _ in 0..len - 1 {
+            bits.push(false);
+        }
+        for i in (0..len).rev() {
+            bits.push((code >> i) & 1 != 0);
+        }
+        reader.skip(idc_end - idc_start).unwrap();
+        while reader.remaining() > 0 {
+            bits.push(reader.flag().unwrap());
+        }
+        // Strip existing trailing zero padding after trailing 1 if byte-length changed.
+        while bits.last() == Some(&false) {
+            bits.pop();
+        }
+        while !bits.len().is_multiple_of(8) {
+            bits.push(false);
+        }
+        let mut out = vec![0u8; bits.len() / 8];
+        for (i, b) in bits.into_iter().enumerate() {
+            if b {
+                out[i / 8] |= 1 << (7 - i % 8);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn parses_12bit_sequence_header() {
+        let data = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../av2-decoder/tests/data/10bit.obu"
+        ))
+        .unwrap();
+        let seq_obu = ObuIter::new(&data)
+            .map(Result::unwrap)
+            .find(|o| o.header.obu_type == ObuType::SequenceHeader)
+            .unwrap();
+        let orig = SequenceHeader::parse(&seq_obu).unwrap();
+        assert_eq!(orig.bit_depth, 10);
+
+        let rewritten = rewrite_seq_bit_depth(seq_obu.payload, 2);
+        let obu_bytes = crate::write_obu(ObuType::SequenceHeader, &rewritten);
+        let parsed_obu = ObuIter::new(&obu_bytes).next().unwrap().unwrap();
+        let seq12 = SequenceHeader::parse(&parsed_obu).unwrap();
+        assert_eq!(seq12.bit_depth, 12);
+        assert_eq!(seq12.max_frame_width, orig.max_frame_width);
+        assert_eq!(seq12.max_frame_height, orig.max_frame_height);
+        assert_eq!(255 + 24 * (i32::from(seq12.bit_depth) - 8), 351);
+    }
+
+    #[test]
+    fn repeated_frame_header_matches_original_stream() {
+        let data = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../av2-decoder/tests/data/tiles.obu"
+        ))
+        .unwrap();
+        let obus: Vec<_> = ObuIter::new(&data).map(Result::unwrap).collect();
+        let mut ref_parser = StreamParser::default();
+        let mut ref_frame = None;
+        let mut seq_payload = Vec::new();
+        let mut tg_obu_type = None;
+        let mut tg_payload = Vec::new();
+        let mut header_bits = 0usize;
+        let mut tile_count = 0usize;
+        let mut tile_size_bytes = 0usize;
+        let mut bits_for_idx = 0u32;
+
+        for obu in &obus {
+            if obu.header.obu_type == ObuType::SequenceHeader {
+                seq_payload = obu.payload.to_vec();
+            }
+            if obu.header.obu_type.is_tile_group() && tg_obu_type.is_none() {
+                let seq = ref_parser.sequence().unwrap();
+                let group = TileGroup::parse(obu, &ref_parser.context(&seq, obu), None).unwrap();
+                if let Some(h) = &group.header
+                    && h.tiles.count() > 1
+                {
+                    tg_obu_type = Some(obu.header.obu_type);
+                    tg_payload = obu.payload.to_vec();
+                    header_bits = group.header_bits;
+                    tile_count = h.tiles.count();
+                    tile_size_bytes = h.tile_size_bytes as usize;
+                    bits_for_idx = h.tiles.cols_log2 + h.tiles.rows_log2;
+                }
+            }
+            for event in ref_parser.parse(obu).unwrap() {
+                if let Event::Decode(f) = event {
+                    ref_frame = Some(f);
+                }
+            }
+        }
+        assert!(tile_count > 1, "expected multi-tile stream");
+        let ref_frame = ref_frame.unwrap();
+        let tg_type = tg_obu_type.unwrap();
+
+        // Parse tile slices from the original tile group OBU.
+        let mut r = BitReader::new(&tg_payload);
+        assert!(r.flag().unwrap()); // is_first_tile_group
+        let mut hdr_bits_vec = Vec::with_capacity(header_bits);
+        for _ in 0..header_bits {
+            hdr_bits_vec.push(r.flag().unwrap());
+        }
+        assert!(!r.flag().unwrap()); // tile_indices_present == 0 (all tiles)
+        r.byte_alignment().unwrap();
+        let mut rest = &tg_payload[r.position() / 8..];
+        let mut raw_tiles = Vec::new();
+        for _ in 0..tile_count - 1 {
+            let (sz_bytes, after) = rest.split_at(tile_size_bytes);
+            let sz = sz_bytes.iter().rev().fold(0usize, |v, &b| v << 8 | usize::from(b)) + 1;
+            let (tile, after) = after.split_at(sz);
+            raw_tiles.push(tile);
+            rest = after;
+        }
+        raw_tiles.push(rest);
+
+        // Helper to push MSB-first bits.
+        let push_bits = |bits: &mut Vec<bool>, val: u32, n: u32| {
+            for i in (0..n).rev() {
+                bits.push((val >> i) & 1 != 0);
+            }
+        };
+        let pack = |bits: &[bool]| -> Vec<u8> {
+            let mut out = vec![0u8; bits.len().div_ceil(8)];
+            for (i, &b) in bits.iter().enumerate() {
+                if b {
+                    out[i / 8] |= 1 << (7 - i % 8);
+                }
+            }
+            out
+        };
+
+        // First tile group: tile 0 only.
+        let mut b1 = vec![true]; // is_first_tile_group = 1
+        b1.extend_from_slice(&hdr_bits_vec);
+        b1.push(true); // tile_indices_present = 1
+        push_bits(&mut b1, 0, bits_for_idx);
+        push_bits(&mut b1, 0, bits_for_idx);
+        while !b1.len().is_multiple_of(8) {
+            b1.push(false);
+        }
+        let mut p1 = pack(&b1);
+        p1.extend_from_slice(raw_tiles[0]);
+
+        // Second tile group: is_first = 0, send_uncompressed_header_flag = 1, repeated header.
+        let mut b2 = vec![false, true]; // !first, repeated header
+        b2.extend_from_slice(&hdr_bits_vec);
+        b2.push(true); // tile_indices_present = 1
+        push_bits(&mut b2, 1, bits_for_idx);
+        push_bits(&mut b2, (tile_count - 1) as u32, bits_for_idx);
+        while !b2.len().is_multiple_of(8) {
+            b2.push(false);
+        }
+        let mut p2 = pack(&b2);
+        for (i, tile) in raw_tiles[1..].iter().enumerate() {
+            if i + 1 < raw_tiles[1..].len() {
+                let sz = tile.len() - 1;
+                for b in 0..tile_size_bytes {
+                    p2.push((sz >> (8 * b)) as u8);
+                }
+            }
+            p2.extend_from_slice(tile);
+        }
+
+        let mut split_stream = crate::write_obu(ObuType::SequenceHeader, &seq_payload);
+        split_stream.extend(crate::write_obu(tg_type, &p1));
+        split_stream.extend(crate::write_obu(tg_type, &p2));
+
+        let mut parser = StreamParser::default();
+        let mut got_frame = None;
+        for obu in ObuIter::new(&split_stream) {
+            for event in parser.parse(&obu.unwrap()).unwrap() {
+                if let Event::Decode(f) = event {
+                    got_frame = Some(f);
+                }
+            }
+        }
+        let got_frame = got_frame.unwrap();
+        assert_eq!(got_frame.parsed.blocks.len(), ref_frame.parsed.blocks.len());
+        assert_eq!(got_frame.parsed.tx_blocks.len(), ref_frame.parsed.tx_blocks.len());
+        assert_eq!(got_frame.parsed.coefs, ref_frame.parsed.coefs);
+
+        // Negative case: repeated frame header with no current frame must error.
+        let mut bad_parser = StreamParser::default();
+        let seq_obu_bytes = crate::write_obu(ObuType::SequenceHeader, &seq_payload);
+        bad_parser.parse(&ObuIter::new(&seq_obu_bytes).next().unwrap().unwrap()).unwrap();
+        let bad_tg_bytes = crate::write_obu(tg_type, &p2);
+        let bad_tg = ObuIter::new(&bad_tg_bytes).next().unwrap().unwrap();
+        assert!(bad_parser.parse(&bad_tg).is_err());
+
+        // Negative case: truncated repeated header must error.
+        let mut trunc_parser = StreamParser::default();
+        trunc_parser.parse(&ObuIter::new(&seq_obu_bytes).next().unwrap().unwrap()).unwrap();
+        let tg1_bytes = crate::write_obu(tg_type, &p1);
+        trunc_parser.parse(&ObuIter::new(&tg1_bytes).next().unwrap().unwrap()).unwrap();
+        let trunc_bytes = crate::write_obu(tg_type, &[0x40]); // is_first=0, repeated=1, truncated
+        let trunc_tg = ObuIter::new(&trunc_bytes).next().unwrap().unwrap();
+        assert!(trunc_parser.parse(&trunc_tg).is_err());
     }
 }

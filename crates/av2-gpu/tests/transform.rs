@@ -49,7 +49,7 @@ fn check(pass: &mut TransformPass, bit_depth: u32) -> usize {
 fn gpu_matches_scalar_model() {
     let context = Context::new().expect("this test needs a Vulkan device");
     let mut pass = TransformPass::new(&context).unwrap();
-    let blocks = check(&mut pass, 8) + check(&mut pass, 10);
+    let blocks = check(&mut pass, 8) + check(&mut pass, 10) + check(&mut pass, 12);
     println!("{blocks} blocks match on {}", context.device_name());
     assert_eq!(context.validation_errors(), 0);
 }

@@ -52,6 +52,14 @@ static enum AVPixelFormat map_pix_fmt(const Av2Picture *pic)
         case AV2_PIXEL_LAYOUT_I444: return AV_PIX_FMT_YUV444P10LE;
         default: return AV_PIX_FMT_NONE;
         }
+    } else if (pic->bpc == 12) {
+        switch (pic->layout) {
+        case AV2_PIXEL_LAYOUT_I400: return AV_PIX_FMT_GRAY12LE;
+        case AV2_PIXEL_LAYOUT_I420: return AV_PIX_FMT_YUV420P12LE;
+        case AV2_PIXEL_LAYOUT_I422: return AV_PIX_FMT_YUV422P12LE;
+        case AV2_PIXEL_LAYOUT_I444: return AV_PIX_FMT_YUV444P12LE;
+        default: return AV_PIX_FMT_NONE;
+        }
     }
     return AV_PIX_FMT_NONE;
 }

@@ -184,6 +184,7 @@ pub struct FrameHeader {
 pub struct TileGroup<'a> {
     /// Present in the first tile group of a frame.
     pub header: Option<Arc<FrameHeader>>,
+    pub(crate) header_bits: usize,
     pub first_tile: usize,
     pub tiles: Vec<TileData<'a>>,
 }
@@ -218,7 +219,7 @@ impl QuantParams {
             if enabled && r.flag()? { r.su(7) } else { Ok(0) }
         };
         let base_q_idx = r.f(if seq.bit_depth == 8 { 8 } else { 9 })? as i32;
-        let max_q = if seq.bit_depth == 8 { 255 } else { 255 + 2 * 24 };
+        let max_q = 255 + 24 * (i32::from(seq.bit_depth) - 8);
         if base_q_idx > max_q {
             return Err(Error::Invalid("base_q_idx"));
         }
@@ -509,7 +510,7 @@ impl FrameHeader {
                 base_q_idx: 0,
                 dc_delta: [0; 3],
                 ac_delta: [0; 3],
-                max_q: if seq.bit_depth == 8 { 255 } else { 255 + 2 * 24 },
+                max_q: 255 + 24 * (i32::from(seq.bit_depth) - 8),
             },
             segmentation: None,
             segmentation_update_map: false,
@@ -1097,11 +1098,12 @@ fn read_frame_filters(
 }
 
 impl<'a> TileGroup<'a> {
-    /// tile_group_obu(). `current` is the header of the frame being decoded, if any.
+    /// tile_group_obu(). `current` is the header (and its encoded bit length)
+    /// of the frame being decoded, if any.
     pub(crate) fn parse(
         obu: &Obu<'a>,
         cx: &HeaderContext,
-        current: Option<&FrameHeader>,
+        current: Option<(&FrameHeader, usize)>,
     ) -> Result<Self> {
         if !obu.header.obu_type.is_tile_group() {
             return Err(Error::Invalid("not a tile group OBU"));
@@ -1109,15 +1111,23 @@ impl<'a> TileGroup<'a> {
         let r = &mut BitReader::new(obu.payload);
         let first = r.flag()?;
         let mut header = None;
+        let mut header_bits = 0;
         if first {
+            let start = r.position();
             header = Some(Arc::new(FrameHeader::parse(r, cx)?));
+            header_bits = r.position() - start;
         } else if r.flag()? {
-            return Err(Error::Unsupported("repeated frame header"));
+            let (_, prev_bits) = current.ok_or(Error::Invalid("missing frame header"))?;
+            r.skip(prev_bits)?;
+            header_bits = prev_bits;
         }
-        let frame = header.as_deref().or(current).ok_or(Error::Invalid("missing frame header"))?;
+        let frame = header
+            .as_deref()
+            .or_else(|| current.map(|(h, _)| h))
+            .ok_or(Error::Invalid("missing frame header"))?;
         if frame.inter.as_ref().is_some_and(|inter| inter.is_copy) {
             let tiles = vec![TileData { data: &[], active: false }];
-            return Ok(Self { header, first_tile: 0, tiles });
+            return Ok(Self { header, header_bits, first_tile: 0, tiles });
         }
         let count = frame.tiles.count();
         let (mut start, mut end) = (0, count - 1);
@@ -1154,6 +1164,6 @@ impl<'a> TileGroup<'a> {
             return Err(Error::UnexpectedEnd);
         }
         tiles.push(TileData { data, active: active[end - start] });
-        Ok(Self { header, first_tile: start, tiles })
+        Ok(Self { header, header_bits, first_tile: start, tiles })
     }
 }

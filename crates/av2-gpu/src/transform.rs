@@ -350,7 +350,7 @@ impl TransformPass {
         part: usize,
         bit_depth: u32,
     ) {
-        assert!(matches!(bit_depth, 8 | 10));
+        assert!(matches!(bit_depth, 8 | 10 | 12));
         let max_groups = self.context.limits.max_compute_work_group_count[0] as usize;
         let earlier = batch.parts[..part].iter().flat_map(BTreeMap::values);
         let mut first = earlier.map(Vec::len).sum::<usize>() as i32;

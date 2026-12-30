@@ -250,6 +250,7 @@ impl SequenceHeader {
         let bit_depth = match r.uvlc()? {
             0 => 10,
             1 => 8,
+            2 => 12,
             _ => return Err(Error::Unsupported("bit_depth_idc")),
         };
         let (mut lcr_id, mut still_picture) = (0, true);
