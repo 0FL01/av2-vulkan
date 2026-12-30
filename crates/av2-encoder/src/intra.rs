@@ -12,8 +12,8 @@
 //! or bit, in the order the parser asks for them. With the sequence header's
 //! `enable_mrls` (av2enc's AV2_MRL=1), directional luma modes also search the outer
 //! MRL reference lines 1..=3 and code the mrl_index symbol.
-use crate::rate::{PartKind, RateModel, model_on};
-use av2_bitstream::{FrameHeader, Result, SequenceHeader, Symbols};
+use crate::rate::{PartKind, RateModel, model_on, qp_lambda_scale, qp_scale_start};
+use av2_bitstream::{FrameHeader, FrameType, Result, SequenceHeader, Symbols};
 use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
 use av2_dsp::plane::Plane;
 use av2_dsp::scan::{TxClass, scan};
@@ -625,7 +625,7 @@ fn choose_inter_node(
         Some(2) => w >= 32 && h >= 32,
         _ => true,
     };
-    let split_cost = scaled(SPLIT_COST);
+    let split_cost = scaled_q(SPLIT_COST, header);
     // (kind, kid width, kid height) of every offered split. The 4-way square split
     // codes two symbols per level, HORZ/VERT one, so with rect partitions the
     // square split costs twice as much (as in the intra search).
@@ -857,6 +857,32 @@ fn eval_inter_leaf(
             }
         }
     }
+    // Code the MV only when its distortion gain beats the bit cost of its mvd
+    // symbols (priced like every other symbol, with the per-qindex factor): at high
+    // qindex a small MV refinement is not worth its bits, so the leaf falls back
+    // to the predicted MV (NEARMV), like AVM's inter frames at high qp.
+    {
+        let mvd = [mv8[0] - parent_mv8[0], mv8[1] - parent_mv8[1]];
+        // Only at high qindex (above AV2_QP_SCALE_START): below it the stream stays
+        // exactly as before.
+        if mvd != [0, 0] && f64::from(header.quant.base_q_idx) > qp_scale_start() {
+            let mv_precision = header.inter.as_ref().map_or(4, |i| i.mv_precision);
+            let cost = match rate {
+                // lambda * bits, in the same squared-error units as best_err.
+                Some(rm) => rm.lambda * rm.mv_bits(mvd, mv_precision),
+                None => {
+                    // A rough bit count of the mvd, in symbol-cost units.
+                    let m = mvd[0].unsigned_abs().max(mvd[1].unsigned_abs());
+                    scaled_q(SYM * (6 + 2 * m.max(1).ilog2() as i64), header) as f64
+                }
+            };
+            let zero_err = sse_clamped(cur.y, width, bx, by, w, h, &pred_at(parent_mv8));
+            if best_err as f64 + cost >= zero_err as f64 {
+                mv8 = parent_mv8;
+                best_err = zero_err;
+            }
+        }
+    }
     // The decoder clips the prediction to the sample range when storing it.
     let pred_y = pred_at(mv8).into_iter().map(|v| v.clamp(0, 255)).collect::<Vec<i32>>();
     // Chroma at half resolution: 1/16 chroma samples = 1/8 luma samples.
@@ -957,7 +983,7 @@ fn eval_inter_leaf(
             error = if skip { skip_rd } else { res_rd };
         }
         None => {
-            skip = res_err + scaled(rate_cost) >= skip_err;
+            skip = res_err + scaled_q(rate_cost, header) >= skip_err;
             error = if skip { skip_err } else { res_err };
         }
     }
@@ -969,7 +995,7 @@ fn eval_inter_leaf(
         let raw_nonzero =
             ry.iter().chain(ru.iter()).chain(rv.iter()).filter(|&&r| r != 0).count() as i64;
         let txs = (w / 4 * h / 4) + 2 * (w / 8 * h / 8);
-        let lossless_cost = scaled(raw_nonzero * 2 * SYM + txs as i64 * SYM);
+        let lossless_cost = scaled_q(raw_nonzero * 2 * SYM + txs as i64 * SYM, header);
         let lossless_rd = match rate {
             Some(rm) => {
                 let bsize = sub_block(w, h);
@@ -1462,17 +1488,32 @@ fn inter_rect_level() -> Option<u32> {
     }
 }
 
-/// AV2_RD_SCALE multiplies every per-symbol RD cost. With the rate model (the default,
+/// AV2_RD_SCALE multiplies every per-symbol RD cost. With the rate model (AV2_RD_MODEL=1,
 /// see [`crate::rate`]) it multiplies the lambda — unset then it is 1.0, AVM's own
-/// rdmult formula. Without the model (AV2_RD_MODEL=0) it multiplies the legacy fixed
-/// per-symbol costs, where the scale is 4.0 with the extended partition/tx search
-/// (AV2_TX_PART / AV2_INTER_RECT, on by default) and 1.0 with the plain search, which
-/// is what those costs were calibrated with; larger values make splits and residuals
-/// cost relatively more bits.
+/// rdmult formula. Without the model it multiplies the legacy fixed per-symbol costs,
+/// where the scale is 4.0 with the extended partition/tx search (AV2_TX_PART /
+/// AV2_INTER_RECT, on by default) and 1.0 with the plain search, which is what those
+/// costs were calibrated with; larger values make splits and residuals cost
+/// relatively more bits. `scaled_q` additionally applies the frame's per-qindex
+/// factor (AV2_QP_SCALE_MAX / AV2_QP_SCALE_INTER_MAX).
 fn scaled(cost: i64) -> i64 {
     // Unused while the rate model is on; there AV2_RD_SCALE multiplies the lambda.
     let default = if tx_part_on() || inter_rect_level().is_some() { 4.0 } else { 1.0 };
     (cost as f64 * env_f64("AV2_RD_SCALE").unwrap_or(default)) as i64
+}
+
+/// The per-qindex multiplier of the fixed symbol costs (legacy path; with the rate model
+/// the same factor multiplies the lambda, see [`crate::rate::qp_lambda_scale`]). At
+/// high qindex the partition/tx-split symbols cost relatively more, so the search keeps
+/// large leaves — like AVM's encoder, which at high qp keeps ~64x64 blocks with one
+/// large transform instead of splitting into many small ones.
+fn qp_cost_scale(header: &FrameHeader) -> f64 {
+    qp_lambda_scale(header.quant.base_q_idx, header.frame_type == FrameType::Inter)
+}
+
+/// `scaled` with the frame's per-qindex factor applied.
+fn scaled_q(cost: i64, header: &FrameHeader) -> i64 {
+    (scaled(cost) as f64 * qp_cost_scale(header)) as i64
 }
 
 /// The joint mode of a luma mode: non-directional modes are their REORDERED_Y_MODE
@@ -2189,7 +2230,7 @@ impl<'a> Ctx<'a> {
         // AV2_RECT_PART=1 also offers the 2-way HORZ/VERT splits (sub-blocks keep both
         // dimensions >= 16, so no implied rect types or chroma offsets arise).
         let (w, h) = (pos.size.width(), pos.size.height());
-        let split_cost = scaled(SPLIT_COST);
+        let split_cost = scaled_q(SPLIT_COST, self.sh.header);
         let mut options: Vec<(Part, av2_bitstream::BlockSize)> = Vec::new();
         if w > 16 && h > 16 {
             options.push((Part::Split, sub_block(w / 2, h / 2)));
@@ -2415,7 +2456,7 @@ impl<'a> Ctx<'a> {
             self.full_candidate(pos, 0, ym, part)
         });
         let rm = self.sh.rate.as_ref();
-        let tx_split_cost = scaled(TX_SPLIT_COST);
+        let tx_split_cost = scaled_q(TX_SPLIT_COST, self.sh.header);
         let mut y: Option<(i64, Cand)> = None;
         for (i, result) in results.into_iter().enumerate() {
             let cand = result?;
@@ -2597,7 +2638,7 @@ impl<'a> Ctx<'a> {
             // ~2k error units per symbol the split costs above use. It fires when the
             // quantized candidate degenerates to prediction-only (high qp on detailed
             // blocks), where its error exceeds this cost.
-            let lossless_cost = scaled(nonzero * 2 * SYM + txs as i64 * SYM);
+            let lossless_cost = scaled_q(nonzero * 2 * SYM + txs as i64 * SYM, self.sh.header);
             let lossless_rd = match rm {
                 Some(rm) => rm.rd(0, ll_coef_bits + seg1_bits + rm.dpcm_bits()),
                 None => lossless_cost,

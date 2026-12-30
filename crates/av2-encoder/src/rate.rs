@@ -9,6 +9,16 @@
 //!
 //! With the model on, `AV2_RD_SCALE` multiplies the lambda (default 1.0, AVM's formula).
 //!
+//! The lambda can also be rescaled only at high quantizers, where AVM's encoder keeps
+//! large leaves (64x64 blocks with one large transform and a few big coefficients)
+//! while a flat lambda splits deep into small blocks whose per-transform symbols cost
+//! more than the distortion they save. `qp_lambda_scale` ramps an extra multiplier
+//! in from `AV2_QP_SCALE_START` (default 128) up to `AV2_QP_SCALE_MAX` (default 1.0,
+//! i.e. off) at qindex 255; inter frames use `AV2_QP_SCALE_INTER_MAX` instead (so the
+//! inter partition/MV symbols can be priced differently, keeping inter leaves near
+//! 64x64 at high qp). The same factor multiplies the legacy fixed per-symbol costs
+//! (see `scaled_q` in intra.rs).
+//!
 //! The contexts that depend on earlier symbols of the same tile (the adapted CDFs, the
 //! above/left coefficient levels of neighbouring transforms, the neighbor block sizes
 //! and skip flags) are approximated: the model uses the initial CDFs, zero above/left
@@ -24,7 +34,7 @@ use av2_bitstream::tables::lookup::{
     SIG_REF_DIFF_OFFSET, SIZE_TO_TX_PART_GROUP_LOOKUP, SIZE_TO_TX_TYPE_GROUP_VERT_AND_HORZ,
     TX_SIZE_SQR, TX_SIZE_SQR_UP,
 };
-use av2_bitstream::{BlockSize, FrameHeader, SequenceHeader};
+use av2_bitstream::{BlockSize, FrameHeader, FrameType, SequenceHeader};
 use av2_dsp::scan::{TxClass, scan};
 use av2_dsp::transform::TxSize;
 
@@ -82,6 +92,28 @@ pub fn model_on() -> bool {
     std::env::var_os("AV2_RD_MODEL").is_some_and(|v| v != "0")
 }
 
+/// The qindex from which the per-qindex factor applies: AV2_QP_SCALE_START, default 128.
+pub fn qp_scale_start() -> f64 {
+    env_f64("AV2_QP_SCALE_START").unwrap_or(128.0)
+}
+
+/// The extra lambda multiplier of a frame at `base_q_idx`: 1.0 up to
+/// `AV2_QP_SCALE_START` (default 128), then a linear ramp to the max at qindex 255.
+/// Key/intra frames use `AV2_QP_SCALE_MAX` (default 1.0 = off), inter frames
+/// `AV2_QP_SCALE_INTER_MAX` (default: the intra max) — at high qp the inter partition
+/// and MV symbols can be priced higher so the leaves stay near 64x64, like AVM's.
+pub fn qp_lambda_scale(base_q_idx: i32, is_inter: bool) -> f64 {
+    let start = qp_scale_start();
+    let max = env_f64(if is_inter { "AV2_QP_SCALE_INTER_MAX" } else { "AV2_QP_SCALE_MAX" })
+        .or_else(|| env_f64("AV2_QP_SCALE_MAX"))
+        .unwrap_or(1.0);
+    let q = f64::from(base_q_idx.clamp(0, 255));
+    if max == 1.0 || q <= start {
+        return 1.0;
+    }
+    1.0 + (max - 1.0) * ((q - start) / (255.0 - start)).min(1.0)
+}
+
 impl RateModel {
     /// Builds the model of `header`, or `None` with `AV2_RD_MODEL=0` (the legacy fixed
     /// per-symbol costs).
@@ -96,7 +128,9 @@ impl RateModel {
         // squared-error units.
         let q = header.quant.quantizer(header.qindex(0, None), header.quant.dc_delta[0]);
         let rdmult = ((i64::from(q) * i64::from(q) * 84 / 32) + 32) & !63;
-        let lambda = (rdmult >> 11).max(1) as f64 * scale;
+        let qscale =
+            qp_lambda_scale(header.quant.base_q_idx, header.frame_type == FrameType::Inter);
+        let lambda = (rdmult >> 11).max(1) as f64 * scale * qscale;
         // The coefficient CDF set init_coeff_cdfs() picks by base_q_idx (Cdfs::new).
         let set = match header.quant.base_q_idx {
             ..=90 => 0,

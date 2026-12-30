@@ -16,6 +16,17 @@ are inter frames with integer + half-pel motion estimation against the previous
   encoded stream does not depend on it.
 - `AV2_INTER_SPLIT=0` — disable the inter partition search; `=32` stops at 32x32 leaves
   (default: leaves down to 16x16).
+- At `base_q_idx` above `AV2_QP_SCALE_START` (default 128) an inter leaf codes its MV
+  only when the distortion gain beats the bit cost of the mvd symbols, so at high qp
+  the leaf falls back to the predicted MV (NEARMV) instead of spending bits on small
+  refinements — like AVM's inter frames at high qp.
+- `AV2_QP_SCALE_MAX` / `AV2_QP_SCALE_INTER_MAX` — an extra per-qindex multiplier of the
+  RD symbol costs (the rate-model lambda with `AV2_RD_MODEL=1`, else the fixed
+  per-symbol costs), ramped in linearly from `AV2_QP_SCALE_START` (default 128) to the
+  max at qindex 255 (default 1.0 = off; inter frames use `AV2_QP_SCALE_INTER_MAX`,
+  defaulting to the intra max). At high qp this prices partition/tx-split/MV symbols
+  higher, biasing the search toward large leaves (~64x64 with one large transform, as
+  AVM does) instead of deep splits whose per-transform symbols cost more than they save.
 - `AV2_INTER_RECT` — offer the 2-way HORZ/VERT partitions in the inter search, not just
   the 4-way square split, with a wider integer ME window for sub-blocks. On by default
   at full depth; `=0` restores square-only splits, `=1`/`=2` limit the depth (1: only
