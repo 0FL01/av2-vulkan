@@ -213,6 +213,8 @@ fn host_frame(picture: &av2_gpu::Picture) -> Result<Frame, String> {
         chroma_format: picture.chroma_format,
         order_hint: picture.order_hint,
         color: picture.color,
+        timing: picture.timing,
+        sar: picture.sar,
         planes: picture.read().map_err(|e| e.to_string())?,
     })
 }

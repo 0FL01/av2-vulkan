@@ -1,15 +1,16 @@
-//! av2play: plays a length-delimited AV2 stream in a window.
+//! av2play: plays a length-delimited AV2 stream (`.obu` or `.ivf`) in a window.
 //!
-//!     av2play <input.obu> [--fps N] [--cpu] [--loop]
+//!     av2play <input.obu|input.ivf> [--fps N] [--cpu] [--loop] [--uncapped] [--gpu <name>]
 //!
 //! Decodes on the GPU (Vulkan compute) when a device is available, sharing the
 //! device with the presenter for zero-copy display, else falls back to the CPU.
-//! `--fps` sets the frame rate, since raw OBU streams carry no timing (default 25).
-//! Controls: Space pauses/resumes, Q or Esc exits.
+//! Frame rate priority: `--fps` > IVF header > `ContentInterpretation` timing > 25 fps.
+//! Controls: Space pauses/resumes, `.`/Right steps one frame while paused,
+//! R restarts, F/F11 toggles fullscreen, Q or Esc exits.
 
 mod present;
 
-use av2_bitstream::{Obu, extract_obu_bytes, leb128};
+use av2_bitstream::{Obu, TimingInfo, extract_obu_bytes, leb128};
 use av2_decoder::{Decoder as CpuDecoder, Frame};
 use present::Presenter;
 use std::collections::VecDeque;
@@ -20,7 +21,7 @@ use winit::application::ApplicationHandler;
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 #[cfg(feature = "gpu")]
 use av2_gpu::{Context, Decoder as GpuDecoder};
@@ -47,6 +48,14 @@ impl ShownFrame {
             Self::Gpu(picture) => picture.height,
         }
     }
+
+    fn timing(&self) -> Option<TimingInfo> {
+        match self {
+            Self::Cpu(frame) => frame.timing,
+            #[cfg(feature = "gpu")]
+            Self::Gpu(picture) => picture.timing,
+        }
+    }
 }
 
 enum Dec {
@@ -57,11 +66,14 @@ enum Dec {
 
 impl Dec {
     #[cfg(feature = "gpu")]
-    fn open(use_gpu: bool) -> Result<(Self, Option<Arc<Context>>, &'static str), String> {
+    fn open(
+        use_gpu: bool,
+        gpu_name: Option<String>,
+    ) -> Result<(Self, Option<Arc<Context>>, &'static str), String> {
         if use_gpu {
             let instance_exts = Presenter::instance_extensions();
             let device_exts = Presenter::device_extensions();
-            if let Ok(context) = Context::with_present(None, &instance_exts, device_exts)
+            if let Ok(context) = Context::with_present(gpu_name, &instance_exts, device_exts)
                 && let Ok(decoder) = GpuDecoder::new(&context)
             {
                 return Ok((Self::Gpu(Some(Box::new(decoder))), Some(context), "GPU"));
@@ -71,7 +83,7 @@ impl Dec {
     }
 
     #[cfg(not(feature = "gpu"))]
-    fn open(_use_gpu: bool) -> Result<(Self, &'static str), String> {
+    fn open(_use_gpu: bool, _gpu_name: Option<String>) -> Result<(Self, &'static str), String> {
         Ok((Self::Cpu(Box::default()), "CPU"))
     }
 
@@ -138,7 +150,10 @@ struct App {
     shown: VecDeque<ShownFrame>,
     eos: bool,
     looping: bool,
+    uncapped: bool,
     paused: bool,
+    step_once: bool,
+    fps_locked: bool,
     // Drop presenter (and its VkSurfaceKHR) before the window.
     presenter: Option<Presenter>,
     window: Option<Arc<Window>>,
@@ -161,6 +176,9 @@ impl App {
         if let Some(fps) = self.measured_fps {
             title.push_str(&format!(" — {fps:.1} fps"));
         }
+        if self.uncapped {
+            title.push_str(" [UNCAPPED]");
+        }
         if self.paused {
             title.push_str(" [PAUSED]");
         }
@@ -171,6 +189,10 @@ impl App {
         self.index = 0;
         self.eos = false;
         self.shown.clear();
+        let now = Instant::now();
+        self.next_frame = now;
+        self.fps_window_start = now;
+        self.fps_window_frames = 0;
         #[cfg(feature = "gpu")]
         if let Some(context) = &self.gpu_context {
             let decoder = GpuDecoder::new(context).map_err(|e| e.to_string())?;
@@ -200,7 +222,11 @@ impl App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+        event_loop.set_control_flow(if self.uncapped {
+            ControlFlow::Poll
+        } else {
+            ControlFlow::WaitUntil(self.next_frame)
+        });
         let window = event_loop
             .create_window(Window::default_attributes().with_title("av2play"))
             .expect("create window");
@@ -208,21 +234,21 @@ impl ApplicationHandler for App {
         // A local, so that what it holds is dropped before the window in every edition.
         #[cfg(feature = "gpu")]
         let presenter = if let Some(context) = &self.gpu_context {
-            match Presenter::with_context(&window, context.clone()) {
+            match Presenter::with_context(&window, context.clone(), self.uncapped) {
                 Ok(presenter) => Ok(presenter),
                 Err(e) => {
                     eprintln!("av2play: shared GPU present unavailable ({e}), falling back to CPU");
                     self.decoder = Dec::Cpu(Box::default());
                     self.gpu_context = None;
                     self.backend = "CPU";
-                    Presenter::new(&window)
+                    Presenter::new(&window, self.uncapped)
                 }
             }
         } else {
-            Presenter::new(&window)
+            Presenter::new(&window, self.uncapped)
         };
         #[cfg(not(feature = "gpu"))]
-        let presenter = Presenter::new(&window);
+        let presenter = Presenter::new(&window, self.uncapped);
         match presenter {
             Ok(presenter) => {
                 self.presenter = Some(presenter);
@@ -244,15 +270,64 @@ impl ApplicationHandler for App {
                     Key::Named(NamedKey::Space) => {
                         self.paused = !self.paused;
                         if self.paused {
+                            self.step_once = false;
                             event_loop.set_control_flow(ControlFlow::Wait);
                         } else {
                             let now = Instant::now();
                             self.next_frame = now;
                             self.fps_window_start = now;
                             self.fps_window_frames = 0;
-                            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+                            event_loop.set_control_flow(if self.uncapped {
+                                ControlFlow::Poll
+                            } else {
+                                ControlFlow::WaitUntil(self.next_frame)
+                            });
                         }
                         self.update_title();
+                    }
+                    Key::Named(NamedKey::ArrowRight) => {
+                        if self.paused {
+                            self.step_once = true;
+                            event_loop.set_control_flow(ControlFlow::Poll);
+                        }
+                    }
+                    Key::Character(s) if s == "." => {
+                        if self.paused {
+                            self.step_once = true;
+                            event_loop.set_control_flow(ControlFlow::Poll);
+                        }
+                    }
+                    Key::Character(s) if s.eq_ignore_ascii_case("r") => {
+                        if let Err(e) = self.restart_stream() {
+                            eprintln!("av2play: restart: {e}");
+                            event_loop.exit();
+                            return;
+                        }
+                        if self.paused {
+                            self.step_once = true;
+                        }
+                        event_loop.set_control_flow(ControlFlow::Poll);
+                        self.update_title();
+                    }
+                    Key::Named(NamedKey::F11) => {
+                        if let Some(window) = &self.window {
+                            let next = if window.fullscreen().is_some() {
+                                None
+                            } else {
+                                Some(Fullscreen::Borderless(None))
+                            };
+                            window.set_fullscreen(next);
+                        }
+                    }
+                    Key::Character(s) if s.eq_ignore_ascii_case("f") => {
+                        if let Some(window) = &self.window {
+                            let next = if window.fullscreen().is_some() {
+                                None
+                            } else {
+                                Some(Fullscreen::Borderless(None))
+                            };
+                            window.set_fullscreen(next);
+                        }
                     }
                     Key::Named(NamedKey::Escape) => event_loop.exit(),
                     Key::Character(s) if s.eq_ignore_ascii_case("q") => event_loop.exit(),
@@ -264,15 +339,17 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.paused {
+        let stepping = self.step_once;
+        if self.paused && !stepping {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
         let now = Instant::now();
-        if now < self.next_frame {
+        if !self.uncapped && !stepping && now < self.next_frame {
             event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
             return;
         }
+        self.step_once = false;
         if let Err(e) = self.pump() {
             eprintln!("av2play: decode: {e}");
             event_loop.exit();
@@ -291,6 +368,15 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         };
+        if !self.fps_locked {
+            self.fps_locked = true;
+            if let Some(fps) = frame.timing().and_then(|t| t.fps())
+                && fps > 0.0
+                && fps.is_finite()
+            {
+                self.frame_duration = Duration::from_secs_f64(1.0 / fps);
+            }
+        }
         let dims = (frame.width(), frame.height());
         if self.frame_size != Some(dims) {
             self.frame_size = Some(dims);
@@ -322,8 +408,14 @@ impl ApplicationHandler for App {
             self.fps_window_frames = 0;
             self.update_title();
         }
-        self.next_frame = now + self.frame_duration;
-        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+        if self.paused {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        } else if self.uncapped {
+            event_loop.set_control_flow(ControlFlow::Poll);
+        } else {
+            self.next_frame = now + self.frame_duration;
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+        }
     }
 }
 
@@ -332,12 +424,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut fps_override: Option<f64> = None;
     let mut cpu = false;
     let mut looping = false;
+    let mut uncapped = false;
+    let mut gpu_name: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--fps" => fps_override = Some(args.next().ok_or("--fps needs a value")?.parse()?),
             "--cpu" => cpu = true,
             "--loop" => looping = true,
+            "--uncapped" => uncapped = true,
+            "--gpu" => gpu_name = Some(args.next().ok_or("--gpu needs a device name filter")?),
             _ if input.is_none() => input = Some(arg),
             _ => return Err(format!("unexpected argument: {arg}").into()),
         }
@@ -348,7 +444,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("invalid --fps value: {fps}").into());
     }
     let input = input.ok_or(
-        "usage: av2play <input.obu|input.ivf> [--fps N] [--cpu] [--loop]\n\
+        "usage: av2play <input.obu|input.ivf> [--fps N] [--cpu] [--loop] [--uncapped] [--gpu <name>]\n\
                              sample clips: clips/tears1080.obu, clips/tears4k.obu",
     )?;
     let input_label =
@@ -356,7 +452,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file_bytes = std::fs::read(&input).map_err(|e| format!("cannot read {input}: {e}"))?;
     let (ivf_header, obu_cow) = extract_obu_bytes(&file_bytes)?;
     let data = obu_cow.into_owned();
-    let fps = fps_override.or_else(|| ivf_header.and_then(|h| h.fps())).unwrap_or(25.0);
+    let ivf_fps = ivf_header.and_then(|h| h.fps());
+    let fps_locked = fps_override.is_some() || ivf_fps.is_some();
+    let fps = fps_override.or(ivf_fps).unwrap_or(25.0);
 
     // Split the stream into OBU byte ranges.
     let mut obus = Vec::new();
@@ -374,10 +472,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     #[cfg(feature = "gpu")]
-    let (decoder, gpu_context, backend) = Dec::open(!cpu)?;
+    let (decoder, gpu_context, backend) = Dec::open(!cpu, gpu_name)?;
     #[cfg(not(feature = "gpu"))]
-    let (decoder, backend) = Dec::open(!cpu)?;
-    eprintln!("av2play: decoding {input} on the {backend} at {fps} fps");
+    let (decoder, backend) = Dec::open(!cpu, gpu_name)?;
+    if uncapped {
+        eprintln!("av2play: decoding {input} on the {backend} (uncapped)");
+    } else {
+        eprintln!("av2play: decoding {input} on the {backend} at {fps} fps");
+    }
     let now = Instant::now();
     let mut app = App {
         input_label,
@@ -391,7 +493,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         shown: VecDeque::new(),
         eos: false,
         looping,
+        uncapped,
         paused: false,
+        step_once: false,
+        fps_locked,
         window: None,
         presenter: None,
         next_frame: now,

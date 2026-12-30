@@ -53,6 +53,8 @@ pub struct Frame {
     pub chroma_format: ChromaFormat,
     pub order_hint: i32,
     pub color: ColorInfo,
+    pub timing: Option<TimingInfo>,
+    pub sar: Option<(u32, u32)>,
     pub planes: Vec<Plane>,
 }
 
@@ -141,6 +143,8 @@ pub fn filter(
         chroma_format: seq.chroma_format,
         order_hint: header.order_hint,
         color: frame.color,
+        timing: frame.timing,
+        sar: frame.sar,
         planes,
     }
 }

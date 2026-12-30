@@ -278,6 +278,8 @@ pub struct Presenter {
     fence: vk::Fence,
     /// One buffer per plane; the chroma buffers exist even for monochrome.
     planes: Vec<PlaneBuffer>,
+    /// When true, prefer IMMEDIATE > MAILBOX > FIFO for uncapped playback.
+    uncapped: bool,
     /// Keeps the currently presented GPU picture alive until the next fence wait.
     #[cfg(feature = "gpu")]
     in_flight_picture: Option<Arc<av2_gpu::Picture>>,
@@ -305,7 +307,7 @@ impl Presenter {
         &SWAPCHAIN
     }
 
-    pub fn new(window: &Window) -> Result<Self, String> {
+    pub fn new(window: &Window, uncapped: bool) -> Result<Self, String> {
         let entry = unsafe { ash::Entry::load() }.map_err(|e| e.to_string())?;
         let mut extension_names = Self::instance_extensions();
         // Enable only the WSI extensions the driver actually supports.
@@ -385,13 +387,18 @@ impl Presenter {
             family,
             queue,
             memory_properties,
+            uncapped,
         )
     }
 
     /// Creates a presenter sharing `context`'s Vulkan instance, device, and graphics queue
     /// for zero-copy presentation of [`av2_gpu::Picture`] buffers.
     #[cfg(feature = "gpu")]
-    pub fn with_context(window: &Window, context: Arc<av2_gpu::Context>) -> Result<Self, String> {
+    pub fn with_context(
+        window: &Window,
+        context: Arc<av2_gpu::Context>,
+        uncapped: bool,
+    ) -> Result<Self, String> {
         let surface = create_surface(context.entry(), context.instance(), window)?;
         let surface_loader = khr::surface::Instance::new(context.entry(), context.instance());
         let physical = context.physical_device();
@@ -415,6 +422,7 @@ impl Presenter {
             family,
             queue,
             memory_properties,
+            uncapped,
         )
     }
 
@@ -428,6 +436,7 @@ impl Presenter {
         family: u32,
         queue: Arc<Mutex<vk::Queue>>,
         memory_properties: vk::PhysicalDeviceMemoryProperties,
+        uncapped: bool,
     ) -> Result<Self, String> {
         let device = owner.device().clone();
         let swapchain_loader = khr::swapchain::Device::new(owner.instance(), &device);
@@ -519,6 +528,7 @@ impl Presenter {
             render_finished,
             fence,
             planes,
+            uncapped,
             #[cfg(feature = "gpu")]
             in_flight_picture: None,
         };
@@ -578,6 +588,21 @@ impl Presenter {
             if capabilities.max_image_count > 0 {
                 count = count.min(capabilities.max_image_count);
             }
+            let present_mode = if self.uncapped {
+                let modes = self
+                    .surface_loader
+                    .get_physical_device_surface_present_modes(self.physical, self.surface)
+                    .map_err(|e| format!("{e:?}"))?;
+                if modes.contains(&vk::PresentModeKHR::IMMEDIATE) {
+                    vk::PresentModeKHR::IMMEDIATE
+                } else if modes.contains(&vk::PresentModeKHR::MAILBOX) {
+                    vk::PresentModeKHR::MAILBOX
+                } else {
+                    vk::PresentModeKHR::FIFO
+                }
+            } else {
+                vk::PresentModeKHR::FIFO
+            };
             let info = vk::SwapchainCreateInfoKHR::default()
                 .surface(self.surface)
                 .min_image_count(count)
@@ -589,7 +614,7 @@ impl Presenter {
                 .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
                 .pre_transform(capabilities.current_transform)
                 .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-                .present_mode(vk::PresentModeKHR::FIFO)
+                .present_mode(present_mode)
                 .clipped(true)
                 .old_swapchain(old);
             let swapchain = self

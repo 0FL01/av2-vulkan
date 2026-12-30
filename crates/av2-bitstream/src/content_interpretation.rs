@@ -34,6 +34,25 @@ pub struct TimingInfo {
     pub num_ticks_per_elemental_duration: Option<u32>,
 }
 
+impl TimingInfo {
+    /// Frame rate as a rational `(numerator, denominator)`.
+    pub fn fps_ratio(&self) -> Option<(u64, u64)> {
+        let denom = u64::from(self.num_units_in_display_tick)
+            .checked_mul(u64::from(self.num_ticks_per_elemental_duration.unwrap_or(1)))?;
+        if self.time_scale > 0 && denom > 0 {
+            Some((u64::from(self.time_scale), denom))
+        } else {
+            None
+        }
+    }
+
+    /// Frame rate in frames per second.
+    pub fn fps(&self) -> Option<f64> {
+        let (num, den) = self.fps_ratio()?;
+        Some(num as f64 / den as f64)
+    }
+}
+
 /// Parsed payload of an `OBU_CONTENT_INTERPRETATION` unit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ContentInterpretation {
@@ -286,6 +305,9 @@ mod tests {
                 num_ticks_per_elemental_duration: Some(1),
             })
         );
+        let timing = ci.timing.unwrap();
+        assert_eq!(timing.fps_ratio(), Some((30000, 1001)));
+        assert!((timing.fps().unwrap() - 30000.0 / 1001.0).abs() < 1e-9);
 
         let mut b = Bits::default();
         header(&mut b, 1, true, false, false, false);

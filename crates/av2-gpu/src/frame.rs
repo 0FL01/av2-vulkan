@@ -12,7 +12,7 @@ use crate::{
 };
 use av2_bitstream::{
     BlockDeriver, ChromaFormat, CodedFrame, ColorInfo, FrameMotion, MotionDeriver, REFS_PER_FRAME,
-    UnrefinedMotion, derive_copies,
+    TimingInfo, UnrefinedMotion, derive_copies,
 };
 use av2_decoder::{
     Stage,
@@ -75,6 +75,8 @@ pub struct Picture {
     pub chroma_format: ChromaFormat,
     pub order_hint: i32,
     pub color: ColorInfo,
+    pub timing: Option<TimingInfo>,
+    pub sar: Option<(u32, u32)>,
 }
 
 impl Picture {
@@ -839,6 +841,8 @@ impl Slot {
             chroma_format: seq.chroma_format,
             order_hint: header.order_hint,
             color: frame.color,
+            timing: frame.timing,
+            sar: frame.sar,
         });
         pictures.push(picture.clone());
         announce(&picture);
