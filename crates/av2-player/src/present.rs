@@ -719,8 +719,8 @@ impl Presenter {
             color: [
                 i32::from(frame.color.matrix_coefficients),
                 i32::from(frame.color.full_range),
-                0,
-                0,
+                i32::from(frame.color.transfer_characteristics),
+                i32::from(frame.color.color_primaries),
             ],
         };
         self.record_and_present(size, &pc, false)
@@ -776,8 +776,8 @@ impl Presenter {
             color: [
                 i32::from(picture.color.matrix_coefficients),
                 i32::from(picture.color.full_range),
-                0,
-                0,
+                i32::from(picture.color.transfer_characteristics),
+                i32::from(picture.color.color_primaries),
             ],
         };
         self.record_and_present(size, &pc, true)?;

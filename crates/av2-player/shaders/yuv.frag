@@ -5,7 +5,7 @@ layout(push_constant) uniform PC {
     ivec4 stride;    // row stride of the Y, U, V planes, in samples
     ivec4 offset;    // starting offset of the Y, U, V planes, in samples
     ivec4 size_fmt;  // x: width, y: height, z: bit_depth, w: AV2_PIXEL_LAYOUT_*
-    ivec4 color;     // x: matrix_coefficients, y: full_range, z: 0, w: 0
+    ivec4 color;     // x: matrix_coefficients, y: full_range, z: transfer, w: primaries
 } pc;
 
 layout(set = 0, binding = 0) readonly buffer PlaneY { uint d[]; } y_plane;
@@ -28,12 +28,47 @@ uint sample_v(ivec2 p) {
     return (v_plane.d[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
 }
 
+vec3 pq_to_linear(vec3 e) {
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = (2523.0 / 4096.0) * 128.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = (2413.0 / 4096.0) * 32.0;
+    const float c3 = (2392.0 / 4096.0) * 32.0;
+    vec3 ep = pow(max(e, vec3(0.0)), vec3(1.0 / m2));
+    vec3 num = max(ep - vec3(c1), vec3(0.0));
+    vec3 den = max(vec3(c2) - c3 * ep, vec3(1e-6));
+    return pow(num / den, vec3(1.0 / m1)) * (10000.0 / 203.0);
+}
+
+vec3 hlg_to_linear(vec3 e) {
+    const float a = 0.17883277;
+    const float b = 1.0 - 4.0 * a;
+    const float c = 0.5 - a * log(4.0 * a);
+    vec3 scene;
+    for (int i = 0; i < 3; i++) {
+        float v = max(e[i], 0.0);
+        scene[i] = (v <= 0.5) ? (v * v / 3.0) : ((exp((v - c) / a) + b) / 12.0);
+    }
+    float ys = dot(scene, vec3(0.2627, 0.6780, 0.0593));
+    float ootf = pow(max(ys, 1e-6), 0.2);
+    return scene * ootf * 3.0;
+}
+
+// Column-major exact linear BT.2020 -> BT.709 primaries conversion.
+const mat3 BT2020_TO_BT709 = mat3(
+    1.660491, -0.124550, -0.018151,
+   -0.587641,  1.132900, -0.100579,
+   -0.072850, -0.008349,  1.118730
+);
+
 void main() {
     ivec2 pos = ivec2(uv * vec2(pc.size_fmt.xy));
     float maxv = float((1u << uint(pc.size_fmt.z)) - 1u);
     float s = maxv / 255.0;  // scale of one 8-bit step at this bit depth
     bool full_range = pc.color.y != 0;
     int mc = pc.color.x;
+    int tc = pc.color.z;
+    int cp = pc.color.w;
 
     float r, g, b;
     if (mc == 0) {
@@ -83,5 +118,23 @@ void main() {
             b = yy + 1.8556 * cb;
         }
     }
-    out_color = vec4(clamp(r, 0.0, 1.0), clamp(g, 0.0, 1.0), clamp(b, 0.0, 1.0), 1.0);
+
+    vec3 rgb = clamp(vec3(r, g, b), 0.0, 1.0);
+    if (tc == 16 || tc == 18) {
+        vec3 lin = (tc == 16) ? pq_to_linear(rgb) : hlg_to_linear(rgb);
+        if (cp == 9) {
+            lin = max(BT2020_TO_BT709 * lin, vec3(0.0));
+        }
+        float l = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+        if (l > 1e-6) {
+            float white = (tc == 16) ? (1000.0 / 203.0) : 3.0;
+            float mapped = (l * (1.0 + l / (white * white))) / (1.0 + l);
+            lin *= mapped / l;
+        }
+        lin = clamp(lin, 0.0, 1.0);
+        vec3 low = lin * 12.92;
+        vec3 high = 1.055 * pow(lin, vec3(1.0 / 2.4)) - 0.055;
+        rgb = mix(low, high, step(vec3(0.0031308), lin));
+    }
+    out_color = vec4(clamp(rgb, 0.0, 1.0), 1.0);
 }
