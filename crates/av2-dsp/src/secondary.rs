@@ -78,6 +78,7 @@ pub fn inverse(size: TxSize, secondary: &Secondary, bit_depth: u32, coefs: &mut 
         true => 32,
     };
     let (mode, set) = (usize::from(secondary.mode), usize::from(secondary.set));
+    debug_assert!(secondary.kind > 0 && mode < MAPPING.len());
     let mut kernel =
         if secondary.adst && large { MAPPING_ADST[mode][set] } else { MAPPING[mode][set] } as usize;
     if secondary.adst {
@@ -125,6 +126,7 @@ pub fn inverse_cctx(
     /// Cctx_Mtx: cosine and sine.
     const MATRIX: [[i64; 2]; 6] =
         [[181, 181], [222, 128], [128, 222], [181, -181], [222, -128], [128, -222]];
+    debug_assert!((1..=6).contains(&cctx_type));
     let [cos, sin] = MATRIX[usize::from(cctx_type) - 1];
     let (from_u, from_v) = if plane == 1 { (cos, -sin) } else { (sin, cos) };
     let limit = 1i64 << (bit_depth + 7);

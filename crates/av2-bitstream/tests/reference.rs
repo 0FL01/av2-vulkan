@@ -128,3 +128,43 @@ fn damaged_streams_never_panic() {
         }
     }
 }
+
+#[test]
+fn uvlc_handles_32_leading_zeros() {
+    // 32 zero bits followed by a 1 bit encodes u32::MAX (section 4.11).
+    let max = [0, 0, 0, 0, 0x80];
+    let mut r = BitReader::new(&max);
+    assert_eq!(r.uvlc().unwrap(), u32::MAX);
+
+    // 33 zero bits followed by a 1 bit is invalid.
+    let too_long = [0, 0, 0, 0, 0x40];
+    let mut r = BitReader::new(&too_long);
+    assert!(r.uvlc().is_err());
+}
+
+#[test]
+fn damaged_frames_and_motion_never_panic() {
+    let inter_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../av2-decoder/tests/data");
+    for name in ["b8.obu", "inter/f_0.obu"] {
+        let path = if name.contains('/') { inter_dir.join(name) } else { data(name) };
+        if !path.exists() {
+            continue;
+        }
+        let stream = fs::read(path).unwrap();
+        let step = (stream.len() / 32).max(1);
+        for offset in (0..stream.len()).step_by(step) {
+            let mut damaged = stream.clone();
+            damaged[offset] ^= 0x55;
+            let mut parser = StreamParser::default();
+            for obu in ObuIter::new(&damaged) {
+                let Ok(obu) = obu else { break };
+                let Ok(events) = parser.parse(&obu) else { break };
+                for event in events {
+                    if let Event::Decode(frame) = event {
+                        let _ = derive_motion(&frame, |_| None);
+                    }
+                }
+            }
+        }
+    }
+}

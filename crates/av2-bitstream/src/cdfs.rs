@@ -48,6 +48,16 @@ impl Cdfs {
     }
 
     /// Calls `f` for each CDF: N - 1 values, the rate and the use count.
+    fn for_each_mut(&mut self, mut f: impl FnMut(&mut [u16])) {
+        let mut ignore = |cdf: &mut [u16], _: &[u16]| f(cdf);
+        self.modes.zip(&DEFAULT_MODE_CDFS, &mut ignore);
+        for mvs in &mut *self.mvs {
+            mvs.zip(&DEFAULT_MV_CDFS, &mut ignore);
+        }
+        self.coefs.zip(&DEFAULT_COEF_CDFS[0], &mut ignore);
+    }
+
+    /// Calls `f` for each CDF: N - 1 values, the rate and the use count.
     fn zip(&mut self, other: &Self, mut f: impl FnMut(&mut [u16], &[u16])) {
         self.modes.zip(&other.modes, &mut f);
         for (mvs, other) in self.mvs.iter_mut().zip(&*other.mvs) {
@@ -75,7 +85,7 @@ impl Cdfs {
             return tiles.pop();
         }
         let mut sum = tiles[0].clone();
-        sum.zip(&tiles[0], |sum, _| {
+        sum.for_each_mut(|sum| {
             let n = sum.len();
             sum[..n - 2].fill(32768);
             sum[n - 1] = 0;
@@ -94,8 +104,7 @@ impl Cdfs {
 
     /// frame_end_update_cdf()
     pub(crate) fn finish_frame(&mut self) {
-        let other = self.clone();
-        self.zip(&other, |cdf, _| {
+        self.for_each_mut(|cdf| {
             if let Some(count) = cdf.last_mut() {
                 *count = (3 * *count) >> 2;
             }

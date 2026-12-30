@@ -47,15 +47,42 @@ fn class(layout: Layout) -> Option<(usize, Layout)> {
         return None;
     }
     let step = size.ilog2() - 2;
-    let quarters = size.div_ceil(1 << step);
+    let quarters = size.div_ceil(1usize << step);
     let index = (step + 2 - MIN_LOG2) as usize * 4 + quarters - 4;
-    let layout = Layout::from_size_align(quarters << step, ALIGNMENT).ok()?;
-    (index < CLASSES).then_some((index, layout))
+    if index >= CLASSES {
+        return None;
+    }
+    let block_size = quarters.checked_shl(step)?;
+    let layout = Layout::from_size_align(block_size, ALIGNMENT).ok()?;
+    Some((index, layout))
+}
+
+fn class_layout(index: usize) -> Layout {
+    let step = (index / 4) as u32 + MIN_LOG2 - 2;
+    let quarters = (index % 4) + 4;
+    Layout::from_size_align(quarters << step, ALIGNMENT).expect("valid class layout")
 }
 
 impl BlockCache {
     pub const fn new() -> Self {
         Self { free: Mutex::new(Free { lists: [ptr::null_mut(); CLASSES], size: 0 }) }
+    }
+
+    /// Returns all cached blocks back to the system allocator.
+    pub fn clear(&self) {
+        let mut free = self.lock();
+        for (index, head) in free.lists.iter_mut().enumerate() {
+            let layout = class_layout(index);
+            let mut block = *head;
+            *head = ptr::null_mut();
+            while !block.is_null() {
+                // SAFETY: `block` was stored by `dealloc` with `layout` and starts with next ptr.
+                let next = unsafe { block.cast::<*mut u8>().read() };
+                unsafe { System.dealloc(block, layout) };
+                block = next;
+            }
+        }
+        free.size = 0;
     }
 
     fn lock(&self) -> MutexGuard<'_, Free> {
@@ -78,6 +105,12 @@ impl BlockCache {
 impl Default for BlockCache {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for BlockCache {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -174,5 +207,28 @@ mod tests {
             System.dealloc(c, class(Layout::from_size_align(300_000, 16).unwrap()).unwrap().1);
             System.dealloc(cache.alloc(layout), class(layout).unwrap().1);
         }
+    }
+
+    #[test]
+    fn huge_layout_does_not_overflow_and_clear_frees() {
+        let max_align1 = Layout::from_size_align(isize::MAX as usize, 1).unwrap();
+        assert_eq!(class(max_align1), None);
+        let max_align8 = Layout::from_size_align((isize::MAX as usize) & !7, 8).unwrap();
+        assert_eq!(class(max_align8), None);
+        let above_max_class = Layout::from_size_align(1usize << 30, 8).unwrap();
+        assert_eq!(class(above_max_class), None);
+        for index in 0..CLASSES {
+            let layout = class_layout(index);
+            assert_eq!(class(layout), Some((index, layout)));
+        }
+        let cache = BlockCache::new();
+        let layout = Layout::from_size_align(100_000, 16).unwrap();
+        unsafe {
+            let p = cache.alloc(layout);
+            cache.dealloc(p, layout);
+        }
+        assert!(cache.lock().size > 0);
+        cache.clear();
+        assert_eq!(cache.lock().size, 0);
     }
 }

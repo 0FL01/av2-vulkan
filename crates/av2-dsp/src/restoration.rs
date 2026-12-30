@@ -273,6 +273,7 @@ pub fn gdf(
         });
         let class = usize::from(sums[0] <= sums[1]) + 2 * usize::from(sums[2] <= sums[3]);
         for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            debug_assert!(matches!(bit_depth, 8 | 10 | 12));
             let (row, col) = (block_y + i, block_x + j);
             let center = source.at(x + col, y + row);
             let mut index = [0; 3];
@@ -281,11 +282,17 @@ pub fn gdf(
                 let value = if let Some(&(dy, dx)) = COORDS.get(k) {
                     let detail = |sign: isize| {
                         let sample = source.at(x + col + sign * dx, y + row + sign * dy);
-                        ((sample - center) << 10u32.saturating_sub(bit_depth)).clamp(-alpha, alpha)
+                        let diff = sample - center;
+                        let scaled = if bit_depth <= 10 {
+                            diff << (10 - bit_depth)
+                        } else {
+                            diff >> (bit_depth - 10)
+                        };
+                        scaled.clamp(-alpha, alpha)
                     };
                     (detail(-1) + detail(1)).clamp(-512, 511)
                 } else {
-                    (sums[k - 18] >> if bit_depth == 8 { 2 } else { 4 }).min(alpha)
+                    (sums[k - 18] >> (bit_depth - 6)).min(alpha)
                 };
                 for (sum, weights) in index.iter_mut().zip(weights) {
                     *sum += value * i32::from(weights[k][class]);

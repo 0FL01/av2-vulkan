@@ -219,6 +219,33 @@ struct Workshop {
     trace: Option<Arc<Trace>>,
 }
 
+/// Returns a borrowed item to its [`Line`] on drop (including panics) unless taken.
+struct LineGuard<'a, T> {
+    line: &'a Line<T>,
+    item: Option<T>,
+}
+
+impl<T> std::ops::Deref for LineGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        self.item.as_ref().expect("item still held")
+    }
+}
+
+impl<T> std::ops::DerefMut for LineGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.item.as_mut().expect("item still held")
+    }
+}
+
+impl<T> Drop for LineGuard<'_, T> {
+    fn drop(&mut self) {
+        if let Some(item) = self.item.take() {
+            self.line.put(item);
+        }
+    }
+}
+
 impl Workshop {
     fn run(&self, saver: &Sender<SaveTask>, only_key_frames: bool) {
         // The threads for all frames take them in order, see FrameTask::run().
@@ -239,16 +266,15 @@ impl Workshop {
         let symbols = Instant::now();
         let order = frame.header.order_hint;
         let frame = PreparedFrame::new(&self.context, frame.into(), Submissions::Split);
-        let mut transform = upload_turn.take();
-        if let Err(error) = frame.upload(&mut transform) {
-            self.uploads.put(transform);
-            return Err(error);
-        }
+        let mut transform = LineGuard { line: &self.uploads, item: Some(upload_turn.take()) };
+        frame.upload(&mut transform)?;
         let prepared = Instant::now();
         // Waits until the device is done with an old frame.
-        let mut slot = slot_turn.take();
+        let mut slot = LineGuard { line: &self.slots, item: Some(slot_turn.take()) };
         let finished = slot.finish();
-        self.uploads.put(slot.replace_transform(transform));
+        if let Some(item) = transform.item.take() {
+            self.uploads.put(slot.replace_transform(item));
+        }
         let free = Instant::now();
         let reference = |i: usize| job.refs.get(i)?.as_ref()?.wait().cloned();
         let announce = |picture: &Arc<Picture>| {
@@ -274,7 +300,7 @@ impl Workshop {
                 trace.add_frame(order, steps, [own.wait, own.references]);
             }
         }
-        self.slots.put(slot);
+        drop(slot);
         finished?;
         decoded.map(drop)
     }
@@ -319,10 +345,10 @@ fn compile_shaders(context: &Arc<Context>) -> Result<()> {
 impl Decoder {
     pub fn new(context: &Arc<Context>) -> Result<Self> {
         // The AV2_* settings are for measurements.
-        let in_flight = crate::env_usize("AV2_FRAMES", FRAMES_IN_FLIGHT);
+        let in_flight = crate::env_usize("AV2_FRAMES", FRAMES_IN_FLIGHT).max(1);
         compile_shaders(context)?;
         let slots = (0..in_flight).map(|_| Slot::new(context)).collect::<Result<_>>()?;
-        let uploads = (0..crate::env_usize("AV2_UPLOADS", FRAMES_WAITING))
+        let uploads = (0..crate::env_usize("AV2_UPLOADS", FRAMES_WAITING).max(1))
             .map(|_| TransformPass::for_residuals(context));
         let uploads = uploads.collect::<Result<_>>()?;
         let mut grain_pass = GrainPass::new(context, in_flight)?;
@@ -331,7 +357,7 @@ impl Decoder {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         // Many of them wait for the symbols or motion vectors of earlier frames.
         let frame_threads =
-            crate::env_usize("AV2_FRAME_THREADS", (4 * cores).min(MAX_FRAME_THREADS));
+            crate::env_usize("AV2_FRAME_THREADS", (4 * cores).min(MAX_FRAME_THREADS)).max(1);
         // This also limits how many frames wait for a thread.
         let frames = frame_threads + FRAMES_SEARCHED;
         let (parts, waiting) = sync_channel::<Result<OutputPart>>(frames);
@@ -401,7 +427,7 @@ impl Decoder {
         };
         let mut threads =
             vec![spawn("av2 parser", Box::new(parse))?, spawn("av2 output", Box::new(collect))?];
-        let savers = Arc::new(Savers::new(crate::env_usize("AV2_SAVERS", SAVE_THREADS))?);
+        let savers = Arc::new(Savers::new(crate::env_usize("AV2_SAVERS", SAVE_THREADS).max(1))?);
         let key_frame_threads = crate::env_usize("AV2_KEY_FRAME_THREADS", KEY_FRAME_THREADS);
         for i in 0..frame_threads + key_frame_threads {
             let (workshop, savers) = (workshop.clone(), savers.clone());
@@ -419,6 +445,9 @@ impl Decoder {
     pub fn decode(&mut self, obu: &Obu) -> Result<Vec<Arc<Picture>>> {
         let input = self.input.as_ref().expect("finish() was not called");
         if input.send((obu.header, obu.payload.to_vec())).is_err() {
+            for pictures in self.output.try_iter() {
+                pictures?;
+            }
             return Err(Error::Stopped);
         }
         let mut shown = Vec::new();

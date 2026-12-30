@@ -5,7 +5,12 @@
 //! `<base>.<stage>`, always with two bytes.
 use av2_bitstream::ObuIter;
 use av2_decoder::{Decoder, Frame, Stage, write_raw};
-use std::{io::Write, sync::Arc};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufWriter, Write},
+    sync::Arc,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -14,9 +19,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let dump = std::env::var("AV2_DUMP_PLANES").ok();
     let data = std::fs::read(input)?;
-    let mut output = std::fs::File::create(output)?;
+    let mut output = BufWriter::new(File::create(output)?);
     let mut decoder = Decoder::default();
-    let mut dumps: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut dumps: Vec<(&'static str, Vec<u8>)> = Vec::new();
+    let mut dump_files: HashMap<&'static str, BufWriter<File>> = HashMap::new();
+    let mut raw_buf = Vec::new();
+    let mut flush_dumps = |dumps: &mut Vec<(&'static str, Vec<u8>)>| -> std::io::Result<()> {
+        let Some(base) = dump.as_deref() else { return Ok(()) };
+        for (ext, bytes) in dumps.drain(..) {
+            let writer = match dump_files.get_mut(ext) {
+                Some(writer) => writer,
+                None => {
+                    let file = File::create(format!("{base}.{ext}"))?;
+                    dump_files.entry(ext).or_insert_with(|| BufWriter::new(file))
+                }
+            };
+            writer.write_all(&bytes)?;
+        }
+        Ok(())
+    };
     for obu in ObuIter::new(&data) {
         let frames = decoder.decode_with(&obu?, &mut |frame, stage, planes| {
             if dump.is_some() {
@@ -26,13 +47,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 dumps.push((extension(stage), bytes));
             }
         })?;
-        for (extension, bytes) in dumps.drain(..) {
-            let path = format!("{}.{extension}", dump.as_deref().unwrap_or_default());
-            std::fs::OpenOptions::new().create(true).append(true).open(path)?.write_all(&bytes)?;
-        }
-        write_frames(&mut output, &frames)?;
+        flush_dumps(&mut dumps)?;
+        write_frames(&mut output, &frames, &mut raw_buf)?;
     }
-    write_frames(&mut output, &decoder.finish()?)?;
+    let frames = decoder.finish_with(&mut |frame, stage, planes| {
+        if dump.is_some() {
+            let size = (frame.header.width, frame.header.height);
+            let mut bytes = Vec::new();
+            write_raw(planes, size, frame.sequence.chroma_format, true, &mut bytes);
+            dumps.push((extension(stage), bytes));
+        }
+    })?;
+    flush_dumps(&mut dumps)?;
+    write_frames(&mut output, &frames, &mut raw_buf)?;
+    output.flush()?;
+    for writer in dump_files.values_mut() {
+        writer.flush()?;
+    }
     Ok(())
 }
 
@@ -46,11 +77,15 @@ fn extension(stage: Stage) -> &'static str {
     }
 }
 
-fn write_frames(output: &mut impl Write, frames: &[Arc<Frame>]) -> std::io::Result<()> {
+fn write_frames(
+    output: &mut impl Write,
+    frames: &[Arc<Frame>],
+    bytes: &mut Vec<u8>,
+) -> std::io::Result<()> {
     for frame in frames {
-        let mut bytes = Vec::new();
-        frame.write_raw(frame.bit_depth > 8, &mut bytes);
-        output.write_all(&bytes)?;
+        bytes.clear();
+        frame.write_raw(frame.bit_depth > 8, bytes);
+        output.write_all(bytes)?;
     }
     Ok(())
 }

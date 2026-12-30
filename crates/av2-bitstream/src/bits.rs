@@ -18,7 +18,7 @@ impl<'a> BitReader<'a> {
     }
 
     pub fn remaining(&self) -> usize {
-        self.data.len() * 8 - self.pos
+        self.data.len().saturating_mul(8).saturating_sub(self.pos)
     }
 
     pub fn flag(&mut self) -> Result<bool> {
@@ -54,7 +54,11 @@ impl<'a> BitReader<'a> {
         while !self.flag()? {
             zeros += 1;
             if zeros == 32 {
-                return Err(Error::Invalid("uvlc with 32 or more leading zeros"));
+                return if self.flag()? {
+                    Ok(u32::MAX)
+                } else {
+                    Err(Error::Invalid("uvlc with more than 32 leading zeros"))
+                };
             }
         }
         Ok(self.f(zeros)? + ((1 << zeros) - 1))

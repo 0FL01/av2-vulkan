@@ -305,6 +305,7 @@ pub fn optical_flow(
     bit_depth: u32,
 ) -> Vec<FlowDelta> {
     let parts = (w / n) * (h / n);
+    debug_assert!(n > 0 && w >= n && h >= n && w.is_multiple_of(n) && h.is_multiple_of(n));
     if distances.contains(&0) {
         return vec![[[0; 2]; 2]; parts];
     }

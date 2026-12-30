@@ -130,6 +130,13 @@ impl GrainPass {
                 Buffer::new(context, count, MemoryUse::Device)?
             }
         };
+        let max_groups = context.limits.max_compute_work_group_count;
+        for plane in &planes {
+            let [w, h] = plane.size.map(|size| size as usize);
+            if w.div_ceil(16) > max_groups[0] as usize || h.div_ceil(8) > max_groups[1] as usize {
+                return Err(crate::Error::Limit("maxComputeWorkGroupCount"));
+            }
+        }
         let program = &slot.program;
         program.set_buffers(&[picture.samples.raw, samples.raw, tables.raw]);
         let after = Some(picture.progress.end()?);

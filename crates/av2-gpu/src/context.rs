@@ -167,7 +167,7 @@ impl Context {
         };
         let mut queues = vec![queue_info(family, &priorities)];
         queues.extend(copy_family.map(|family| queue_info(family, &[1.0])));
-        // Every Vulkan 1.3 device has these features, but they must be enabled.
+        // Verified in select_device().
         let mut features = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
         let mut addresses = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
@@ -417,6 +417,23 @@ impl Context {
         let rest = match rest.get_mut(&key).filter(room) {
             Some(rest) => rest,
             None => {
+                if let Some(old) = rest.remove(&key) {
+                    let mut at = old.at;
+                    while at < BLOCK_SIZE {
+                        let align = if at == 0 { BLOCK_SIZE } else { 1u64 << at.trailing_zeros() };
+                        let chunk = align.min(1u64 << (BLOCK_SIZE - at).ilog2()).min(MAX_PART_SIZE);
+                        if chunk < MIN_PART_SIZE {
+                            break;
+                        }
+                        let mut memory = old.memory;
+                        memory.offset = at;
+                        if !memory.data.is_null() {
+                            memory.data = unsafe { memory.data.add(at as usize) };
+                        }
+                        free.entry((key, chunk)).or_default().push((memory, old.properties));
+                        at += chunk;
+                    }
+                }
                 let (memory, properties) = self.allocate(BLOCK_SIZE, type_bits, memory_use)?;
                 all.push(memory.raw);
                 rest.insert(key, BlockRest { memory, properties, at: 0 });
@@ -726,6 +743,18 @@ fn select_device(
             }
             continue;
         }
+        let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
+        let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut features2 =
+            vk::PhysicalDeviceFeatures2::default().push_next(&mut v13).push_next(&mut v12);
+        unsafe { instance.get_physical_device_features2(physical, &mut features2) };
+        if v13.synchronization2 != vk::TRUE
+            || v12.timeline_semaphore != vk::TRUE
+            || v12.buffer_device_address != vk::TRUE
+            || v12.vulkan_memory_model != vk::TRUE
+        {
+            continue;
+        }
         let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
         // More queues let independent frames overlap. If there are as many, one without
         // graphics does not compete with the desktop.
@@ -868,7 +897,18 @@ unsafe impl<T: Copy + Sync> Sync for Buffer<T> {}
 
 impl<T: Copy> Buffer<T> {
     pub fn new(context: &Arc<Context>, capacity: usize, memory_use: MemoryUse) -> Result<Self> {
-        let size = (capacity as u64 * size_of::<T>() as u64).max(4);
+        if size_of::<T>() == 0 {
+            return Err(Error::Limit("zero-sized buffer"));
+        }
+        if memory_use != MemoryUse::Device
+            && align_of::<T>() > context.limits.min_memory_map_alignment
+        {
+            return Err(Error::Limit("minMemoryMapAlignment"));
+        }
+        let size = (capacity as u64)
+            .checked_mul(size_of::<T>() as u64)
+            .ok_or(Error::Limit("maxStorageBufferRange"))?
+            .max(4);
         if size > u64::from(context.limits.max_storage_buffer_range) {
             return Err(Error::Limit("maxStorageBufferRange"));
         }
@@ -933,11 +973,14 @@ impl<T: Copy> Buffer<T> {
         memory_use: MemoryUse,
     ) -> Result<&'a mut Self> {
         if slot.as_ref().is_none_or(|b| b.capacity < len || b.memory_use != memory_use) {
+            if size_of::<T>() == 0 {
+                return Err(Error::Limit("zero-sized buffer"));
+            }
             // Free the old memory first.
             *slot = None;
             // Leave room to grow, so that varying sizes settle on one allocation.
             let limit = context.limits.max_storage_buffer_range as usize / size_of::<T>();
-            let capacity = len.next_power_of_two().min(limit).max(len);
+            let capacity = len.checked_next_power_of_two().unwrap_or(limit).min(limit).max(len);
             *slot = Some(Self::new(context, capacity, memory_use)?);
         }
         Ok(slot.as_mut().expect("filled above"))

@@ -373,6 +373,9 @@ impl StreamParser {
         let r = &mut BitReader::new(obu.payload);
         cx.multi_frame_headers.select(r, seq.seq_header_id, false)?;
         let index = r.f(ceil_log2(seq.num_ref_frames.into()))? as usize;
+        if index >= usize::from(seq.num_ref_frames) {
+            return Err(Error::Invalid("show_existing"));
+        }
         let frame = self.refs[index].clone().ok_or(Error::Invalid("empty reference slot"))?;
         let (id, own_hint) = (frame.id, frame.header.order_hint);
         let derived = r.flag()?;
@@ -508,7 +511,7 @@ impl StreamParser {
         let immediate = h.immediate_output;
         events.push(Event::Decode(task));
 
-        if reference.header.implicit_output {
+        if reference.header.implicit_output && refresh != 0 {
             self.hidden.push(id);
         }
         let mut first = true;

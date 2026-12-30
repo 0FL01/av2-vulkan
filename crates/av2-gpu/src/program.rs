@@ -196,6 +196,24 @@ impl Program {
     /// Selects the buffers of later submissions. No submission may be running.
     pub fn set_buffers(&self, buffers: &[vk::Buffer]) {
         assert_eq!(buffers.len(), self.bindings);
+        if buffers.len() <= 16 {
+            let mut infos = [vk::DescriptorBufferInfo::default(); 16];
+            for (info, &b) in infos.iter_mut().zip(buffers) {
+                *info = vk::DescriptorBufferInfo::default().buffer(b).range(vk::WHOLE_SIZE);
+            }
+            let mut writes = [vk::WriteDescriptorSet::default(); 16];
+            for (i, (write, info)) in
+                writes.iter_mut().zip(infos.iter()).enumerate().take(buffers.len())
+            {
+                *write = vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(i as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(info));
+            }
+            unsafe { self.context.device.update_descriptor_sets(&writes[..buffers.len()], &[]) };
+            return;
+        }
         let infos: Vec<_> = buffers
             .iter()
             .map(|&b| [vk::DescriptorBufferInfo::default().buffer(b).range(vk::WHOLE_SIZE)])
@@ -233,7 +251,10 @@ impl Program {
 
     /// Writes push constants, starting at 32-bit word `at`.
     pub fn push(&self, commands: Commands, at: usize, values: &[i32]) {
-        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        // SAFETY: `i32` has no padding or invalid bit patterns, and the slice is only read.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+        };
         let stage = vk::ShaderStageFlags::COMPUTE;
         let offset = at as u32 * 4;
         unsafe {
@@ -242,7 +263,7 @@ impl Program {
                 self.layout.pipeline,
                 stage,
                 offset,
-                &bytes,
+                bytes,
             );
         }
     }

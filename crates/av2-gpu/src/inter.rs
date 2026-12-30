@@ -308,8 +308,12 @@ impl InterPass {
     /// `refined` is where the refined motion vectors go.
     pub fn new(context: &Arc<Context>, refined: RefinedMotion) -> Result<Self> {
         let limits = &context.limits;
-        if limits.max_compute_shared_memory_size < SHARED_MEMORY {
-            return Err(Error::Limit("maxComputeSharedMemorySize"));
+        if limits.max_compute_shared_memory_size < SHARED_MEMORY
+            || limits.max_per_stage_descriptor_storage_buffers < 6
+            || limits.max_compute_work_group_invocations < 64
+            || limits.max_compute_work_group_size[0] < 64
+        {
+            return Err(Error::Limit("compute workgroup or storage buffers"));
         }
         let shaders = Kind::ALL.map(|kind| -> (_, &[u32]) {
             match kind {

@@ -288,7 +288,10 @@ impl<'a> InterPredictor<'a> {
         for r in row..(row + size.h4()).min(map.rows) {
             for c in col..(col + size.w4()).min(map.cols) {
                 let near = &parsed.blocks[map.at(r, c) as usize];
-                if near.is_inter && (near.mi_row.into(), near.mi_col.into()) == (r, c) {
+                if near.is_inter
+                    && near.inter.intrabc.is_none()
+                    && (near.mi_row.into(), near.mi_col.into()) == (r, c)
+                {
                     parts.push(map.at(r, c) as usize);
                 }
             }
@@ -948,8 +951,25 @@ fn full_mv(mv: Mv) -> Mv {
 }
 
 fn copy(plane: &Plane, r: &Rect) -> Vec<i32> {
-    let rows = plane.data[r.y * plane.stride + r.x..].chunks(plane.stride).take(r.h);
-    rows.flat_map(|row| row[..r.w].iter().map(|&v| v.into())).collect()
+    let mut out = vec![0; r.w * r.h];
+    let stride = plane.stride;
+    if r.x >= stride {
+        return out;
+    }
+    let w = r.w.min(stride - r.x);
+    let Some(start) = r.y.checked_mul(stride).and_then(|o| o.checked_add(r.x)) else {
+        return out;
+    };
+    if start >= plane.data.len() {
+        return out;
+    }
+    for (dst, src) in out.chunks_exact_mut(r.w).zip(plane.data[start..].chunks(stride)).take(r.h) {
+        let n = w.min(src.len());
+        for (d, &s) in dst[..n].iter_mut().zip(&src[..n]) {
+            *d = s.into();
+        }
+    }
+    out
 }
 
 /// Writes the samples of a block that are inside the allocated plane.

@@ -3,13 +3,15 @@
 /// Round2(): rounds to the nearest integer, halves up.
 #[inline]
 pub fn round2(v: i32, shift: u32) -> i32 {
-    (v + (1 << shift >> 1)) >> shift
+    debug_assert!(shift < 31);
+    (v + ((1u32 << shift) >> 1) as i32) >> shift
 }
 
 /// Round2Signed(): rounds halves away from zero.
 #[inline]
 pub fn round2_signed(v: i64, shift: u32) -> i64 {
-    let magnitude = (v.abs() + (1 << shift >> 1)) >> shift;
+    debug_assert!(shift < 63);
+    let magnitude = (v.abs() + ((1u64 << shift) >> 1) as i64) >> shift;
     if v < 0 { -magnitude } else { magnitude }
 }
 
@@ -39,10 +41,12 @@ fn mantissa(v: u64) -> i32 {
 
 /// The resolve divisor process, section 7.13.3.22: `(shift, factor)` for `d` > 0.
 pub fn resolve_divisor(d: u32) -> (u32, i32) {
+    debug_assert!(d > 0);
     resolve_divisor64(d.into())
 }
 
 pub fn resolve_divisor64(d: u64) -> (u32, i32) {
+    debug_assert!(d > 0);
     (d.ilog2() + DIV_LUT_PREC_BITS, DIV_LUT[mantissa(d) as usize])
 }
 
@@ -54,6 +58,7 @@ pub fn approx_divide(num: i32, den: u32) -> i32 {
 
 /// resolve_division(): approximates `(n << shift) / d` for `n` != 0 and `d` > 0.
 pub fn resolve_division(n: i32, d: u32, shift: i32) -> i32 {
+    debug_assert!(n != 0 && d > 0);
     let abs = n.unsigned_abs();
     let shift_add = d.ilog2() as i32 - abs.ilog2() as i32 - shift;
     let max = (2 << shift) - 1;

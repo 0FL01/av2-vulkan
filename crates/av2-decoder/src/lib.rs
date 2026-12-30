@@ -224,6 +224,7 @@ impl<R: Clone> FrameStore<R> {
         mut decode: impl FnMut(F, &[Option<R>]) -> std::result::Result<R, E>,
     ) -> std::result::Result<Vec<Shown<R>>, E>
     where
+        E: From<Error>,
         for<'a> &'a F: Into<FrameIds>,
     {
         let mut shown = Vec::new();
@@ -237,7 +238,12 @@ impl<R: Clone> FrameStore<R> {
                     self.frames.insert(ids.own, decoded);
                 }
                 Event::Show(id, grain) => {
-                    shown.extend(self.frames.get(&id).cloned().map(|frame| (frame, grain)));
+                    let frame = self
+                        .frames
+                        .get(&id)
+                        .cloned()
+                        .ok_or(Error::Invalid("missing shown frame"))?;
+                    shown.push((frame, grain));
                 }
             }
         }
@@ -280,7 +286,17 @@ impl Decoder {
 
     /// The remaining frames at the end of the stream.
     pub fn finish(&mut self) -> Result<Vec<Arc<Frame>>> {
-        let decode = |frame: &Arc<_>, refs: &[_]| reconstruct(frame, refs, &mut |_, _| ());
+        self.finish_with(&mut |_, _, _| ())
+    }
+
+    /// Like [`Decoder::finish`], but calls `inspect` after each stage.
+    pub fn finish_with(
+        &mut self,
+        inspect: &mut dyn FnMut(&CodedFrame, Stage, &[Plane]),
+    ) -> Result<Vec<Arc<Frame>>> {
+        let decode = |frame: &Arc<_>, refs: &[_]| {
+            reconstruct(frame, refs, &mut |stage, planes| inspect(frame, stage, planes))
+        };
         let shown = self.store.decode(None, decode)?;
         Ok(shown.into_iter().map(finished_picture).collect())
     }

@@ -40,10 +40,11 @@ enum {
 };
 
 /* A decoded picture. Samples are 16-bit, one per array element of data[], even
- * for 8-bit streams (the value then fits in a byte). data[p] points into memory
- * owned by the decoder until av2_picture_unref(). */
+ * for 8-bit streams (the value then fits in a byte). data[p] points into
+ * read-only memory owned by the decoder until av2_picture_unref(); callers must
+ * not modify it because reference frames may be shared. */
 typedef struct Av2Picture {
-    void *data[3];              /* plane data, NULL chroma for monochrome */
+    void *data[3];              /* read-only plane data, NULL chroma for monochrome */
     ptrdiff_t stride[3];       /* row stride in samples (16-bit units); bytes = 2*stride */
     int width, height;          /* visible size in luma samples */
     int coded_width, coded_height; /* coded luma size; the planes are this large */

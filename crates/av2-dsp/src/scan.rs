@@ -30,6 +30,7 @@ impl TxClass {
 
 /// get_scan() for a block with the given log2 dimensions, at most 32x32.
 pub fn scan(w_log2: u32, h_log2: u32, class: TxClass) -> &'static [u16] {
+    debug_assert!((2..=5).contains(&w_log2) && (2..=5).contains(&h_log2));
     static SCANS: [OnceLock<Box<[u16]>>; 48] = [const { OnceLock::new() }; 48];
     let index = ((w_log2 - 2) * 4 + h_log2 - 2) as usize * 3 + class as usize;
     SCANS[index].get_or_init(|| {

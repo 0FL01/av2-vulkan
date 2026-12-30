@@ -24,7 +24,7 @@ use std::{
     collections::BTreeMap,
     ops::Range,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         mpsc::{Receiver, Sender, channel},
     },
     thread::JoinHandle,
@@ -195,6 +195,49 @@ pub(crate) enum Submissions {
     Frame,
 }
 
+/// Tracks in-flight [`SaveTask`]s for a [`Slot`] so its [`RefinedMotion`] buffer is not
+/// reused or dropped while a saver thread is still reading it.
+#[derive(Default)]
+struct SaveTracker {
+    active: Mutex<usize>,
+    zero: Condvar,
+}
+
+impl SaveTracker {
+    fn enter(self: &Arc<Self>) -> SaveGuard {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active += 1;
+        SaveGuard(self.clone())
+    }
+
+    fn wait_zero(&self) {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.zero.wait_while(active, |count| *count > 0).unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+struct SaveGuard(Arc<SaveTracker>);
+
+impl Drop for SaveGuard {
+    fn drop(&mut self) {
+        let mut active = self.0.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active -= 1;
+        if *active == 0 {
+            self.0.zero.notify_all();
+        }
+    }
+}
+
+/// Ensures the `uploads` worker does not hang waiting on `motion_ready` if derivation
+/// fails or panics before the last slice completes.
+struct MotionReadyGuard<'a>(&'a OnceLock<bool>);
+
+impl Drop for MotionReadyGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.set(false);
+    }
+}
+
 /// Stores the motion vectors of a slice for later frames when the device has refined them.
 pub(crate) struct SaveTask {
     context: Arc<Context>,
@@ -208,11 +251,13 @@ pub(crate) struct SaveTask {
     time: Arc<Mutex<Duration>>,
     /// Where to add when the steps ended, and those so far
     trace: Option<(Arc<Trace>, [Instant; 2])>,
+    /// Keeps the slot from reusing `refined` until this task finishes.
+    _guard: SaveGuard,
 }
 
 impl SaveTask {
     fn run(self) {
-        let Self { context, frame, slice, motion, submission, refined, time, trace } = self;
+        let Self { context, frame, slice, motion, submission, refined, time, trace, _guard } = self;
         let complete = context.wait(submission);
         let start = Instant::now();
         let saved = complete.and_then(|()| {
@@ -273,8 +318,8 @@ struct MotionWorker<'d, 'a> {
     helpers: Vec<Sender<usize>>,
     /// The slices that this thread handles
     slices: Vec<SliceTurn<'d, 'a>>,
-    /// Set after the last slice, when the motion of every block is known.
-    ready: &'d OnceLock<()>,
+    /// Set after the last slice (`true`), or on error/drop (`false`).
+    ready: &'d OnceLock<bool>,
 }
 
 /// Lets the blocks of the slices of a frame follow each other.
@@ -312,7 +357,7 @@ impl MotionWorker<'_, '_> {
             waited += turn.elapsed();
             blocks.derive(slice)?;
             if slice + 1 == deriver.motion().slice_count() {
-                let _ = ready.set(());
+                let _ = ready.set(true);
             }
             // There is none after the last slice.
             let _ = next.send(blocks);
@@ -378,6 +423,7 @@ struct Submitter<'a, 'd> {
     deriver: &'a MotionDeriver<'d>,
     refined: &'a RefinedMotion,
     saved: &'a Arc<Mutex<Duration>>,
+    saves: &'a Arc<SaveTracker>,
     saver: &'a Sender<SaveTask>,
     trace: &'a Option<Arc<Trace>>,
     inter: &'a mut Vec<InterPass>,
@@ -574,6 +620,7 @@ impl Submitter<'_, '_> {
                 refined: self.refined.clone(),
                 time: self.saved.clone(),
                 trace: self.trace.clone().map(|trace| (trace, [derived, submitted])),
+                _guard: self.saves.enter(),
             };
             // If the thread has stopped, the end of the frame tells the others so.
             let _ = self.saver.send(task);
@@ -610,14 +657,16 @@ pub(crate) struct Slot {
     references: UsedReferences,
     /// For the steps after the inter prediction
     reference_table: Buffer<Reference>,
+    saves: Arc<SaveTracker>,
     submission: Submission,
     pending: Option<Pending>,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        // The device can still use the buffers. An error means that it is lost.
+        // The device and saver threads can still use the buffers.
         let _ = self.submission.wait();
+        self.saves.wait_zero();
     }
 }
 
@@ -637,6 +686,7 @@ impl Slot {
             team: Team::default(),
             references: UsedReferences::default(),
             reference_table: Buffer::new(context, REFS_PER_FRAME, MemoryUse::Upload)?,
+            saves: Arc::default(),
             submission: Submission::new(context)?,
             pending: None,
         })
@@ -667,9 +717,11 @@ impl Slot {
         let decoded = self.try_start(frame, reference, announce, last, saver, trace);
         if decoded.is_err() {
             coded.abandon_motion();
-            // The device can already work on a part of the frame.
-            self.submission.wait()?;
+            // The device and saver threads can already work on a part of the frame.
+            let waited = self.submission.wait();
+            self.saves.wait_zero();
             self.pending = None;
+            waited?;
         }
         decoded
     }
@@ -709,6 +761,7 @@ impl Slot {
             reference_table,
             pictures,
             team,
+            saves,
             submission,
             pending,
         } = self;
@@ -771,6 +824,7 @@ impl Slot {
             deriver: &deriver,
             refined,
             saved: &saved,
+            saves,
             saver,
             trace,
             inter,
@@ -789,8 +843,9 @@ impl Slot {
             0
         };
         let (helpers, helped): (Vec<_>, Vec<_>) = (0..helpers).map(|_| channel()).unzip();
-        // Set once the last slice of motion is derived, so the motion of every block is known.
-        let motion_ready = OnceLock::new();
+        let helper_count = helped.len();
+        // Set to `true` once the last slice of motion is derived, or `false` on error/unwind.
+        let motion_ready = OnceLock::<bool>::new();
         let mut workers: Vec<_> = (0..threads)
             .map(|_| MotionWorker {
                 frame: &frame,
@@ -812,6 +867,7 @@ impl Slot {
         }
         let (ready, deriver) = (&motion_ready, &deriver);
         team.scope(|scope| {
+            let _ready_guard = MotionReadyGuard(&motion_ready);
             let (own_frame, own_layouts) = (&*frame, &*layouts);
             let (can_wait, pool) = (context.runs_all_workgroups, &context.writers);
             let uploads = scope.spawn(move || {
@@ -821,7 +877,9 @@ impl Slot {
                     Some(blocks) => {
                         // The copies of this frame read where the vectors of all blocks
                         // say, so their input waits for the last slice of motion.
-                        ready.wait();
+                        if !*ready.wait() {
+                            return Err(Error::Stopped);
+                        }
                         let motion = deriver.motion();
                         let blends = |band| band_blends(own_frame, motion, bands, band);
                         PredictInput::new(
@@ -844,7 +902,7 @@ impl Slot {
             for (i, slices) in helped.into_iter().enumerate() {
                 scope.spawn(move || {
                     for slice in slices {
-                        deriver.prepare(slice, (i + 1, TRAJECTORY_THREADS + 1), || false);
+                        deriver.prepare(slice, (i + 1, helper_count + 1), || false);
                     }
                 })?;
             }
@@ -896,6 +954,7 @@ impl Slot {
     pub fn finish(&mut self) -> Result<Option<FrameTimes>> {
         self.submission.wait()?;
         self.finish_motion();
+        self.saves.wait_zero();
         let Some(pending) = self.pending.take() else { return Ok(None) };
         let mut times = pending.times;
         times.save += *pending.saved.lock().unwrap_or_else(|e| e.into_inner());

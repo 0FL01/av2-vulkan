@@ -161,20 +161,21 @@ impl TxKind {
 /// 1D transform of `src`, clamped to `range` signed bits.
 fn inverse_1d(kind: Tx1d, src: &[i32], shift: u32, range: u32, out: &mut [i32]) {
     let n = src.len();
-    let limit = 1 << (range - 1);
+    let limit = 1i64 << (range - 1);
     for i in 0..n {
-        let sum = match kind.kernel(n) {
+        let sum: i64 = match kind.kernel(n) {
             None => {
                 debug_assert_eq!(kind, Tx1d::Identity);
-                const SCALE: [i32; 4] = [128, 181, 256, 362];
-                src[i] * SCALE[n.ilog2() as usize - 2]
+                const SCALE: [i64; 4] = [128, 181, 256, 362];
+                i64::from(src[i]) * SCALE[n.ilog2() as usize - 2]
             }
             Some(kernel) => {
                 let column = if kind == Tx1d::Fddt { n - 1 - i } else { i };
-                (0..n).map(|j| i32::from(kernel[j * n + column]) * src[j]).sum()
+                (0..n).map(|j| i64::from(kernel[j * n + column]) * i64::from(src[j])).sum()
             }
         };
-        out[i] = round2(sum, shift).clamp(-limit, limit - 1);
+        let bias = ((1u64 << shift) >> 1) as i64;
+        out[i] = ((sum + bias) >> shift).clamp(-limit, limit - 1) as i32;
     }
 }
 
@@ -283,6 +284,7 @@ pub fn lossless_forward(src: &[i32; 16]) -> [i32; 16] {
 
 /// Undoes DPCM: each residual is the difference to the one before it.
 pub fn accumulate(residual: &mut [i32], w: usize, vertical: bool) {
+    debug_assert!(w > 0);
     for i in 0..residual.len() {
         if vertical && i >= w {
             residual[i] += residual[i - w];

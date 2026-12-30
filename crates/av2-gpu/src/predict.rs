@@ -1087,8 +1087,9 @@ impl PredictPass {
         if limits.max_compute_work_group_invocations < 64
             || limits.max_compute_work_group_size[0] < 64
             || limits.max_compute_shared_memory_size < 4096
+            || limits.max_per_stage_descriptor_storage_buffers < 10
         {
-            return Err(Error::Limit("compute workgroup"));
+            return Err(Error::Limit("compute workgroup or storage buffers"));
         }
         Ok(Self {
             context: context.clone(),

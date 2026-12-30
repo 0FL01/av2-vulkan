@@ -262,6 +262,9 @@ impl SequenceHeader {
             max_mlayer_id = r.f(3)? as u8;
             if max_mlayer_id > 0 {
                 max_mlayer_cnt = r.f(ceil_log2(u32::from(max_mlayer_id) + 1))? as u8 + 1;
+                if max_mlayer_cnt > max_mlayer_id + 1 {
+                    return Err(Error::Invalid("max_mlayer_cnt"));
+                }
             }
             monotonic_output_order = r.flag()?;
         }

@@ -16,6 +16,11 @@ pub trait Symbols {
     /// exit_symbol(): checks that the tile did not end early.
     fn finish(&self) -> Result<()>;
 
+    /// Whether the underlying decoder has clearly overrun the end of the tile data.
+    fn is_overrun(&self) -> bool {
+        false
+    }
+
     #[inline]
     #[track_caller]
     fn flag(&mut self, cdf: &mut [u16; 3]) -> bool {
@@ -32,8 +37,9 @@ pub trait Symbols {
     /// The NS(n) descriptor.
     #[track_caller]
     fn ns(&mut self, n: u32) -> u32 {
+        assert!(n > 0, "ns(0)");
         let w = n.ilog2() + 1;
-        let m = (1 << w) - n;
+        let m = ((1u64 << w) - u64::from(n)) as u32;
         let v = self.literal(w - 1);
         if v < m { v } else { (v << 1) - m + self.literal(1) }
     }
@@ -65,7 +71,9 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     fn refill(&mut self) {
-        if let Some(next) = self.data.get(self.loaded..self.loaded + 8) {
+        if let Some(next) =
+            self.loaded.checked_add(8).and_then(|end| self.data.get(self.loaded..end))
+        {
             // The same as below for all bytes at once
             let word = !u64::from_be_bytes(next.try_into().expect("8 bytes"));
             let bytes = (48 - self.count) / 8;
@@ -103,9 +111,10 @@ impl<'a> SymbolDecoder<'a> {
     /// Like the other code in [`SymbolDecoder::symbol`], but without branches that depend
     /// on the symbol: every lane is computed the same way, so that the compiler can use
     /// SIMD instructions for them.
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
     #[inline]
     fn symbol_in_lanes<const LEN: usize>(&mut self, cdf: &mut [u16; LEN]) -> usize {
+        assert!((5..=9).contains(&LEN));
         let n = LEN - 1;
         let value = (self.window >> 48) as u16;
         let range = (self.range & 0xff00) as u16;
@@ -148,9 +157,10 @@ impl<'a> SymbolDecoder<'a> {
     /// The same on x86-64, with SSE2 instructions: the compiler vectorizes the lanes of
     /// the larger alphabets on its own, but not those of the four-symbol alphabets, which
     /// are the most frequent, because they have three live lanes only.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[inline]
     fn symbol_in_lanes<const LEN: usize>(&mut self, cdf: &mut [u16; LEN]) -> usize {
+        assert!((5..=9).contains(&LEN));
         use sse::Lanes;
         let n = LEN - 1;
         let value = (self.window >> 48) as u16;
@@ -209,6 +219,9 @@ impl Symbols for SymbolDecoder<'_> {
     #[inline]
     #[cfg_attr(feature = "trace", track_caller)]
     fn symbol<const LEN: usize>(&mut self, cdf: &mut [u16; LEN]) -> usize {
+        const {
+            assert!(LEN >= 3 && LEN <= 9);
+        }
         if LEN >= 5 {
             let symbol = self.symbol_in_lanes(cdf);
             #[cfg(feature = "trace")]
@@ -259,6 +272,10 @@ impl Symbols for SymbolDecoder<'_> {
             return Err(Error::UnexpectedEnd);
         }
         Ok(())
+    }
+
+    fn is_overrun(&self) -> bool {
+        self.loaded > self.data.len().saturating_add(16)
     }
 }
 
@@ -314,7 +331,7 @@ static INCREMENTS: [[u16; 8]; 7] = {
 ///
 /// This is the only `unsafe` code of the crate. Every intrinsic needs SSE2, which is part
 /// of the x86-64 baseline, so there is nothing to detect at run time.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[allow(unsafe_code)]
 #[allow(clippy::missing_safety_doc)]
 mod sse {
@@ -341,10 +358,10 @@ mod sse {
         /// probabilities of the symbols and the rate slot. Nothing beyond the CDF is read.
         #[inline(always)]
         pub(super) fn of_cdf<const LEN: usize>(cdf: &[u16; LEN]) -> Self {
-            debug_assert!(LEN >= 5);
-            // SAFETY: SSE2 is part of the x86-64 baseline. The loads read at most LEN
-            // values: eight with `load` for LEN 9, and four with `loadl` otherwise, then
-            // single values.
+            assert!((5..=9).contains(&LEN));
+            // SAFETY: SSE2 is guaranteed by cfg(target_feature = "sse2") and LEN is in 5..=9.
+            // The loads read at most LEN values: eight with `load` for LEN 9, and four with
+            // `loadl` otherwise, then single values.
             unsafe {
                 let vector = match LEN {
                     9 => _mm_loadu_si128(cdf.as_ptr().cast()),
@@ -384,7 +401,7 @@ mod sse {
             Self(unsafe { _mm_and_si128(self.0, other.0) })
         }
 
-        /// The lanes of `self` where `mask` is all ones.
+        /// The lanes of `self` where `mask` is all zeros.
         #[inline(always)]
         pub(super) fn and_not(self, mask: Self) -> Self {
             // SAFETY: SSE2 is part of the x86-64 baseline.
@@ -472,6 +489,7 @@ mod sse {
         /// Writes the first `LEN - 2` lanes, the probabilities, back to the CDF.
         #[inline(always)]
         pub(super) fn store_prefix<const LEN: usize>(self, cdf: &mut [u16; LEN]) {
+            assert!((5..=9).contains(&LEN));
             cdf[..LEN - 2].copy_from_slice(&self.into_array()[..LEN - 2]);
         }
 

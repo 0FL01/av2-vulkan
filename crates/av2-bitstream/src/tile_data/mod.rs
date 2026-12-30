@@ -281,6 +281,9 @@ impl<S: Symbols> TileParser<'_, S> {
                 sizes.fill(BlockSize::B256X256);
             }
             for col in (self.col_start..self.col_end).step_by(self.sb4) {
+                if self.sym.is_overrun() {
+                    return Err(Error::UnexpectedEnd);
+                }
                 self.read_deltas = self.h.delta_q_present;
                 self.clear_block_decoded_flags(row, col);
                 self.read_bru_mode(row, col);

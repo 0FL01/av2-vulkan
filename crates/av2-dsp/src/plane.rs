@@ -10,7 +10,7 @@ pub struct Plane {
 }
 
 impl Plane {
-    /// Blocks can start inside the frame and end up to this far outside.
+    /// Guarantees space for transforms up to 64x64; larger inter blocks clip to plane bounds.
     const PADDING: usize = 64;
 
     pub fn new(width: usize, height: usize) -> Self {

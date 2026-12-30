@@ -26,7 +26,7 @@ pub(super) fn find_tx_size(w: usize, h: usize) -> Option<TxSize> {
 
 impl<S: Symbols> TileParser<'_, S> {
     /// read_block_tx_size()
-    pub(super) fn read_block_tx_size(&mut self, b: &Block) {
+    pub(super) fn read_block_tx_size(&mut self, b: &Block) -> Result<()> {
         let (r, c, size) = (usize::from(b.mi_row), usize::from(b.mi_col), b.size);
         let mut tx = TxSize::TX_4X4;
         if b.lossless {
@@ -46,10 +46,11 @@ impl<S: Symbols> TileParser<'_, S> {
         }
         let tx = LumaTx { size: tx, ..Default::default() };
         self.luma_tx.fill((r, c), (size.h4(), size.w4()), tx);
+        Ok(())
     }
 
     /// read_tx_partition() for a block that is a single transform unit.
-    fn read_tx_partition(&mut self, b: &Block, tx: TxSize) {
+    fn read_tx_partition(&mut self, b: &Block, tx: TxSize) -> Result<()> {
         let (w, h) = tx.dims();
         let horz = find_tx_size(w, h / 2).is_some();
         let vert = find_tx_size(w / 2, h).is_some();
@@ -100,11 +101,14 @@ impl<S: Symbols> TileParser<'_, S> {
             ],
         };
         for (i, &(row, col, h, w)) in parts.iter().enumerate() {
-            // Partition types that lead to sizes without a transform do not exist.
-            let Some(size) = find_tx_size(w * 4, h * 4) else { continue };
+            // Partition types that lead to sizes without a transform are invalid.
+            let Some(size) = find_tx_size(w * 4, h * 4) else {
+                return Err(Error::Invalid("tx_partition"));
+            };
             let tx = LumaTx { size, middle: partition >= 6 && i > 0, by_column: partition == 7 };
             let at = (usize::from(b.mi_row) + row, usize::from(b.mi_col) + col);
             self.luma_tx.fill(at, (h, w), tx);
         }
+        Ok(())
     }
 }

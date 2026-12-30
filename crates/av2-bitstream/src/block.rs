@@ -466,11 +466,17 @@ impl<T: Copy> Grid<T> {
     }
 }
 
+#[derive(Debug, Default)]
+struct PoolEntries {
+    frames: Vec<(ParsedFrame, usize)>,
+    bytes: usize,
+}
+
 /// Memory of parsed frames that are not needed any more. Allocating it for each frame
 /// would take longer than parsing a small one.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FramePool {
-    unused: Arc<Mutex<Vec<ParsedFrame>>>,
+    unused: Arc<Mutex<PoolEntries>>,
     /// Counts the frames of the stream whose tiles are being parsed.
     pub parsing: Arc<AtomicUsize>,
 }
@@ -478,21 +484,35 @@ pub(crate) struct FramePool {
 impl FramePool {
     /// Enough for the frames between the parser and the reconstruction.
     const MAX_FRAMES: usize = 40;
+    /// Cap pooled memory so huge malformed frames do not pin gigabytes in the pool.
+    const MAX_POOL_BYTES: usize = 256 << 20;
 
     pub fn take(&self, seq: &SequenceHeader, h: &FrameHeader) -> ParsedFrame {
-        let mut frame = self.frames().pop().unwrap_or_default();
+        let mut pool = self.frames();
+        let mut frame = match pool.frames.pop() {
+            Some((frame, bytes)) => {
+                pool.bytes = pool.bytes.saturating_sub(bytes);
+                frame
+            }
+            None => ParsedFrame::default(),
+        };
+        drop(pool);
         frame.reset(seq, h);
         frame
     }
 
     pub fn put(&self, frame: ParsedFrame) {
-        let mut frames = self.frames();
-        if frames.len() < Self::MAX_FRAMES {
-            frames.push(frame);
+        let bytes = frame.approx_bytes();
+        let mut pool = self.frames();
+        if pool.frames.len() < Self::MAX_FRAMES
+            && pool.bytes.saturating_add(bytes) <= Self::MAX_POOL_BYTES
+        {
+            pool.bytes += bytes;
+            pool.frames.push((frame, bytes));
         }
     }
 
-    fn frames(&self) -> MutexGuard<'_, Vec<ParsedFrame>> {
+    fn frames(&self) -> MutexGuard<'_, PoolEntries> {
         self.unused.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -578,8 +598,30 @@ impl ParsedFrame {
     /// SegmentIds
     pub fn segment_ids(&self) -> Grid<u8> {
         let map = &self.block_map[0];
-        let data = map.data.iter().map(|&i| self.blocks[i as usize].segment_id).collect();
+        let data = map
+            .data
+            .iter()
+            .map(|&i| self.blocks.get(i as usize).map_or(0, |b| b.segment_id))
+            .collect();
         Grid { cols: map.cols, rows: map.rows, data }
+    }
+
+    /// Approximate heap bytes retained by this frame's buffers.
+    pub(crate) fn approx_bytes(&self) -> usize {
+        fn grid_bytes<T>(g: &Grid<T>) -> usize {
+            g.data.capacity() * size_of::<T>()
+        }
+        self.blocks.capacity() * size_of::<Block>()
+            + self.tx_blocks.capacity() * size_of::<TxBlock>()
+            + self.coefs.capacity() * size_of::<i32>()
+            + self.color_maps.capacity() * size_of::<u8>()
+            + self.block_map.iter().map(grid_bytes).sum::<usize>()
+            + self.tx_areas.iter().map(|v| v.capacity() * size_of::<[u32; 2]>()).sum::<usize>()
+            + grid_bytes(&self.cdef_idx)
+            + self.ccso_blocks.iter().map(grid_bytes).sum::<usize>()
+            + grid_bytes(&self.gdf_blocks)
+            + grid_bytes(&self.active)
+            + self.lr_units.iter().map(grid_bytes).sum::<usize>()
     }
 
     /// Moves the contents of a tile from `other`, which has the same size. `bounds` are the
@@ -667,6 +709,7 @@ impl ParsedFrame {
         // Blocks cover the whole frame, but chroma has none in monochrome frames.
         let planes = if seq.chroma_format == crate::ChromaFormat::Monochrome { 1 } else { 3 };
         self.block_map[0].resize(rows, cols);
+        self.block_map[0].data.fill(0);
         self.block_map[1].resize(rows, cols);
         if planes == 1 {
             self.block_map[1].data.fill(0);

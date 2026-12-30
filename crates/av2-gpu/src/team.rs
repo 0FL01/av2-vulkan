@@ -54,8 +54,8 @@ pub(crate) struct Team(Vec<Member>);
 
 /// Where jobs can start that may borrow everything that lives for `'env`.
 pub(crate) struct Scope<'scope, 'env: 'scope> {
-    /// The threads, and how many of them have a job
-    members: Mutex<(Vec<Member>, usize)>,
+    /// Idle threads and threads that currently have a job.
+    members: Mutex<(Vec<Member>, Vec<Member>)>,
     /// Makes both lifetimes invariant, as in the standard library.
     scope: PhantomData<&'scope mut &'scope ()>,
     env: PhantomData<&'env mut &'env ()>,
@@ -86,13 +86,18 @@ impl<'scope> Scope<'scope, '_> {
         // borrow for 'scope is gone before.
         let job = unsafe { std::mem::transmute::<Job<'scope>, Job<'static>>(job) };
         let mut members = self.members.lock().unwrap_or_else(|e| e.into_inner());
-        let (members, busy) = &mut *members;
-        if *busy == members.len() {
-            members.push(Member::new().map_err(Error::Thread)?);
+        let (idle, busy) = &mut *members;
+        let member = match idle.pop() {
+            Some(member) => member,
+            None => Member::new().map_err(Error::Thread)?,
+        };
+        let Some(jobs) = member.jobs.as_ref() else {
+            return Err(Error::Stopped);
+        };
+        if jobs.send(job).is_err() {
+            return Err(Error::Stopped);
         }
-        let jobs = members[*busy].jobs.as_ref().ok_or(Error::Stopped)?;
-        jobs.send(job).map_err(|_| Error::Stopped)?;
-        *busy += 1;
+        busy.push(member);
         Ok(Handle(result))
     }
 }
@@ -104,18 +109,31 @@ impl Team {
         run: impl for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> T,
     ) -> T {
         let scope = Scope {
-            members: Mutex::new((std::mem::take(&mut self.0), 0)),
+            members: Mutex::new((std::mem::take(&mut self.0), Vec::new())),
             scope: PhantomData,
             env: PhantomData,
         };
         let result = catch_unwind(AssertUnwindSafe(|| run(&scope)));
-        let mut members = scope.members.lock().unwrap_or_else(|e| e.into_inner());
-        let (members, busy) = &mut *members;
-        for member in &members[..*busy] {
-            // An error means that the thread and with it the job is gone.
-            let _ = member.done.recv();
+        let mut healthy = Vec::new();
+        loop {
+            let busy = {
+                let mut members = scope.members.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut members.1)
+            };
+            if busy.is_empty() {
+                break;
+            }
+            for member in busy {
+                // An error means that the thread died; discard it so it is not reused.
+                if member.done.recv().is_ok() {
+                    healthy.push(member);
+                }
+            }
         }
-        self.0 = std::mem::take(members);
+        let mut idle =
+            std::mem::take(&mut scope.members.lock().unwrap_or_else(|e| e.into_inner()).0);
+        idle.extend(healthy);
+        self.0 = idle;
         result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 }
@@ -163,5 +181,22 @@ mod tests {
         let failed = team.scope(|scope| scope.spawn(|| panic!("expected")).unwrap().join());
         assert!(failed.is_err());
         assert!(team.scope(|scope| scope.spawn(|| 7).unwrap().join()).is_ok_and(|v| v == 7));
+    }
+
+    #[test]
+    fn nested_spawn_does_not_deadlock() {
+        let mut team = Team::default();
+        let value = team.scope(|scope| {
+            let outer = scope
+                .spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    scope.spawn(|| 42).unwrap().join().unwrap()
+                })
+                .unwrap();
+            // Return without joining `outer` so Team::scope waits while `outer` spawns.
+            let _ = outer;
+            7
+        });
+        assert_eq!(value, 7);
     }
 }

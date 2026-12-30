@@ -946,7 +946,7 @@ fn scale_factor(numerator: i32, denominator: i32) -> i32 {
         1092, 1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
     ];
     let numerator = numerator.clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE);
-    numerator * DIV_MULT[denominator.min(MAX_FRAME_DISTANCE) as usize]
+    numerator * DIV_MULT[denominator.clamp(0, MAX_FRAME_DISTANCE) as usize]
 }
 
 /// get_mv_projection() for a stored motion vector.

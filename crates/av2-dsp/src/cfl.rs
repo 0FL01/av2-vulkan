@@ -63,7 +63,7 @@ pub fn predict(luma: &Plane, chroma: &mut Plane, site: &Site, context: &Context,
     let mut sum = 0;
     let mut count = 0;
     if site.have_above {
-        let mut sample = 1 << (bit_depth - 1);
+        let mut sample = 8 << (bit_depth - 1);
         // The row above the superblock is the only one kept from there.
         let first = context.superblock_top.saturating_sub(1);
         for i in 0..w {
@@ -81,7 +81,7 @@ pub fn predict(luma: &Plane, chroma: &mut Plane, site: &Site, context: &Context,
         count += w / step_w;
     }
     if site.have_left {
-        let mut sample = 1 << (bit_depth - 1);
+        let mut sample = 8 << (bit_depth - 1);
         for j in 0..h {
             if y + j < chroma.height {
                 sample = context.downsample(|dx, dy| {

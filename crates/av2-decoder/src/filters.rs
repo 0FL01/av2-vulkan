@@ -384,13 +384,19 @@ impl Filters<'_> {
     /// Loop restoration and guided detail filter. `deblocked` is CurrFrame,
     /// `source` is the output of CCSO; returns LrFrame.
     pub fn restore(&self, deblocked: &[Plane], source: Vec<Plane>) -> Vec<Plane> {
-        let mut out = source.clone();
+        let needs = |plane: usize| {
+            self.h.lr[plane].restoration_type != RestorationType::None
+                || (plane == 0 && self.h.gdf.is_some())
+        };
+        if !(0..source.len()).any(needs) {
+            return source;
+        }
+        let mut out: Vec<Option<Plane>> = vec![None; source.len()];
         for plane in 0..source.len() {
-            if self.h.lr[plane].restoration_type == RestorationType::None
-                && (plane > 0 || self.h.gdf.is_none())
-            {
+            if !needs(plane) {
                 continue;
             }
+            let mut target = source[plane].clone();
             for tile in 0..self.h.tiles.count() {
                 let [rows, cols] = self.h.tiles.bounds(tile, self.h.mi_rows, self.h.mi_cols);
                 // Stripes are 64 luma rows high and start 8 rows early.
@@ -405,12 +411,17 @@ impl Filters<'_> {
                         rows: row..next.min(rows.end),
                         start: (rows.start * 4 + (row - rows.start + 2) / 16 * 64) as isize - 8,
                     };
-                    stripe.restore(plane, &mut out[plane]);
+                    stripe.restore(plane, &mut target);
                     row = next;
                 }
             }
+            out[plane] = Some(target);
         }
-        out
+        source
+            .into_iter()
+            .zip(out)
+            .map(|(original, filtered)| filtered.unwrap_or(original))
+            .collect()
     }
 }
 
@@ -578,7 +589,6 @@ impl Stripe<'_> {
                     _ => {}
                 }
                 if let Some(gdf) = gdf {
-                    let stripe_row = (tile_rows.end - 1).min((row + 2) >> 4 << 4);
                     let block = gdf.block_size as usize / 4;
                     if gdf.per_block && !parsed.gdf_blocks.at(stripe_row / block, col / block) {
                         continue;

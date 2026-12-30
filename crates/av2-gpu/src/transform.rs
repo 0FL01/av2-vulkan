@@ -44,6 +44,7 @@ impl Block {
         let (w, h) = size.coded_dims();
         assert!(nonzero.0 <= w && nonzero.1 <= h);
         assert!(dst.is_multiple_of(2) && stride.is_multiple_of(2), "samples come in pairs");
+        assert!(stride <= 0xffff, "plane stride {stride} exceeds 16-bit limit");
         let (types, lossless) = match kind {
             TxKind::Lossy { row, col } => {
                 let valid = |t: Tx1d, n| t == Tx1d::Identity || t.kernel(n).is_some();
@@ -259,8 +260,9 @@ impl TransformPass {
         if limits.max_compute_work_group_invocations < 64
             || limits.max_compute_work_group_size[0] < 64
             || limits.max_compute_shared_memory_size < 4096
+            || limits.max_per_stage_descriptor_storage_buffers < 5
         {
-            return Err(Error::Limit("compute workgroup"));
+            return Err(Error::Limit("compute workgroup or storage buffers"));
         }
         Ok(Self {
             kernels: Buffer::from_slice(context, &kernel_table())?,

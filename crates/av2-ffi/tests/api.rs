@@ -192,3 +192,62 @@ fn errors_are_reported() {
     assert_eq!(unsafe { av2_get_picture(dec, &mut pic) }, AV2_ERROR);
     unsafe { av2_decoder_close(dec) };
 }
+
+#[test]
+fn uninit_picture_and_invalid_settings_and_single_chunk() {
+    use std::mem::MaybeUninit;
+
+    for invalid in [-1, 3] {
+        let settings = Av2Settings { use_gpu: invalid, gpu_name: ptr::null() };
+        let mut dec = std::ptr::dangling_mut::<Av2Decoder>();
+        assert_eq!(unsafe { av2_decoder_open(&mut dec, &settings) }, AV2_ERROR);
+        assert!(dec.is_null());
+    }
+
+    let dec = open(0).unwrap();
+    let mut uninit = MaybeUninit::<Av2Picture>::uninit();
+    assert_eq!(unsafe { av2_get_picture(dec, uninit.as_mut_ptr()) }, AV2_EAGAIN);
+
+    // A malformed leb128 clears pending bytes so a subsequent valid stream can decode.
+    let garbage = [0xffu8; 16];
+    assert_eq!(unsafe { av2_send_data(dec, garbage.as_ptr(), garbage.len()) }, AV2_ERROR);
+    assert!(!err(dec).is_empty());
+
+    let (name, expected) = reference(".").into_iter().next().unwrap();
+    let data = std::fs::read(Path::new(DATA).join(format!("{name}.obu"))).unwrap();
+    assert_eq!(unsafe { av2_send_data(dec, data.as_ptr(), data.len()) }, AV2_OK);
+    assert_eq!(unsafe { av2_send_data(dec, ptr::null(), 0) }, AV2_OK);
+
+    let mut out = Vec::new();
+    let mut pictures = 0;
+    loop {
+        let mut slot = MaybeUninit::<Av2Picture>::uninit();
+        let r = unsafe { av2_get_picture(dec, slot.as_mut_ptr()) };
+        if r == AV2_EAGAIN {
+            break;
+        }
+        assert_eq!(r, AV2_OK);
+        let mut pic = unsafe { slot.assume_init() };
+        unsafe {
+            raw_bytes(&pic, &mut out);
+            av2_picture_unref(&mut pic);
+        }
+        assert!(pic.internal.is_null());
+        assert_eq!(pic.data, [ptr::null_mut(); 3]);
+        assert_eq!(pic.stride, [0; 3]);
+        pictures += 1;
+    }
+    assert!(pictures > 0);
+    let expected = u64::from_str_radix(&expected, 16).unwrap();
+    assert_eq!(fnv1a(&out), expected, "{name}");
+    unsafe { av2_decoder_close(dec) };
+}
+
+#[cfg(not(feature = "gpu"))]
+#[test]
+fn gpu_only_fails_without_gpu_feature() {
+    let settings = Av2Settings { use_gpu: 2, gpu_name: ptr::null() };
+    let mut dec = std::ptr::dangling_mut::<Av2Decoder>();
+    assert_eq!(unsafe { av2_decoder_open(&mut dec, &settings) }, AV2_ERROR);
+    assert!(dec.is_null());
+}

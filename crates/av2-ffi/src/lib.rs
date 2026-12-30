@@ -31,9 +31,11 @@
 use av2_bitstream::{ChromaFormat, Error as StreamError, Obu, leb128};
 use av2_decoder::{Decoder as CpuDecoder, Frame};
 use std::{
+    any::Any,
     collections::VecDeque,
     ffi::{CStr, CString, c_char, c_int, c_void},
     marker::PhantomData,
+    panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     sync::Arc,
 };
@@ -56,11 +58,12 @@ pub const AV2_ERROR: c_int = -1;
 
 /// A decoded picture. Samples are 16-bit, one per array element of `data`,
 /// even for 8-bit streams (the value then fits in a byte). `data[p]` points
-/// into memory owned by the decoder until [`av2_picture_unref`].
+/// into read-only memory owned by the decoder until [`av2_picture_unref`];
+/// callers must not modify it because reference frames may be shared.
 #[repr(C)]
 pub struct Av2Picture {
-    /// Plane data, in samples (16-bit units). NULL for the chroma planes of a
-    /// monochrome picture.
+    /// Read-only plane data, in samples (16-bit units). NULL for the chroma
+    /// planes of a monochrome picture.
     pub data: [*mut c_void; 3],
     /// Row stride of each plane, in samples (16-bit units). Bytes = 2 * stride.
     pub stride: [isize; 3],
@@ -106,7 +109,10 @@ pub struct Av2Decoder {
 enum Backend {
     Cpu(Box<CpuDecoder>),
     #[cfg(feature = "gpu")]
-    Gpu(Option<Box<GpuDecoder>>),
+    Gpu {
+        context: Arc<Context>,
+        decoder: Option<Box<GpuDecoder>>,
+    },
 }
 
 impl Backend {
@@ -116,8 +122,14 @@ impl Backend {
                 ready.extend(decoder.decode(obu).map_err(|e| e.to_string())?);
             }
             #[cfg(feature = "gpu")]
-            Backend::Gpu(slot) => {
-                let decoder = slot.as_mut().ok_or_else(|| "decoder was flushed".to_string())?;
+            Backend::Gpu { context, decoder: slot } => {
+                let decoder = match slot {
+                    Some(decoder) => decoder,
+                    None => {
+                        let new = GpuDecoder::new(context).map_err(|e| e.to_string())?;
+                        slot.insert(Box::new(new))
+                    }
+                };
                 for picture in decoder.decode(obu).map_err(|e| e.to_string())? {
                     ready.push_back(Arc::new(host_frame(&picture)?));
                 }
@@ -132,7 +144,7 @@ impl Backend {
                 ready.extend(decoder.finish().map_err(|e| e.to_string())?);
             }
             #[cfg(feature = "gpu")]
-            Backend::Gpu(slot) => {
+            Backend::Gpu { decoder: slot, .. } => {
                 if let Some(decoder) = slot.take() {
                     for picture in decoder.finish().map_err(|e| e.to_string())? {
                         ready.push_back(Arc::new(host_frame(&picture)?));
@@ -157,14 +169,18 @@ fn host_frame(picture: &av2_gpu::Picture) -> Result<Frame, String> {
 }
 
 fn open_backend(use_gpu: c_int, _gpu_name: Option<String>) -> Result<Backend, String> {
-    if use_gpu == 0 {
-        return Ok(Backend::Cpu(Box::default()));
+    match use_gpu {
+        0 => return Ok(Backend::Cpu(Box::default())),
+        1 | 2 => {}
+        _ => return Err("invalid use_gpu setting".into()),
     }
     #[cfg(feature = "gpu")]
     {
         match Context::with_device_filter(_gpu_name) {
             Ok(context) => match GpuDecoder::new(&context) {
-                Ok(decoder) => return Ok(Backend::Gpu(Some(Box::new(decoder)))),
+                Ok(decoder) => {
+                    return Ok(Backend::Gpu { context, decoder: Some(Box::new(decoder)) });
+                }
                 Err(e) if use_gpu == 2 => return Err(e.to_string()),
                 Err(_) => {}
             },
@@ -172,11 +188,26 @@ fn open_backend(use_gpu: c_int, _gpu_name: Option<String>) -> Result<Backend, St
             Err(_) => {}
         }
     }
+    #[cfg(not(feature = "gpu"))]
+    if use_gpu == 2 {
+        return Err("GPU support is not enabled".into());
+    }
     Ok(Backend::Cpu(Box::default()))
 }
 
 fn set_error(decoder: &mut Av2Decoder, message: String) {
-    decoder.error = CString::new(message).ok();
+    let sanitized = message.replace('\0', " ");
+    decoder.error = Some(CString::new(sanitized).expect("interior NULs were replaced"));
+}
+
+fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "internal panic".to_string()
+    }
 }
 
 /// Opens a decoder. `settings` may be NULL for the defaults. Returns [`AV2_OK`]
@@ -193,30 +224,40 @@ pub unsafe extern "C" fn av2_decoder_open(
     if out.is_null() {
         return AV2_ERROR;
     }
-    let (use_gpu, gpu_name) = if settings.is_null() {
-        (1, None)
-    } else {
-        let settings = unsafe { &*settings };
-        let name = if settings.gpu_name.is_null() {
-            None
+    unsafe { *out = ptr::null_mut() };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let (use_gpu, gpu_name) = if settings.is_null() {
+            (1, None)
         } else {
-            Some(unsafe { CStr::from_ptr(settings.gpu_name) }.to_string_lossy().into_owned())
+            let settings = unsafe { &*settings };
+            let name = if settings.gpu_name.is_null() {
+                None
+            } else {
+                Some(unsafe { CStr::from_ptr(settings.gpu_name) }.to_string_lossy().into_owned())
+            };
+            (settings.use_gpu, name)
         };
-        (settings.use_gpu, name)
-    };
-    let backend = match open_backend(use_gpu, gpu_name) {
-        Ok(backend) => backend,
-        Err(_) => return AV2_ERROR,
-    };
-    let decoder = Av2Decoder {
-        pending: Vec::new(),
-        ready: VecDeque::new(),
-        backend,
-        error: None,
-        _single_thread: PhantomData,
-    };
-    unsafe { *out = Box::into_raw(Box::new(decoder)) };
-    AV2_OK
+        let backend = match open_backend(use_gpu, gpu_name) {
+            Ok(backend) => backend,
+            Err(_) => return AV2_ERROR,
+        };
+        let decoder = Av2Decoder {
+            pending: Vec::new(),
+            ready: VecDeque::new(),
+            backend,
+            error: None,
+            _single_thread: PhantomData,
+        };
+        unsafe { *out = Box::into_raw(Box::new(decoder)) };
+        AV2_OK
+    }));
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            unsafe { *out = ptr::null_mut() };
+            AV2_ERROR
+        }
+    }
 }
 
 /// Feeds stream bytes to the decoder: a length-delimited AV2 stream, in chunks
@@ -232,46 +273,88 @@ pub unsafe extern "C" fn av2_send_data(
     data: *const u8,
     size: usize,
 ) -> c_int {
-    let Some(decoder) = (unsafe { dec.as_mut() }) else { return AV2_ERROR };
-    if data.is_null() || size == 0 {
-        return match decoder.backend.flush(&mut decoder.ready) {
-            Ok(()) => AV2_OK,
-            Err(e) => {
-                set_error(decoder, e);
-                AV2_ERROR
-            }
-        };
+    if dec.is_null() {
+        return AV2_ERROR;
     }
-    decoder.pending.extend_from_slice(unsafe { std::slice::from_raw_parts(data, size) });
-    loop {
-        let (len, used) = match leb128(&decoder.pending) {
-            Ok(value) => value,
-            // Not enough bytes for the whole size prefix yet.
-            Err(StreamError::UnexpectedEnd) => break,
-            Err(e) => {
-                set_error(decoder, e.to_string());
-                return AV2_ERROR;
-            }
-        };
-        let len = len as usize;
-        if decoder.pending.len() < used + len {
-            break;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let decoder = unsafe { &mut *dec };
+        decoder.error = None;
+        if data.is_null() || size == 0 {
+            decoder.pending.clear();
+            return match decoder.backend.flush(&mut decoder.ready) {
+                Ok(()) => AV2_OK,
+                Err(e) => {
+                    set_error(decoder, e);
+                    AV2_ERROR
+                }
+            };
         }
-        let tail = decoder.pending.split_off(used + len);
-        let obu_bytes = std::mem::replace(&mut decoder.pending, tail);
-        let obu = match Obu::parse(&obu_bytes[used..]) {
-            Ok(obu) => obu,
-            Err(e) => {
-                set_error(decoder, e.to_string());
-                return AV2_ERROR;
-            }
-        };
-        if let Err(e) = decoder.backend.decode(&obu, &mut decoder.ready) {
-            set_error(decoder, e);
+        if size > isize::MAX as usize {
+            set_error(decoder, "input buffer size exceeds isize::MAX".into());
             return AV2_ERROR;
         }
+        decoder.pending.extend_from_slice(unsafe { std::slice::from_raw_parts(data, size) });
+        let mut offset = 0usize;
+        let mut err = None;
+        loop {
+            let (len, used) = match leb128(&decoder.pending[offset..]) {
+                Ok(value) => value,
+                // Not enough bytes for the whole size prefix yet.
+                Err(StreamError::UnexpectedEnd) => break,
+                Err(e) => {
+                    decoder.pending.clear();
+                    offset = 0;
+                    err = Some(e.to_string());
+                    break;
+                }
+            };
+            let Ok(len) = usize::try_from(len) else {
+                decoder.pending.clear();
+                offset = 0;
+                err = Some("OBU size overflow".into());
+                break;
+            };
+            let Some(end) = offset.checked_add(used).and_then(|v| v.checked_add(len)) else {
+                decoder.pending.clear();
+                offset = 0;
+                err = Some("OBU size overflow".into());
+                break;
+            };
+            if decoder.pending.len() < end {
+                break;
+            }
+            let obu = match Obu::parse(&decoder.pending[offset + used..end]) {
+                Ok(obu) => obu,
+                Err(e) => {
+                    offset = end;
+                    err = Some(e.to_string());
+                    break;
+                }
+            };
+            offset = end;
+            if let Err(e) = decoder.backend.decode(&obu, &mut decoder.ready) {
+                err = Some(e);
+                break;
+            }
+        }
+        if offset > 0 {
+            decoder.pending.drain(..offset);
+        }
+        if let Some(e) = err {
+            set_error(decoder, e);
+            AV2_ERROR
+        } else {
+            AV2_OK
+        }
+    }));
+    match result {
+        Ok(code) => code,
+        Err(payload) => {
+            let decoder = unsafe { &mut *dec };
+            set_error(decoder, panic_message(payload));
+            AV2_ERROR
+        }
     }
-    AV2_OK
 }
 
 /// Takes the next picture in output order. Returns [`AV2_OK`] and fills `*out`
@@ -282,44 +365,63 @@ pub unsafe extern "C" fn av2_send_data(
 /// `dec` must come from [`av2_decoder_open`] and `out` must be valid for writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn av2_get_picture(dec: *mut Av2Decoder, out: *mut Av2Picture) -> c_int {
-    let Some(decoder) = (unsafe { dec.as_mut() }) else { return AV2_ERROR };
-    let Some(out) = (unsafe { out.as_mut() }) else { return AV2_ERROR };
-    match decoder.ready.pop_front() {
-        Some(frame) => {
-            fill_picture(out, &frame);
-            out.internal = Box::into_raw(Box::new(frame)) as *mut c_void;
-            AV2_OK
-        }
-        None => {
-            if decoder.error.is_some() {
-                AV2_ERROR
-            } else {
-                AV2_EAGAIN
+    if dec.is_null() || out.is_null() {
+        return AV2_ERROR;
+    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let decoder = unsafe { &mut *dec };
+        match decoder.ready.pop_front() {
+            Some(frame) => {
+                let pic =
+                    fill_picture(&frame, Box::into_raw(Box::new(frame.clone())) as *mut c_void);
+                unsafe { out.write(pic) };
+                AV2_OK
             }
+            None => {
+                if decoder.error.is_some() {
+                    AV2_ERROR
+                } else {
+                    AV2_EAGAIN
+                }
+            }
+        }
+    }));
+    match result {
+        Ok(code) => code,
+        Err(payload) => {
+            let decoder = unsafe { &mut *dec };
+            set_error(decoder, panic_message(payload));
+            AV2_ERROR
         }
     }
 }
 
-fn fill_picture(out: &mut Av2Picture, frame: &Frame) {
-    out.data = [ptr::null_mut(); 3];
-    out.stride = [0; 3];
+fn fill_picture(frame: &Frame, internal: *mut c_void) -> Av2Picture {
+    let mut data = [ptr::null_mut(); 3];
+    let mut stride = [0; 3];
     for (i, plane) in frame.planes.iter().enumerate() {
-        out.data[i] = plane.data.as_ptr() as *mut c_void;
-        out.stride[i] = plane.stride as isize;
+        data[i] = plane.data.as_ptr() as *mut c_void;
+        stride[i] = plane.stride as isize;
     }
-    out.width = frame.width as c_int;
-    out.height = frame.height as c_int;
     let luma = frame.planes.first();
-    out.coded_width = luma.map_or(0, |p| p.width as c_int);
-    out.coded_height = luma.map_or(0, |p| p.height as c_int);
-    out.bpc = frame.bit_depth as c_int;
-    out.layout = match frame.chroma_format {
+    let layout = match frame.chroma_format {
         ChromaFormat::Monochrome => AV2_PIXEL_LAYOUT_I400,
         ChromaFormat::Yuv420 => AV2_PIXEL_LAYOUT_I420,
         ChromaFormat::Yuv422 => AV2_PIXEL_LAYOUT_I422,
         ChromaFormat::Yuv444 => AV2_PIXEL_LAYOUT_I444,
     };
-    out.order_hint = 0;
+    Av2Picture {
+        data,
+        stride,
+        width: frame.width as c_int,
+        height: frame.height as c_int,
+        coded_width: luma.map_or(0, |p| p.width as c_int),
+        coded_height: luma.map_or(0, |p| p.height as c_int),
+        bpc: frame.bit_depth as c_int,
+        layout,
+        order_hint: 0,
+        internal,
+    }
 }
 
 /// Releases a picture from [`av2_get_picture`].
@@ -328,12 +430,16 @@ fn fill_picture(out: &mut Av2Picture, frame: &Frame) {
 /// `pic` must come from a successful [`av2_get_picture`] and not be unref'd twice.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn av2_picture_unref(pic: *mut Av2Picture) {
-    if let Some(pic) = unsafe { pic.as_mut() }
-        && !pic.internal.is_null()
-    {
-        drop(unsafe { Box::from_raw(pic.internal as *mut Arc<Frame>) });
-        pic.internal = ptr::null_mut();
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(pic) = unsafe { pic.as_mut() }
+            && !pic.internal.is_null()
+        {
+            drop(unsafe { Box::from_raw(pic.internal as *mut Arc<Frame>) });
+            pic.data = [ptr::null_mut(); 3];
+            pic.stride = [0; 3];
+            pic.internal = ptr::null_mut();
+        }
+    }));
 }
 
 /// Closes a decoder and frees it. Pictures that were taken stay valid until
@@ -343,9 +449,11 @@ pub unsafe extern "C" fn av2_picture_unref(pic: *mut Av2Picture) {
 /// `dec` must come from [`av2_decoder_open`] and must not be used afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn av2_decoder_close(dec: *mut Av2Decoder) {
-    if !dec.is_null() {
-        drop(unsafe { Box::from_raw(dec) });
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !dec.is_null() {
+            drop(unsafe { Box::from_raw(dec) });
+        }
+    }));
 }
 
 /// The error of the last failed call on this decoder, or NULL. The pointer is
@@ -355,7 +463,10 @@ pub unsafe extern "C" fn av2_decoder_close(dec: *mut Av2Decoder) {
 /// `dec` must come from [`av2_decoder_open`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn av2_last_error(dec: *mut Av2Decoder) -> *const c_char {
-    unsafe { dec.as_ref() }.and_then(|d| d.error.as_ref()).map_or(ptr::null(), |e| e.as_ptr())
+    catch_unwind(AssertUnwindSafe(|| {
+        unsafe { dec.as_ref() }.and_then(|d| d.error.as_ref()).map_or(ptr::null(), |e| e.as_ptr())
+    }))
+    .unwrap_or(ptr::null())
 }
 
 /// The library version string.

@@ -282,14 +282,24 @@ impl FrameHeader {
         let switch = matches!(obu_type, ObuType::Switch | ObuType::RasFrame);
         let (mut restricted, mut long_term_ids) = (false, Vec::new());
         let mut h = Self::new(seq);
-        let bridge =
-            if is_bridge { Some(r.f(ceil_log2(seq.num_ref_frames.into()))? as u8) } else { None };
+        let bridge = if is_bridge {
+            let slot = r.f(ceil_log2(seq.num_ref_frames.into()))? as u8;
+            if slot >= seq.num_ref_frames {
+                return Err(Error::Invalid("bridge_ref"));
+            }
+            Some(slot)
+        } else {
+            None
+        };
         let max_size = (seq.max_frame_width, seq.max_frame_height);
         let size = shared.and_then(|shared| shared.size).unwrap_or(max_size);
         if size.0 > max_size.0 || size.1 > max_size.1 {
             return Err(Error::Invalid("frame size"));
         }
         h.set_size(size);
+        if single && !key {
+            return Err(Error::Invalid("single_picture_header"));
+        }
         if !single {
             if key {
                 h.long_term_id_plus_1 = r.f(seq.long_term_frame_id_bits)?;
@@ -362,7 +372,11 @@ impl FrameHeader {
             r.f(ref_frames)?
         } else if seq.enable_short_refresh_frame_flags {
             if key || r.flag()? {
-                1u32.checked_shl(r.f(ceil_log2(ref_frames))?).unwrap_or(0)
+                let slot = r.f(ceil_log2(ref_frames))?;
+                if slot >= ref_frames {
+                    return Err(Error::Invalid("refresh_frame_flags"));
+                }
+                1u32 << slot
             } else {
                 0
             }
@@ -899,6 +913,9 @@ impl FrameHeader {
             if !bo_only {
                 quant_idx = r.f(2)? as u8;
                 ext_filter = r.f(3)? as u8;
+                if ext_filter >= 7 {
+                    return Err(Error::Invalid("ccso_ext_filter"));
+                }
                 // CCSO_Quant_Sz is zero for the last entry only.
                 if av2_dsp::ccso::QUANT_SIZE[usize::from(scale_idx)][usize::from(quant_idx)] != 0 {
                     edge_clf = r.f(1)? as u8;
@@ -1122,7 +1139,13 @@ impl<'a> TileGroup<'a> {
         for &active in &active[..end - start] {
             let bytes = frame.tile_size_bytes as usize;
             let (size, rest) = data.split_at_checked(bytes).ok_or(Error::UnexpectedEnd)?;
-            let size = size.iter().rev().fold(0, |v, &b| v << 8 | usize::from(b)) + 1;
+            let size = size
+                .iter()
+                .rev()
+                .fold(0u64, |v, &b| v << 8 | u64::from(b))
+                .checked_add(1)
+                .and_then(|s| usize::try_from(s).ok())
+                .ok_or(Error::Invalid("tile size"))?;
             let (tile, rest) = rest.split_at_checked(size).ok_or(Error::UnexpectedEnd)?;
             tiles.push(TileData { data: tile, active });
             data = rest;

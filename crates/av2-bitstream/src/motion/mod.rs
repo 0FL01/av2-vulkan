@@ -149,7 +149,7 @@ struct BankEntry {
 /// get_rmb_list_index()
 fn bank_index(refs: [i8; 2]) -> usize {
     match refs {
-        [r, NONE] if r <= 5 => r as usize,
+        [r, NONE] if (0..=5).contains(&r) => r as usize,
         [0, 0] => 6,
         [0, 1] => 7,
         _ => 8,

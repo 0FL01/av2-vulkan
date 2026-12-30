@@ -75,17 +75,25 @@ impl Downloader {
         let free = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let mut slot = match free {
             Some(slot) => slot,
-            None => Slot {
-                submission: Submission::new(context)?,
-                copies: context
-                    .copy_queue()
-                    .map(|_| Submission::for_copies(context))
-                    .transpose()?,
-                program: Program::new(context, 2, 4, &[(shader!("download"), &[])])?,
-                packed: None,
-                bytes: None,
-                source: None,
-            },
+            None => {
+                let limits = &context.limits;
+                if limits.max_compute_work_group_invocations < 256
+                    || limits.max_compute_work_group_size[0] < 256
+                {
+                    return Err(crate::Error::Limit("compute workgroup"));
+                }
+                Slot {
+                    submission: Submission::new(context)?,
+                    copies: context
+                        .copy_queue()
+                        .map(|_| Submission::for_copies(context))
+                        .transpose()?,
+                    program: Program::new(context, 2, 4, &[(shader!("download"), &[])])?,
+                    packed: None,
+                    bytes: None,
+                    source: None,
+                }
+            }
         };
         slot.submission.reset()?;
         slot.copies.as_mut().map_or(Ok(()), Submission::reset)?;

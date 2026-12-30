@@ -381,7 +381,15 @@ impl FrameHeader {
                 return Err(Error::Invalid("num_total_refs"));
             }
             let bits = ceil_log2(seq.num_ref_frames.into());
-            (0..count).map(|_| Ok(r.f(bits)? as u8)).collect::<Result<Vec<_>>>()?
+            (0..count)
+                .map(|_| {
+                    let slot = r.f(bits)? as u8;
+                    if slot >= seq.num_ref_frames {
+                        return Err(Error::Invalid("ref_frame_idx"));
+                    }
+                    Ok(slot)
+                })
+                .collect::<Result<Vec<_>>>()?
         } else {
             cx.ranked_references(self.order_hint, None)
         };
@@ -578,6 +586,11 @@ impl FrameHeader {
         let [mut primary, mut secondary] = best.map(|c| c.index);
         if signalled {
             let chosen = inter.primary_ref_frame;
+            if let Some(index) = chosen
+                && usize::from(index) >= inter.ref_frame_idx.len()
+            {
+                return Err(Error::Invalid("primary_ref_frame"));
+            }
             if chosen.is_none() {
                 (primary, secondary) = (None, None);
             } else if chosen != primary {
@@ -738,11 +751,11 @@ impl FrameHeader {
         let index = r.f(ceil_log2(inter.num_refs() as u32))? as usize;
         let slot = *inter.ref_frame_idx.get(index).ok_or(Error::Invalid("ccso_ref_idx"))?;
         let mut params = cx.slot(slot.into())?.header.ccso[plane].clone();
-        if let Some(params) = &mut params {
-            params.reuse_blocks = reuse_blocks.then_some(slot);
-        }
-        let read = params.is_some() && !reuse;
-        Ok((params, read))
+        let Some(ccso) = &mut params else {
+            return Err(Error::Invalid("ccso_ref_idx"));
+        };
+        ccso.reuse_blocks = reuse_blocks.then_some(slot);
+        Ok((params, !reuse))
     }
 }
 

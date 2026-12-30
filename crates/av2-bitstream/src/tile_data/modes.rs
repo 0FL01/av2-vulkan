@@ -104,7 +104,7 @@ impl<S: Symbols> TileParser<'_, S> {
             self.palette_tokens(&mut b)?;
         }
         if has_luma {
-            self.read_block_tx_size(&b);
+            self.read_block_tx_size(&b)?;
         }
         if b.skip {
             self.reset_block_context(&b);
