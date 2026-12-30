@@ -146,7 +146,7 @@ impl MotionField {
             [Some(_), Some(_)] => Some(self.tip_offsets[0]),
             _ => None,
         };
-        let mut sampled = SampledField::default();
+        let mut sampled = SAMPLED_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
         let mut for_bands = |run: &mut dyn FnMut(Band)| {
             for (index, mvs) in slice_mvs.chunks_mut(cols << unit_log2).enumerate() {
                 let layout = Layout::new(header.proj_step, unit_log2, mvs.len() / cols, cols);
@@ -166,6 +166,7 @@ impl MotionField {
                 band.prepare_tip(distance);
             }
         });
+        SAMPLED_SCRATCH.with(|kept| *kept.borrow_mut() = sampled);
         own.get_or_init(|| slice_mvs);
     }
 }
@@ -551,6 +552,7 @@ struct Scratch {
 
 thread_local! {
     static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
+    static SAMPLED_SCRATCH: RefCell<SampledField> = RefCell::new(SampledField::default());
 }
 
 /// The trajectories that start in one unit. All positions count rows from the top of the
@@ -731,48 +733,44 @@ impl Band<'_> {
         }
     }
 
-    /// Calls `fill` for the three gaps to fill in each group of 2x2 blocks. Its arguments
-    /// are the index of the block to fill, and of the blocks whose mean it gets: the
-    /// first one of the group, and up to three neighbors.
-    fn for_each_gap(&mut self, mut fill: impl FnMut(&mut Self, usize, [Option<usize>; 4])) {
-        let (rows, cols) = (self.layout.rows, self.layout.cols);
-        // tmvp_avail()
-        let unit_log2 = self.layout.unit_log2;
-        let next = |at: usize, end: usize| at + 2 < end && at >> unit_log2 == (at + 2) >> unit_log2;
-        for row in (0..rows).step_by(2) {
-            let below = next(row, rows);
-            for col in (0..cols).step_by(2) {
-                let right = next(col, cols);
-                let at = row * cols + col;
-                for (down, across) in [(0, 1), (1, 0), (1, 1)] {
-                    if row + down < rows && col + across < cols {
-                        let (right, below) = (right && across > 0, below && down > 0);
-                        let near = [
-                            Some(at),
-                            right.then_some(at + 2),
-                            below.then_some(at + 2 * cols),
-                            (right && below).then_some(at + 2 * cols + 2),
-                        ];
-                        fill(self, at + down * cols + across, near);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Section 7.10.5
+    /// Section 7.10.5: unrolled per 2x2 cell so each neighbor is unpacked and projected once.
     fn fill_gaps(&mut self) {
         if self.layout.step != 2 {
             return;
         }
-        self.for_each_gap(|this, gap, near| {
-            let Some((_, offset)) = near[0].and_then(|at| this.mvs[at].get()) else { return };
-            let mvs = near.into_iter().enumerate().filter_map(|(i, at)| {
-                let (mv, own) = this.mvs[at?].get()?;
-                Some(if i == 0 { mv } else { clamp_stored(project(mv, offset, own)) })
-            });
-            this.mvs[gap] = FieldMv::new(average(mvs), offset);
-        });
+        let (rows, cols, unit_log2) = (self.layout.rows, self.layout.cols, self.layout.unit_log2);
+        // tmvp_avail()
+        let next = |at: usize, end: usize| at + 2 < end && at >> unit_log2 == (at + 2) >> unit_log2;
+        for row in (0..rows).step_by(2) {
+            let below = next(row, rows);
+            let has_row1 = row + 1 < rows;
+            for col in (0..cols).step_by(2) {
+                let at = row * cols + col;
+                let Some((mv0, offset)) = self.mvs[at].get() else { continue };
+                let right = next(col, cols);
+                let has_col1 = col + 1 < cols;
+                let proj = |pos: usize| {
+                    let (mv, own) = self.mvs[pos].get()?;
+                    Some(clamp_stored(project(mv, offset, own)))
+                };
+                let mv_r = if right { proj(at + 2) } else { None };
+                let mv_b = if below { proj(at + 2 * cols) } else { None };
+                let mv_rb = if right && below { proj(at + 2 * cols + 2) } else { None };
+                if has_col1 {
+                    let near = [Some(mv0), mv_r];
+                    self.mvs[at + 1] = FieldMv::new(average(near.into_iter().flatten()), offset);
+                }
+                if has_row1 {
+                    let near = [Some(mv0), mv_b];
+                    self.mvs[at + cols] = FieldMv::new(average(near.into_iter().flatten()), offset);
+                }
+                if has_row1 && has_col1 {
+                    let near = [Some(mv0), mv_r, mv_b, mv_rb];
+                    self.mvs[at + cols + 1] =
+                        FieldMv::new(average(near.into_iter().flatten()), offset);
+                }
+            }
+        }
     }
 
     /// The setup TIP motion field process of section 7.10. `distance` is refOffset.

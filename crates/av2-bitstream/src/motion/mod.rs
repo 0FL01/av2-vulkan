@@ -139,11 +139,49 @@ pub struct SavedMv {
 pub type SavedMotion = Grid<SavedMv>;
 
 /// An entry of RefMvBankParams.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct BankEntry {
     refs: [i8; 2],
     mvs: [Mv; 2],
     cwp: i8,
+}
+
+/// Fixed-capacity stack-allocated bank preserving insertion order (oldest first).
+#[derive(Clone, Copy)]
+struct SmallBank<T: Copy + Default, const N: usize> {
+    items: [T; N],
+    len: usize,
+}
+
+impl<T: Copy + Default, const N: usize> Default for SmallBank<T, N> {
+    fn default() -> Self {
+        Self { items: [T::default(); N], len: 0 }
+    }
+}
+
+impl<T: Copy + Default, const N: usize> SmallBank<T, N> {
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.items[..self.len].iter()
+    }
+
+    /// Moves a matching entry to the end of the bank or appends it (evicting the oldest).
+    fn update(&mut self, new: T, same: impl Fn(&T) -> bool) {
+        if let Some(i) = self.items[..self.len].iter().position(same) {
+            self.items[i..self.len].rotate_left(1);
+            return;
+        }
+        if self.len == N {
+            self.items.rotate_left(1);
+            self.items[N - 1] = new;
+        } else {
+            self.items[self.len] = new;
+            self.len += 1;
+        }
+    }
 }
 
 /// get_rmb_list_index()
@@ -154,18 +192,6 @@ fn bank_index(refs: [i8; 2]) -> usize {
         [0, 1] => 7,
         _ => 8,
     }
-}
-
-/// Moves an entry to the end of a bank or adds it there.
-fn update_bank<T: Copy>(bank: &mut Vec<T>, new: T, same: impl Fn(&T) -> bool) {
-    if let Some(i) = bank.iter().position(same) {
-        bank[i..].rotate_left(1);
-        return;
-    }
-    if bank.len() == BANK_SIZE {
-        bank.remove(0);
-    }
-    bank.push(new);
 }
 
 /// mv_clamp_to_integer()
@@ -300,9 +326,9 @@ pub struct BlockDeriver<'d, 'a> {
     tile_rows: Range<usize>,
     tile_cols: Range<usize>,
     /// RefMvBankParams, the oldest entry first.
-    mv_banks: [Vec<BankEntry>; 9],
+    mv_banks: [SmallBank<BankEntry, BANK_SIZE>; 9],
     /// WarpBankParams for each reference
-    warp_banks: [Vec<WarpParams>; REFS_PER_FRAME],
+    warp_banks: [SmallBank<WarpParams, BANK_SIZE>; REFS_PER_FRAME],
     /// WarpBankHits, RefMvBankHits, RefMvRemainHits, RefMvUnitHits
     warp_hits: u32,
     mv_hits: u32,
@@ -371,8 +397,8 @@ impl<'d, 'a> BlockDeriver<'d, 'a> {
         let tile = h.tiles.containing(row, col);
         [self.tile_rows, self.tile_cols] = h.tiles.bounds(tile, h.mi_rows, h.mi_cols);
         if col == self.tile_cols.start {
-            self.mv_banks.iter_mut().for_each(Vec::clear);
-            self.warp_banks.iter_mut().for_each(Vec::clear);
+            self.mv_banks.iter_mut().for_each(SmallBank::clear);
+            self.warp_banks.iter_mut().for_each(SmallBank::clear);
         }
         (self.warp_hits, self.mv_hits) = (0, 0);
         (self.remaining_hits, self.unit_hits) = (0, 0);
@@ -432,7 +458,7 @@ impl<'d, 'a> BlockDeriver<'d, 'a> {
         }
         let new = BankEntry { refs, mvs, cwp };
         let same = |old: &BankEntry| (old.refs, old.mvs) == (refs, mvs);
-        update_bank(&mut self.mv_banks[bank_index(refs)], new, same);
+        self.mv_banks[bank_index(refs)].update(new, same);
     }
 
     fn add_to_warp_bank(&mut self, refs: [i8; 2], params: [WarpParams; 2], lists: usize) {
@@ -442,8 +468,7 @@ impl<'d, 'a> BlockDeriver<'d, 'a> {
             }
             self.warp_hits += 1;
             let new = params[list];
-            let bank = &mut self.warp_banks[refs[list] as usize];
-            update_bank(bank, new, |old| old[2..] == new[2..]);
+            self.warp_banks[refs[list] as usize].update(new, |old| old[2..] == new[2..]);
         }
     }
 
