@@ -6,14 +6,16 @@
 //! device with the presenter for zero-copy display, else falls back to the CPU.
 //! Frame rate priority: `--fps` > IVF header > `ContentInterpretation` timing > 25 fps.
 //! Controls: Space pauses/resumes, `.`/Right steps one frame while paused,
-//! R restarts, F/F11 toggles fullscreen, Q or Esc exits.
+//! Left jumps to previous keyframe, Home jumps to start, R restarts,
+//! S saves current frame as PPM, F/F11 toggles fullscreen, Q or Esc exits.
 
 mod present;
 
-use av2_bitstream::{Obu, TimingInfo, extract_obu_bytes, leb128};
+use av2_bitstream::{ChromaFormat, Obu, ObuType, TimingInfo, extract_obu_bytes, leb128};
 use av2_decoder::{Decoder as CpuDecoder, Frame};
 use present::Presenter;
 use std::collections::VecDeque;
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,6 +28,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 #[cfg(feature = "gpu")]
 use av2_gpu::{Context, Decoder as GpuDecoder};
 
+#[derive(Clone)]
 enum ShownFrame {
     Cpu(Arc<Frame>),
     #[cfg(feature = "gpu")]
@@ -55,6 +58,83 @@ impl ShownFrame {
             #[cfg(feature = "gpu")]
             Self::Gpu(picture) => picture.timing,
         }
+    }
+
+    fn save_ppm(&self, path: &Path) -> Result<(), String> {
+        #[cfg(feature = "gpu")]
+        let gpu_planes;
+        let (width, height, bit_depth, format, color, planes) = match self {
+            Self::Cpu(f) => {
+                let p = std::array::from_fn::<_, 3, _>(|i| {
+                    f.planes.get(i).map_or((&[][..], 0), |p| (p.data.as_slice(), p.stride))
+                });
+                (f.width, f.height, f.bit_depth, f.chroma_format, f.color, p)
+            }
+            #[cfg(feature = "gpu")]
+            Self::Gpu(p) => {
+                gpu_planes = p.read().map_err(|e| e.to_string())?;
+                let pl = std::array::from_fn::<_, 3, _>(|i| {
+                    gpu_planes.get(i).map_or((&[][..], 0), |p| (p.data.as_slice(), p.stride))
+                });
+                (p.width, p.height, p.bit_depth, p.chroma_format, p.color, pl)
+            }
+        };
+        let (w, h) = (width as usize, height as usize);
+        let maxv = ((1u32 << bit_depth) - 1) as f64;
+        let s = maxv / 255.0;
+        let (ss_x, ss_y) = format.subsampling();
+        let mc = color.matrix_coefficients;
+        let full = color.full_range;
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        let norm_y = |v: u16| {
+            let v = f64::from(v);
+            if full {
+                (v / maxv).clamp(0.0, 1.0)
+            } else {
+                ((v - 16.0 * s) / (219.0 * s)).clamp(0.0, 1.0)
+            }
+        };
+        let norm_c = |v: u16| {
+            let scale = if full { maxv } else { 224.0 * s };
+            ((f64::from(v) - 128.0 * s) / scale).clamp(-0.5, 0.5)
+        };
+        let at = |plane: usize, x: usize, y: usize| planes[plane].0[y * planes[plane].1 + x];
+        for y in 0..h {
+            for x in 0..w {
+                let (r, g, b) = if mc == 0 {
+                    let gy = norm_y(at(0, x, y));
+                    if format == ChromaFormat::Monochrome {
+                        (gy, gy, gy)
+                    } else {
+                        let gb = norm_y(at(1, x, y));
+                        let gr = norm_y(at(2, x, y));
+                        (gr, gy, gb)
+                    }
+                } else {
+                    let yy = norm_y(at(0, x, y));
+                    let (cb, cr) = if format == ChromaFormat::Monochrome {
+                        (0.0, 0.0)
+                    } else {
+                        let (cx, cy) = (x >> ss_x, y >> ss_y);
+                        (norm_c(at(1, cx, cy)), norm_c(at(2, cx, cy)))
+                    };
+                    if mc == 5 || mc == 6 {
+                        (yy + 1.402 * cr, yy - 0.344136 * cb - 0.714136 * cr, yy + 1.772 * cb)
+                    } else if mc == 9 || mc == 10 {
+                        (yy + 1.4746 * cr, yy - 0.164553 * cb - 0.571353 * cr, yy + 1.8814 * cb)
+                    } else {
+                        (yy + 1.5748 * cr, yy - 0.1873 * cb - 0.4681 * cr, yy + 1.8556 * cb)
+                    }
+                };
+                rgb.push((r.clamp(0.0, 1.0) * 255.0).round() as u8);
+                rgb.push((g.clamp(0.0, 1.0) * 255.0).round() as u8);
+                rgb.push((b.clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+        }
+        let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        writeln!(file, "P6\n{w} {h}\n255").map_err(|e| e.to_string())?;
+        file.write_all(&rgb).map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 
@@ -141,13 +221,18 @@ struct App {
     input_label: String,
     backend: &'static str,
     data: Vec<u8>,
-    /// Byte ranges of the length-delimited OBUs: (after the size, end).
-    obus: Vec<(usize, usize)>,
+    /// Byte ranges of the length-delimited OBUs: (after the size, end, type).
+    obus: Vec<(usize, usize, ObuType)>,
+    /// Indices into `obus` of keyframe OBUs.
+    keyframes: Vec<usize>,
+    current_kf: usize,
     index: usize,
+    frame_number: u64,
     decoder: Dec,
     #[cfg(feature = "gpu")]
     gpu_context: Option<Arc<Context>>,
     shown: VecDeque<ShownFrame>,
+    last_frame: Option<ShownFrame>,
     eos: bool,
     looping: bool,
     uncapped: bool,
@@ -185,14 +270,7 @@ impl App {
         window.set_title(&title);
     }
 
-    fn restart_stream(&mut self) -> Result<(), String> {
-        self.index = 0;
-        self.eos = false;
-        self.shown.clear();
-        let now = Instant::now();
-        self.next_frame = now;
-        self.fps_window_start = now;
-        self.fps_window_frames = 0;
+    fn reset_decoder(&mut self) -> Result<(), String> {
         #[cfg(feature = "gpu")]
         if let Some(context) = &self.gpu_context {
             let decoder = GpuDecoder::new(context).map_err(|e| e.to_string())?;
@@ -203,6 +281,59 @@ impl App {
         Ok(())
     }
 
+    fn restart_stream(&mut self) -> Result<(), String> {
+        self.seek_to_keyframe(0)
+    }
+
+    fn seek_to_keyframe(&mut self, kf_idx: usize) -> Result<(), String> {
+        self.eos = false;
+        self.shown.clear();
+        self.last_frame = None;
+        self.frame_number = 0;
+        let now = Instant::now();
+        self.next_frame = now;
+        self.fps_window_start = now;
+        self.fps_window_frames = 0;
+        self.reset_decoder()?;
+
+        if kf_idx == 0 || self.keyframes.is_empty() {
+            self.index = 0;
+            self.current_kf = 0;
+            return Ok(());
+        }
+        let kf_idx = kf_idx.min(self.keyframes.len() - 1);
+        let target = self.keyframes[kf_idx];
+        // Replay preceding non-VCL header OBUs so sequence/color/grain/MFH state matches.
+        for &(start, end, ty) in &self.obus[..target] {
+            if matches!(
+                ty,
+                ObuType::SequenceHeader
+                    | ObuType::ContentInterpretation
+                    | ObuType::FilmGrain
+                    | ObuType::MultiFrameHeader
+            ) {
+                let obu = Obu::parse(&self.data[start..end]).map_err(|e| e.to_string())?;
+                self.decoder.feed(&obu, &mut self.shown)?;
+            }
+        }
+        self.index = target;
+        self.current_kf = kf_idx;
+        Ok(())
+    }
+
+    fn redraw_last(&mut self) -> Result<(), String> {
+        let (Some(frame), Some(presenter), Some(window)) =
+            (&self.last_frame, &mut self.presenter, &self.window)
+        else {
+            return Ok(());
+        };
+        match frame {
+            ShownFrame::Cpu(frame) => presenter.show(frame, window),
+            #[cfg(feature = "gpu")]
+            ShownFrame::Gpu(picture) => presenter.show_gpu(picture, window),
+        }
+    }
+
     /// Decodes until a picture is ready to show or the stream ends.
     fn pump(&mut self) -> Result<(), String> {
         while self.shown.is_empty() && !self.eos {
@@ -211,8 +342,12 @@ impl App {
                 self.decoder.finish(&mut self.shown)?;
                 break;
             }
-            let (start, end) = self.obus[self.index];
+            let pos = self.index;
+            let (start, end, _) = self.obus[pos];
             self.index += 1;
+            if let Ok(kf) = self.keyframes.binary_search(&pos) {
+                self.current_kf = kf;
+            }
             let obu = Obu::parse(&self.data[start..end]).map_err(|e| e.to_string())?;
             self.decoder.feed(&obu, &mut self.shown)?;
         }
@@ -265,6 +400,12 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(_) | WindowEvent::RedrawRequested => {
+                if let Err(e) = self.redraw_last() {
+                    eprintln!("av2play: redraw: {e}");
+                    event_loop.exit();
+                }
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 match &event.logical_key {
                     Key::Named(NamedKey::Space) => {
@@ -297,6 +438,31 @@ impl ApplicationHandler for App {
                             event_loop.set_control_flow(ControlFlow::Poll);
                         }
                     }
+                    Key::Named(NamedKey::ArrowLeft) => {
+                        let target = self.current_kf.saturating_sub(1);
+                        if let Err(e) = self.seek_to_keyframe(target) {
+                            eprintln!("av2play: seek: {e}");
+                            event_loop.exit();
+                            return;
+                        }
+                        if self.paused {
+                            self.step_once = true;
+                        }
+                        event_loop.set_control_flow(ControlFlow::Poll);
+                        self.update_title();
+                    }
+                    Key::Named(NamedKey::Home) => {
+                        if let Err(e) = self.restart_stream() {
+                            eprintln!("av2play: restart: {e}");
+                            event_loop.exit();
+                            return;
+                        }
+                        if self.paused {
+                            self.step_once = true;
+                        }
+                        event_loop.set_control_flow(ControlFlow::Poll);
+                        self.update_title();
+                    }
                     Key::Character(s) if s.eq_ignore_ascii_case("r") => {
                         if let Err(e) = self.restart_stream() {
                             eprintln!("av2play: restart: {e}");
@@ -308,6 +474,15 @@ impl ApplicationHandler for App {
                         }
                         event_loop.set_control_flow(ControlFlow::Poll);
                         self.update_title();
+                    }
+                    Key::Character(s) if s.eq_ignore_ascii_case("s") => {
+                        if let Some(frame) = &self.last_frame {
+                            let name = format!("av2play_frame_{:06}.ppm", self.frame_number);
+                            match frame.save_ppm(Path::new(&name)) {
+                                Ok(()) => eprintln!("av2play: saved {name}"),
+                                Err(e) => eprintln!("av2play: failed to save {name}: {e}"),
+                            }
+                        }
                     }
                     Key::Named(NamedKey::F11) => {
                         if let Some(window) = &self.window {
@@ -400,6 +575,8 @@ impl ApplicationHandler for App {
                 return;
             }
         }
+        self.last_frame = Some(frame);
+        self.frame_number += 1;
         self.fps_window_frames += 1;
         let elapsed = self.fps_window_start.elapsed();
         if elapsed >= Duration::from_secs(1) {
@@ -456,8 +633,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fps_locked = fps_override.is_some() || ivf_fps.is_some();
     let fps = fps_override.or(ivf_fps).unwrap_or(25.0);
 
-    // Split the stream into OBU byte ranges.
+    // Split the stream into OBU byte ranges and index keyframes for seeking.
     let mut obus = Vec::new();
+    let mut keyframes = Vec::new();
     let mut pos = 0usize;
     while pos < data.len() {
         let (len, used) = leb128(&data[pos..])?;
@@ -467,7 +645,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if end > data.len() {
             break;
         }
-        obus.push((start, end));
+        let obu = Obu::parse(&data[start..end])?;
+        let ty = obu.header.obu_type;
+        if matches!(ty, ObuType::ClosedLoopKey | ObuType::OpenLoopKey) {
+            keyframes.push(obus.len());
+        }
+        obus.push((start, end, ty));
         pos = end;
     }
 
@@ -486,11 +669,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         backend,
         data,
         obus,
+        keyframes,
+        current_kf: 0,
         index: 0,
+        frame_number: 0,
         decoder,
         #[cfg(feature = "gpu")]
         gpu_context,
         shown: VecDeque::new(),
+        last_frame: None,
         eos: false,
         looping,
         uncapped,

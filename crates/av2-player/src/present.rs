@@ -34,11 +34,20 @@ struct PushConstants {
     color: [i32; 4],
 }
 
-fn fit_viewport(extent: vk::Extent2D, frame_w: i32, frame_h: i32) -> (vk::Viewport, vk::Rect2D) {
+fn fit_viewport(
+    extent: vk::Extent2D,
+    frame_w: i32,
+    frame_h: i32,
+    sar: Option<(u32, u32)>,
+) -> (vk::Viewport, vk::Rect2D) {
     let (ew, eh) = (extent.width as f64, extent.height as f64);
     let (fw, fh) = (frame_w.max(1) as f64, frame_h.max(1) as f64);
-    let scale = (ew / fw).min(eh / fh);
-    let vw = (fw * scale).round().clamp(1.0, ew) as u32;
+    let dw = match sar {
+        Some((num, den)) if num > 0 && den > 0 => fw * (f64::from(num) / f64::from(den)),
+        _ => fw,
+    };
+    let scale = (ew / dw).min(eh / fh);
+    let vw = (dw * scale).round().clamp(1.0, ew) as u32;
     let vh = (fh * scale).round().clamp(1.0, eh) as u32;
     let x = extent.width.saturating_sub(vw) / 2;
     let y = extent.height.saturating_sub(vh) / 2;
@@ -748,7 +757,7 @@ impl Presenter {
                 i32::from(frame.color.color_primaries),
             ],
         };
-        self.record_and_present(size, &pc, false)
+        self.present_with_retry(window, &pc, false, frame.sar)
     }
 
     /// Presents a GPU-decoded picture directly without copying through host memory.
@@ -805,8 +814,27 @@ impl Presenter {
                 i32::from(picture.color.color_primaries),
             ],
         };
-        self.record_and_present(size, &pc, true)?;
+        self.present_with_retry(window, &pc, true, picture.sar)?;
         self.in_flight_picture = Some(picture.clone());
+        Ok(())
+    }
+
+    fn present_with_retry(
+        &mut self,
+        window: &Window,
+        pc: &PushConstants,
+        compute_barrier: bool,
+        sar: Option<(u32, u32)>,
+    ) -> Result<(), String> {
+        for _ in 0..2 {
+            let size = window.inner_size();
+            if size.width == 0 || size.height == 0 {
+                return Ok(());
+            }
+            if self.record_and_present(size, pc, compute_barrier, sar)? {
+                break;
+            }
+        }
         Ok(())
     }
 
@@ -815,7 +843,8 @@ impl Presenter {
         size: winit::dpi::PhysicalSize<u32>,
         pc: &PushConstants,
         compute_barrier: bool,
-    ) -> Result<(), String> {
+        sar: Option<(u32, u32)>,
+    ) -> Result<bool, String> {
         let device = self.owner.device();
         let pc_bytes = unsafe {
             std::slice::from_raw_parts(
@@ -833,7 +862,7 @@ impl Presenter {
                 Ok((index, _)) => index,
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     self.recreate_swapchain(size.width, size.height)?;
-                    return Ok(());
+                    return Ok(false);
                 }
                 Err(e) => return Err(format!("{e:?}")),
             };
@@ -877,7 +906,7 @@ impl Presenter {
                 vk::PipelineBindPoint::GRAPHICS,
                 self.pipeline,
             );
-            let (viewport, scissor) = fit_viewport(extent, pc.size_fmt[0], pc.size_fmt[1]);
+            let (viewport, scissor) = fit_viewport(extent, pc.size_fmt[0], pc.size_fmt[1], sar);
             let viewports = [viewport];
             device.cmd_set_viewport(command_buffer, 0, &viewports);
             let scissors = [scissor];
@@ -924,7 +953,7 @@ impl Presenter {
             match self.swapchain_loader.queue_present(*queue, &present) {
                 Ok(_)
                 | Err(vk::Result::ERROR_OUT_OF_DATE_KHR)
-                | Err(vk::Result::SUBOPTIMAL_KHR) => Ok(()),
+                | Err(vk::Result::SUBOPTIMAL_KHR) => Ok(true),
                 Err(e) => Err(format!("{e:?}")),
             }
         }
