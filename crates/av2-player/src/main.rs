@@ -2,9 +2,9 @@
 //!
 //!     av2play <input.obu> [--fps N] [--cpu]
 //!
-//! Decodes on the GPU (Vulkan compute) when a device is available, else on the
-//! CPU, and presents with a second Vulkan device. `--fps` sets the frame rate,
-//! since raw OBU streams carry no timing (default 25).
+//! Decodes on the GPU (Vulkan compute) when a device is available, sharing the
+//! device with the presenter for zero-copy display, else falls back to the CPU.
+//! `--fps` sets the frame rate, since raw OBU streams carry no timing (default 25).
 
 mod present;
 
@@ -22,6 +22,30 @@ use winit::window::{Window, WindowId};
 #[cfg(feature = "gpu")]
 use av2_gpu::{Context, Decoder as GpuDecoder};
 
+enum ShownFrame {
+    Cpu(Arc<Frame>),
+    #[cfg(feature = "gpu")]
+    Gpu(Arc<av2_gpu::Picture>),
+}
+
+impl ShownFrame {
+    fn width(&self) -> u32 {
+        match self {
+            Self::Cpu(frame) => frame.width,
+            #[cfg(feature = "gpu")]
+            Self::Gpu(picture) => picture.width,
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            Self::Cpu(frame) => frame.height,
+            #[cfg(feature = "gpu")]
+            Self::Gpu(picture) => picture.height,
+        }
+    }
+}
+
 enum Dec {
     Cpu(Box<CpuDecoder>),
     #[cfg(feature = "gpu")]
@@ -29,56 +53,68 @@ enum Dec {
 }
 
 impl Dec {
-    fn open(use_gpu: bool) -> Result<(Self, &'static str), String> {
-        #[cfg(feature = "gpu")]
-        if use_gpu
-            && let Ok(context) = Context::with_device_filter(None)
-            && let Ok(decoder) = GpuDecoder::new(&context)
-        {
-            return Ok((Self::Gpu(Some(Box::new(decoder))), "GPU"));
+    #[cfg(feature = "gpu")]
+    fn open(use_gpu: bool) -> Result<(Self, Option<Arc<Context>>, &'static str), String> {
+        if use_gpu {
+            let instance_exts = Presenter::instance_extensions();
+            let device_exts = Presenter::device_extensions();
+            if let Ok(context) = Context::with_present(None, &instance_exts, device_exts)
+                && let Ok(decoder) = GpuDecoder::new(&context)
+            {
+                return Ok((Self::Gpu(Some(Box::new(decoder))), Some(context), "GPU"));
+            }
         }
+        Ok((Self::Cpu(Box::default()), None, "CPU"))
+    }
+
+    #[cfg(not(feature = "gpu"))]
+    fn open(_use_gpu: bool) -> Result<(Self, &'static str), String> {
         Ok((Self::Cpu(Box::default()), "CPU"))
     }
 
-    fn feed(&mut self, obu: &Obu, shown: &mut VecDeque<Arc<Frame>>) -> Result<(), String> {
+    fn feed(&mut self, obu: &Obu, shown: &mut VecDeque<ShownFrame>) -> Result<(), String> {
         match self {
             Self::Cpu(decoder) => {
-                shown.extend(decoder.decode(obu).map_err(|e| e.to_string())?);
+                shown.extend(
+                    decoder
+                        .decode(obu)
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .map(ShownFrame::Cpu),
+                );
             }
             #[cfg(feature = "gpu")]
             Self::Gpu(slot) => {
                 let decoder = slot.as_mut().ok_or("decoder was flushed")?;
-                for picture in decoder.decode(obu).map_err(|e| e.to_string())? {
-                    shown.push_back(Arc::new(Frame {
-                        width: picture.width,
-                        height: picture.height,
-                        bit_depth: picture.bit_depth,
-                        chroma_format: picture.chroma_format,
-                        planes: picture.read().map_err(|e| e.to_string())?,
-                    }));
-                }
+                shown.extend(
+                    decoder
+                        .decode(obu)
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .map(ShownFrame::Gpu),
+                );
             }
         }
         Ok(())
     }
 
-    fn finish(&mut self, shown: &mut VecDeque<Arc<Frame>>) -> Result<(), String> {
+    fn finish(&mut self, shown: &mut VecDeque<ShownFrame>) -> Result<(), String> {
         match self {
             Self::Cpu(decoder) => {
-                shown.extend(decoder.finish().map_err(|e| e.to_string())?);
+                shown.extend(
+                    decoder.finish().map_err(|e| e.to_string())?.into_iter().map(ShownFrame::Cpu),
+                );
             }
             #[cfg(feature = "gpu")]
             Self::Gpu(slot) => {
                 if let Some(decoder) = slot.take() {
-                    for picture in decoder.finish().map_err(|e| e.to_string())? {
-                        shown.push_back(Arc::new(Frame {
-                            width: picture.width,
-                            height: picture.height,
-                            bit_depth: picture.bit_depth,
-                            chroma_format: picture.chroma_format,
-                            planes: picture.read().map_err(|e| e.to_string())?,
-                        }));
-                    }
+                    shown.extend(
+                        decoder
+                            .finish()
+                            .map_err(|e| e.to_string())?
+                            .into_iter()
+                            .map(ShownFrame::Gpu),
+                    );
                 }
             }
         }
@@ -92,7 +128,9 @@ struct App {
     obus: Vec<(usize, usize)>,
     index: usize,
     decoder: Dec,
-    shown: VecDeque<Arc<Frame>>,
+    #[cfg(feature = "gpu")]
+    gpu_context: Option<Arc<Context>>,
+    shown: VecDeque<ShownFrame>,
     eos: bool,
     // Drop presenter (and its VkSurfaceKHR) before the window.
     presenter: Option<Presenter>,
@@ -128,6 +166,20 @@ impl ApplicationHandler for App {
             .expect("create window");
         let window = Arc::new(window);
         // A local, so that what it holds is dropped before the window in every edition.
+        #[cfg(feature = "gpu")]
+        let presenter = if let Some(context) = self.gpu_context.take() {
+            match Presenter::with_context(&window, context) {
+                Ok(presenter) => Ok(presenter),
+                Err(e) => {
+                    eprintln!("av2play: shared GPU present unavailable ({e}), falling back to CPU");
+                    self.decoder = Dec::Cpu(Box::default());
+                    Presenter::new(&window)
+                }
+            }
+        } else {
+            Presenter::new(&window)
+        };
+        #[cfg(not(feature = "gpu"))]
         let presenter = Presenter::new(&window);
         match presenter {
             Ok(presenter) => {
@@ -166,16 +218,23 @@ impl ApplicationHandler for App {
         if !self.sized {
             self.sized = true;
             if let Some(window) = &self.window {
-                let _ = window
-                    .request_inner_size(winit::dpi::PhysicalSize::new(frame.width, frame.height));
+                let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(
+                    frame.width(),
+                    frame.height(),
+                ));
             }
         }
-        if let (Some(presenter), Some(window)) = (&mut self.presenter, &self.window)
-            && let Err(e) = presenter.show(&frame, window)
-        {
-            eprintln!("av2play: present: {e}");
-            event_loop.exit();
-            return;
+        if let (Some(presenter), Some(window)) = (&mut self.presenter, &self.window) {
+            let result = match &frame {
+                ShownFrame::Cpu(frame) => presenter.show(frame, window),
+                #[cfg(feature = "gpu")]
+                ShownFrame::Gpu(picture) => presenter.show_gpu(picture, window),
+            };
+            if let Err(e) = result {
+                eprintln!("av2play: present: {e}");
+                event_loop.exit();
+                return;
+            }
         }
         self.next_frame = now + self.frame_duration;
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
@@ -219,6 +278,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pos = end;
     }
 
+    #[cfg(feature = "gpu")]
+    let (decoder, gpu_context, backend) = Dec::open(!cpu)?;
+    #[cfg(not(feature = "gpu"))]
     let (decoder, backend) = Dec::open(!cpu)?;
     eprintln!("av2play: decoding {input} on the {backend} at {fps} fps");
     let mut app = App {
@@ -226,6 +288,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         obus,
         index: 0,
         decoder,
+        #[cfg(feature = "gpu")]
+        gpu_context,
         shown: VecDeque::new(),
         eos: false,
         window: None,

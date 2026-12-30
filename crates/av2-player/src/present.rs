@@ -1,14 +1,16 @@
 //! Presents decoded frames in a winit window: a Vulkan swapchain and one
 //! graphics pipeline whose fragment shader converts the YUV planes to RGB.
 //!
-//! The decode device (av2-gpu) and this present device are independent; frames
-//! cross through host memory. Fine for a demo player.
+//! When built with the `gpu` feature and given an [`av2_gpu::Context`], decoded
+//! GPU buffers are bound directly for zero-copy presentation. Otherwise frames
+//! are uploaded through host-visible staging buffers.
 
 use ash::{khr, vk};
 use av2_bitstream::ChromaFormat;
 use av2_decoder::Frame;
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
+use std::sync::{Arc, Mutex};
 use winit::raw_window_handle::{
     HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
 };
@@ -22,11 +24,12 @@ use ash::khr::{wayland_surface, xlib_surface};
 const BLIT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/blit.spv"));
 const YUV_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/yuv.spv"));
 
-/// The push constants of yuv.frag, 32 bytes.
+/// The push constants of yuv.frag, 48 bytes.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PushConstants {
     stride: [i32; 4],
+    offset: [i32; 4],
     size: [i32; 2],
     misc: [i32; 2],
 }
@@ -198,16 +201,44 @@ fn create_surface(
     surface.map_err(|e| format!("{e:?}"))
 }
 
-/// Wraps a winit window in a Vulkan presenter.
-pub struct Presenter {
+struct OwnedVulkan {
     /// Keeps the Vulkan loader alive for as long as the instance.
     _entry: ash::Entry,
     instance: ash::Instance,
+    device: ash::Device,
+}
+
+enum VkOwner {
+    Owned(Box<OwnedVulkan>),
+    #[cfg(feature = "gpu")]
+    Shared(Arc<av2_gpu::Context>),
+}
+
+impl VkOwner {
+    fn instance(&self) -> &ash::Instance {
+        match self {
+            Self::Owned(owned) => &owned.instance,
+            #[cfg(feature = "gpu")]
+            Self::Shared(context) => context.instance(),
+        }
+    }
+
+    fn device(&self) -> &ash::Device {
+        match self {
+            Self::Owned(owned) => &owned.device,
+            #[cfg(feature = "gpu")]
+            Self::Shared(context) => context.device(),
+        }
+    }
+}
+
+/// Wraps a winit window in a Vulkan presenter.
+pub struct Presenter {
+    owner: VkOwner,
     surface_loader: khr::surface::Instance,
     surface: vk::SurfaceKHR,
-    device: ash::Device,
     swapchain_loader: khr::swapchain::Device,
-    queue: vk::Queue,
+    queue: Arc<Mutex<vk::Queue>>,
     physical: vk::PhysicalDevice,
     swapchain: vk::SwapchainKHR,
     format: vk::Format,
@@ -227,19 +258,36 @@ pub struct Presenter {
     fence: vk::Fence,
     /// One buffer per plane; the chroma buffers exist even for monochrome.
     planes: Vec<PlaneBuffer>,
+    /// Keeps the currently presented GPU picture alive until the next fence wait.
+    #[cfg(feature = "gpu")]
+    in_flight_picture: Option<Arc<av2_gpu::Picture>>,
 }
 
 impl Presenter {
-    pub fn new(window: &Window) -> Result<Self, String> {
-        let entry = unsafe { ash::Entry::load() }.map_err(|e| e.to_string())?;
-        let mut extension_names = vec![khr::surface::NAME.as_ptr()];
+    /// Returns the WSI instance extensions needed to create a swapchain surface.
+    pub fn instance_extensions() -> Vec<*const c_char> {
+        let mut names = vec![khr::surface::NAME.as_ptr()];
         #[cfg(windows)]
-        extension_names.push(win32_surface::NAME.as_ptr());
+        names.push(win32_surface::NAME.as_ptr());
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            extension_names.push(xlib_surface::NAME.as_ptr());
-            extension_names.push(wayland_surface::NAME.as_ptr());
+            names.push(xlib_surface::NAME.as_ptr());
+            names.push(wayland_surface::NAME.as_ptr());
         }
+        names
+    }
+
+    /// Returns the device extensions required for swapchain presentation.
+    #[cfg(feature = "gpu")]
+    pub fn device_extensions() -> &'static [*const c_char] {
+        // SAFETY: static pointer to ash's 'static CStr literal.
+        const SWAPCHAIN: [*const c_char; 1] = [khr::swapchain::NAME.as_ptr()];
+        &SWAPCHAIN
+    }
+
+    pub fn new(window: &Window) -> Result<Self, String> {
+        let entry = unsafe { ash::Entry::load() }.map_err(|e| e.to_string())?;
+        let mut extension_names = Self::instance_extensions();
         // Enable only the WSI extensions the driver actually supports.
         let supported = unsafe { entry.enumerate_instance_extension_properties(None) }
             .map_err(|e| format!("{e:?}"))?;
@@ -305,9 +353,64 @@ impl Presenter {
             .enabled_extension_names(&extensions);
         let device = unsafe { instance.create_device(physical, &device_info, None) }
             .map_err(|e| format!("{e:?}"))?;
-        let queue = unsafe { device.get_device_queue(family, 0) };
-        let swapchain_loader = khr::swapchain::Device::new(&instance, &device);
+        let queue = Arc::new(Mutex::new(unsafe { device.get_device_queue(family, 0) }));
         let memory_properties = unsafe { instance.get_physical_device_memory_properties(physical) };
+        let owner = VkOwner::Owned(Box::new(OwnedVulkan { _entry: entry, instance, device }));
+        Self::init(
+            window,
+            owner,
+            surface_loader,
+            surface,
+            physical,
+            family,
+            queue,
+            memory_properties,
+        )
+    }
+
+    /// Creates a presenter sharing `context`'s Vulkan instance, device, and graphics queue
+    /// for zero-copy presentation of [`av2_gpu::Picture`] buffers.
+    #[cfg(feature = "gpu")]
+    pub fn with_context(window: &Window, context: Arc<av2_gpu::Context>) -> Result<Self, String> {
+        let surface = create_surface(context.entry(), context.instance(), window)?;
+        let surface_loader = khr::surface::Instance::new(context.entry(), context.instance());
+        let physical = context.physical_device();
+        let (family, queue) = context.graphics_queue();
+        let present = unsafe {
+            surface_loader.get_physical_device_surface_support(physical, family, surface)
+        }
+        .map_err(|e| format!("{e:?}"))?;
+        if !present {
+            unsafe { surface_loader.destroy_surface(surface, None) };
+            return Err("shared GPU queue does not support surface presentation".into());
+        }
+        let memory_properties = context.memory_properties();
+        let owner = VkOwner::Shared(context);
+        Self::init(
+            window,
+            owner,
+            surface_loader,
+            surface,
+            physical,
+            family,
+            queue,
+            memory_properties,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn init(
+        window: &Window,
+        owner: VkOwner,
+        surface_loader: khr::surface::Instance,
+        surface: vk::SurfaceKHR,
+        physical: vk::PhysicalDevice,
+        family: u32,
+        queue: Arc<Mutex<vk::Queue>>,
+        memory_properties: vk::PhysicalDeviceMemoryProperties,
+    ) -> Result<Self, String> {
+        let device = owner.device().clone();
+        let swapchain_loader = khr::swapchain::Device::new(owner.instance(), &device);
 
         let descriptor_set_layout = create_descriptor_set_layout(&device)?;
         let descriptor_pool = unsafe {
@@ -373,11 +476,9 @@ impl Presenter {
         }
 
         let mut presenter = Self {
-            _entry: entry,
-            instance,
+            owner,
             surface_loader,
             surface,
-            device,
             swapchain_loader,
             queue,
             physical,
@@ -398,6 +499,8 @@ impl Presenter {
             render_finished,
             fence,
             planes,
+            #[cfg(feature = "gpu")]
+            in_flight_picture: None,
         };
         let size = window.inner_size();
         presenter.recreate_swapchain(size.width.max(1), size.height.max(1))?;
@@ -405,13 +508,17 @@ impl Presenter {
     }
 
     fn recreate_swapchain(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let device = self.owner.device();
         unsafe {
-            self.device.device_wait_idle().map_err(|e| format!("{e:?}"))?;
+            {
+                let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                device.queue_wait_idle(*queue).map_err(|e| format!("{e:?}"))?;
+            }
             for framebuffer in self.framebuffers.drain(..) {
-                self.device.destroy_framebuffer(framebuffer, None);
+                device.destroy_framebuffer(framebuffer, None);
             }
             for view in self.views.drain(..) {
-                self.device.destroy_image_view(view, None);
+                device.destroy_image_view(view, None);
             }
             // The old swapchain must stay alive until the new one is created with it
             // as old_swapchain.
@@ -481,7 +588,7 @@ impl Presenter {
             self.views = images
                 .iter()
                 .map(|&image| {
-                    self.device.create_image_view(
+                    device.create_image_view(
                         &vk::ImageViewCreateInfo::default()
                             .image(image)
                             .view_type(vk::ImageViewType::TYPE_2D)
@@ -500,19 +607,19 @@ impl Presenter {
             // The render pass and the pipeline must use the swapchain format.
             if self.format != format || self.render_pass == vk::RenderPass::null() {
                 if self.pipeline != vk::Pipeline::null() {
-                    self.device.destroy_pipeline(self.pipeline, None);
+                    device.destroy_pipeline(self.pipeline, None);
                     self.pipeline = vk::Pipeline::null();
                 }
                 if self.pipeline_layout != vk::PipelineLayout::null() {
-                    self.device.destroy_pipeline_layout(self.pipeline_layout, None);
+                    device.destroy_pipeline_layout(self.pipeline_layout, None);
                     self.pipeline_layout = vk::PipelineLayout::null();
                 }
                 if self.render_pass != vk::RenderPass::null() {
-                    self.device.destroy_render_pass(self.render_pass, None);
+                    device.destroy_render_pass(self.render_pass, None);
                 }
-                self.render_pass = create_render_pass(&self.device, format)?;
+                self.render_pass = create_render_pass(device, format)?;
                 let (pipeline_layout, pipeline) =
-                    create_pipeline(&self.device, self.render_pass, self.descriptor_set_layout)?;
+                    create_pipeline(device, self.render_pass, self.descriptor_set_layout)?;
                 self.pipeline_layout = pipeline_layout;
                 self.pipeline = pipeline;
                 self.format = format;
@@ -521,7 +628,7 @@ impl Presenter {
                 .views
                 .iter()
                 .map(|&view| {
-                    self.device.create_framebuffer(
+                    device.create_framebuffer(
                         &vk::FramebufferCreateInfo::default()
                             .render_pass(self.render_pass)
                             .attachments(&[view])
@@ -549,9 +656,14 @@ impl Presenter {
 
         // Wait before uploading or updating descriptors so no in-flight draw reads them.
         unsafe {
-            self.device
+            self.owner
+                .device()
                 .wait_for_fences(&[self.fence], true, u64::MAX)
                 .map_err(|e| format!("{e:?}"))?;
+        }
+        #[cfg(feature = "gpu")]
+        {
+            self.in_flight_picture = None;
         }
 
         let mut used = [0u64; 3];
@@ -572,17 +684,80 @@ impl Presenter {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(std::slice::from_ref(&buffer_infos[i]))
         });
-        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        unsafe { self.owner.device().update_descriptor_sets(&writes, &[]) };
 
         let strides = |i: usize| frame.planes.get(i).map_or(0, |p| p.stride as i32);
         let pc = PushConstants {
             stride: [strides(0), strides(1), strides(2), 0],
+            offset: [0, 0, 0, 0],
             size: [frame.width as i32, frame.height as i32],
             misc: [frame.bit_depth as i32, layout_code(frame.chroma_format)],
         };
-        let pc_bytes =
-            unsafe { std::slice::from_raw_parts(&pc as *const PushConstants as *const u8, 32) };
+        self.record_and_present(size, &pc, false)
+    }
 
+    /// Presents a GPU-decoded picture directly without copying through host memory.
+    #[cfg(feature = "gpu")]
+    pub fn show_gpu(
+        &mut self,
+        picture: &Arc<av2_gpu::Picture>,
+        window: &Window,
+    ) -> Result<(), String> {
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return Ok(());
+        }
+        if size.width != self.extent.width || size.height != self.extent.height {
+            self.recreate_swapchain(size.width, size.height)?;
+        }
+
+        unsafe {
+            self.owner
+                .device()
+                .wait_for_fences(&[self.fence], true, u64::MAX)
+                .map_err(|e| format!("{e:?}"))?;
+        }
+        self.in_flight_picture = None;
+        picture.wait_ready().map_err(|e| e.to_string())?;
+
+        let raw = picture.raw_buffer();
+        let buffer_infos: [vk::DescriptorBufferInfo; 3] = std::array::from_fn(|_| {
+            vk::DescriptorBufferInfo::default().buffer(raw).offset(0).range(vk::WHOLE_SIZE)
+        });
+        let writes: [vk::WriteDescriptorSet; 3] = std::array::from_fn(|i| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.descriptor_set)
+                .dst_binding(i as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&buffer_infos[i]))
+        });
+        unsafe { self.owner.device().update_descriptor_sets(&writes, &[]) };
+
+        let (strides, offsets) = picture.plane_strides_and_offsets();
+        let pc = PushConstants {
+            stride: [strides[0], strides[1], strides[2], 0],
+            offset: [offsets[0], offsets[1], offsets[2], 0],
+            size: [picture.width as i32, picture.height as i32],
+            misc: [picture.bit_depth as i32, layout_code(picture.chroma_format)],
+        };
+        self.record_and_present(size, &pc, true)?;
+        self.in_flight_picture = Some(picture.clone());
+        Ok(())
+    }
+
+    fn record_and_present(
+        &mut self,
+        size: winit::dpi::PhysicalSize<u32>,
+        pc: &PushConstants,
+        compute_barrier: bool,
+    ) -> Result<(), String> {
+        let device = self.owner.device();
+        let pc_bytes = unsafe {
+            std::slice::from_raw_parts(
+                pc as *const PushConstants as *const u8,
+                std::mem::size_of::<PushConstants>(),
+            )
+        };
         unsafe {
             let index = match self.swapchain_loader.acquire_next_image(
                 self.swapchain,
@@ -597,19 +772,33 @@ impl Presenter {
                 }
                 Err(e) => return Err(format!("{e:?}")),
             };
-            self.device.reset_fences(&[self.fence]).map_err(|e| format!("{e:?}"))?;
+            device.reset_fences(&[self.fence]).map_err(|e| format!("{e:?}"))?;
             let extent = self.extent;
             let command_buffer = self.command_buffer;
-            self.device
+            device
                 .begin_command_buffer(
                     command_buffer,
                     &vk::CommandBufferBeginInfo::default()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| format!("{e:?}"))?;
+            if compute_barrier {
+                let barrier = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+                device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &barrier,
+                    &[],
+                    &[],
+                );
+            }
             let clear_values = [vk::ClearValue::default()];
             let render_area = vk::Rect2D::default().extent(extent);
-            self.device.cmd_begin_render_pass(
+            device.cmd_begin_render_pass(
                 command_buffer,
                 &vk::RenderPassBeginInfo::default()
                     .render_pass(self.render_pass)
@@ -618,7 +807,7 @@ impl Presenter {
                     .clear_values(&clear_values),
                 vk::SubpassContents::INLINE,
             );
-            self.device.cmd_bind_pipeline(
+            device.cmd_bind_pipeline(
                 command_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
                 self.pipeline,
@@ -627,10 +816,10 @@ impl Presenter {
                 .width(extent.width as f32)
                 .height(extent.height as f32)
                 .max_depth(1.0)];
-            self.device.cmd_set_viewport(command_buffer, 0, &viewports);
+            device.cmd_set_viewport(command_buffer, 0, &viewports);
             let scissors = [render_area];
-            self.device.cmd_set_scissor(command_buffer, 0, &scissors);
-            self.device.cmd_push_constants(
+            device.cmd_set_scissor(command_buffer, 0, &scissors);
+            device.cmd_push_constants(
                 command_buffer,
                 self.pipeline_layout,
                 vk::ShaderStageFlags::FRAGMENT,
@@ -638,7 +827,7 @@ impl Presenter {
                 pc_bytes,
             );
             let descriptor_sets = [self.descriptor_set];
-            self.device.cmd_bind_descriptor_sets(
+            device.cmd_bind_descriptor_sets(
                 command_buffer,
                 vk::PipelineBindPoint::GRAPHICS,
                 self.pipeline_layout,
@@ -646,9 +835,9 @@ impl Presenter {
                 &descriptor_sets,
                 &[],
             );
-            self.device.cmd_draw(command_buffer, 3, 1, 0, 0);
-            self.device.cmd_end_render_pass(command_buffer);
-            self.device.end_command_buffer(command_buffer).map_err(|e| format!("{e:?}"))?;
+            device.cmd_draw(command_buffer, 3, 1, 0, 0);
+            device.cmd_end_render_pass(command_buffer);
+            device.end_command_buffer(command_buffer).map_err(|e| format!("{e:?}"))?;
 
             let wait_semaphores = [self.image_available];
             let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
@@ -660,9 +849,8 @@ impl Presenter {
                 .command_buffers(&command_buffers)
                 .signal_semaphores(&signal_semaphores);
             let submits = [submit];
-            self.device
-                .queue_submit(self.queue, &submits, self.fence)
-                .map_err(|e| format!("{e:?}"))?;
+            let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            device.queue_submit(*queue, &submits, self.fence).map_err(|e| format!("{e:?}"))?;
             let present_waits = [self.render_finished];
             let swapchains = [self.swapchain];
             let image_indices = [index];
@@ -670,7 +858,7 @@ impl Presenter {
                 .wait_semaphores(&present_waits)
                 .swapchains(&swapchains)
                 .image_indices(&image_indices);
-            match self.swapchain_loader.queue_present(self.queue, &present) {
+            match self.swapchain_loader.queue_present(*queue, &present) {
                 Ok(_)
                 | Err(vk::Result::ERROR_OUT_OF_DATE_KHR)
                 | Err(vk::Result::SUBOPTIMAL_KHR) => Ok(()),
@@ -682,37 +870,51 @@ impl Presenter {
 
 impl Drop for Presenter {
     fn drop(&mut self) {
+        let device = self.owner.device();
         unsafe {
-            let _ = self.device.device_wait_idle();
-            // The plane buffers use the device, so drop them first.
+            {
+                let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = device.queue_wait_idle(*queue);
+            }
+            // The plane buffers and in-flight GPU picture use the device, so drop them first.
+            #[cfg(feature = "gpu")]
+            {
+                self.in_flight_picture = None;
+            }
             self.planes.clear();
             for framebuffer in self.framebuffers.drain(..) {
-                self.device.destroy_framebuffer(framebuffer, None);
+                device.destroy_framebuffer(framebuffer, None);
             }
             for view in self.views.drain(..) {
-                self.device.destroy_image_view(view, None);
+                device.destroy_image_view(view, None);
             }
             if self.swapchain != vk::SwapchainKHR::null() {
                 self.swapchain_loader.destroy_swapchain(self.swapchain, None);
             }
-            self.device.destroy_command_pool(self.command_pool, None);
-            self.device.destroy_semaphore(self.image_available, None);
-            self.device.destroy_semaphore(self.render_finished, None);
-            self.device.destroy_fence(self.fence, None);
-            self.device.destroy_descriptor_pool(self.descriptor_pool, None);
-            self.device.destroy_descriptor_set_layout(self.descriptor_set_layout, None);
+            device.destroy_command_pool(self.command_pool, None);
+            device.destroy_semaphore(self.image_available, None);
+            device.destroy_semaphore(self.render_finished, None);
+            device.destroy_fence(self.fence, None);
+            device.destroy_descriptor_pool(self.descriptor_pool, None);
+            device.destroy_descriptor_set_layout(self.descriptor_set_layout, None);
             if self.pipeline != vk::Pipeline::null() {
-                self.device.destroy_pipeline(self.pipeline, None);
+                device.destroy_pipeline(self.pipeline, None);
             }
             if self.pipeline_layout != vk::PipelineLayout::null() {
-                self.device.destroy_pipeline_layout(self.pipeline_layout, None);
+                device.destroy_pipeline_layout(self.pipeline_layout, None);
             }
             if self.render_pass != vk::RenderPass::null() {
-                self.device.destroy_render_pass(self.render_pass, None);
+                device.destroy_render_pass(self.render_pass, None);
             }
-            self.device.destroy_device(None);
             self.surface_loader.destroy_surface(self.surface, None);
-            self.instance.destroy_instance(None);
+            match &self.owner {
+                VkOwner::Owned(owned) => {
+                    owned.device.destroy_device(None);
+                    owned.instance.destroy_instance(None);
+                }
+                #[cfg(feature = "gpu")]
+                VkOwner::Shared(_) => {}
+            }
         }
     }
 }
@@ -830,7 +1032,7 @@ fn create_pipeline(
         let push = vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::FRAGMENT)
             .offset(0)
-            .size(32);
+            .size(std::mem::size_of::<PushConstants>() as u32);
         let set_layouts = [descriptor_set_layout];
         let push_ranges = [push];
         let pipeline_layout = device

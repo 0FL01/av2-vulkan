@@ -3,7 +3,8 @@
 // Samples one plane of 16-bit samples, packed two per 32-bit word.
 layout(push_constant) uniform PC {
     ivec4 stride;  // row stride of the Y, U, V planes, in samples
-    ivec2 size;   // visible luma size
+    ivec4 offset;  // starting offset of the Y, U, V planes, in samples
+    ivec2 size;    // visible luma size
     ivec2 misc;    // x: bits per sample, y: AV2_PIXEL_LAYOUT_*
 } pc;
 
@@ -15,15 +16,15 @@ layout(location = 0) in vec2 uv;
 layout(location = 0) out vec4 out_color;
 
 uint sample_y(ivec2 p) {
-    int i = p.y * pc.stride.x + p.x;
+    int i = pc.offset.x + p.y * pc.stride.x + p.x;
     return (y_plane.d[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
 }
 uint sample_u(ivec2 p) {
-    int i = p.y * pc.stride.y + p.x;
+    int i = pc.offset.y + p.y * pc.stride.y + p.x;
     return (u_plane.d[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
 }
 uint sample_v(ivec2 p) {
-    int i = p.y * pc.stride.z + p.x;
+    int i = pc.offset.z + p.y * pc.stride.z + p.x;
     return (v_plane.d[i >> 1] >> ((i & 1) * 16)) & 0xffffu;
 }
 

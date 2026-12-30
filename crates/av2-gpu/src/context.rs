@@ -2,7 +2,7 @@ use crate::{Result, program::Pipelines};
 use ash::{ext, vk};
 use std::{
     collections::HashMap,
-    ffi::c_void,
+    ffi::{CStr, c_char, c_void},
     ops::Range,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -86,6 +86,7 @@ const MAX_QUEUES: usize = 8;
 pub struct Context {
     _entry: ash::Entry,
     instance: ash::Instance,
+    physical: vk::PhysicalDevice,
     debug: Option<(ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     validation_errors: Box<AtomicU32>,
     memory: vk::PhysicalDeviceMemoryProperties,
@@ -131,21 +132,60 @@ impl Context {
     /// Like [`Context::new`], but the device name filter is passed instead of read
     /// from `AV2_GPU`. `None` accepts every device.
     pub fn with_device_filter(filter: Option<String>) -> Result<Arc<Self>> {
+        Self::create(filter, &[], &[], false)
+    }
+
+    /// Creates a context configured for both compute decoding and swapchain presentation.
+    /// Instance extensions are filtered against those supported by the loader; every
+    /// requested device extension must be supported by the selected device, and the
+    /// primary queue family must support both `COMPUTE` and `GRAPHICS`.
+    pub fn with_present(
+        filter: Option<String>,
+        instance_extensions: &[*const c_char],
+        device_extensions: &[*const c_char],
+    ) -> Result<Arc<Self>> {
+        Self::create(filter, instance_extensions, device_extensions, true)
+    }
+
+    fn create(
+        filter: Option<String>,
+        instance_extensions: &[*const c_char],
+        device_extensions: &[*const c_char],
+        require_graphics: bool,
+    ) -> Result<Arc<Self>> {
         let entry = unsafe { ash::Entry::load() }.map_err(Error::Loader)?;
         let validation = std::env::var_os("AV2_VALIDATION").is_some_and(|v| v != "0");
         let app = vk::ApplicationInfo::default()
             .application_name(c"av2-vulkan")
             .api_version(vk::API_VERSION_1_3);
         let layers = [c"VK_LAYER_KHRONOS_validation".as_ptr()];
-        let extensions = [ext::debug_utils::NAME.as_ptr()];
-        let mut info = vk::InstanceCreateInfo::default().application_info(&app);
+        let supported_instance = unsafe { entry.enumerate_instance_extension_properties(None)? };
+        let mut extensions: Vec<*const c_char> = instance_extensions
+            .iter()
+            .copied()
+            .filter(|&name| {
+                let wanted = unsafe { CStr::from_ptr(name) };
+                supported_instance.iter().any(|e| e.extension_name_as_c_str().ok() == Some(wanted))
+            })
+            .collect();
+        if validation && !extensions.contains(&ext::debug_utils::NAME.as_ptr()) {
+            extensions.push(ext::debug_utils::NAME.as_ptr());
+        }
+        let mut info = vk::InstanceCreateInfo::default()
+            .application_info(&app)
+            .enabled_extension_names(&extensions);
         if validation {
-            info = info.enabled_layer_names(&layers).enabled_extension_names(&extensions);
+            info = info.enabled_layer_names(&layers);
         }
         let instance = unsafe { entry.create_instance(&info, None)? };
 
         let validation_errors = Box::new(AtomicU32::new(0));
-        let (physical, family) = match select_device(&instance, filter.as_deref()) {
+        let (physical, family) = match select_device(
+            &instance,
+            filter.as_deref(),
+            device_extensions,
+            require_graphics,
+        ) {
             Ok(found) => found,
             Err(e) => {
                 unsafe { instance.destroy_instance(None) };
@@ -154,7 +194,8 @@ impl Context {
         };
         let properties = unsafe { instance.get_physical_device_properties(physical) };
         let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
-        // More queues than the device has share some, which is only useful for tests.
+        // More queues let independent frames overlap. If there are as many, one without
+        // graphics does not compete with the desktop.
         let count = std::env::var("AV2_QUEUES").ok().and_then(|count| count.parse().ok());
         let available = families[family as usize].queue_count as usize;
         let count = count.unwrap_or(available.min(MAX_QUEUES)).max(1);
@@ -176,6 +217,7 @@ impl Context {
             .timeline_semaphore(true);
         let device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
+            .enabled_extension_names(device_extensions)
             .push_next(&mut features)
             .push_next(&mut addresses);
         let device = match unsafe { instance.create_device(physical, &device_info, None) } {
@@ -203,6 +245,7 @@ impl Context {
             team: Default::default(),
             _entry: entry,
             instance,
+            physical,
             debug: None,
             validation_errors,
             device,
@@ -236,6 +279,30 @@ impl Context {
 
     pub fn device_name(&self) -> &str {
         &self.name
+    }
+
+    pub fn entry(&self) -> &ash::Entry {
+        &self._entry
+    }
+
+    pub fn instance(&self) -> &ash::Instance {
+        &self.instance
+    }
+
+    pub fn physical_device(&self) -> vk::PhysicalDevice {
+        self.physical
+    }
+
+    pub fn device(&self) -> &ash::Device {
+        &self.device
+    }
+
+    pub fn memory_properties(&self) -> vk::PhysicalDeviceMemoryProperties {
+        self.memory
+    }
+
+    pub fn graphics_queue(&self) -> (u32, Arc<Mutex<vk::Queue>>) {
+        (self.families[0], self.queues[0].raw.clone())
     }
 
     pub(crate) fn pipelines(&self) -> MutexGuard<'_, Pipelines> {
@@ -758,6 +825,8 @@ fn runs_all_workgroups(properties: &vk::PhysicalDeviceProperties) -> bool {
 fn select_device(
     instance: &ash::Instance,
     filter: Option<&str>,
+    required_extensions: &[*const c_char],
+    require_graphics: bool,
 ) -> Result<(vk::PhysicalDevice, u32)> {
     let wanted = filter.unwrap_or_default().to_lowercase();
     let mut too_old = None;
@@ -774,6 +843,16 @@ fn select_device(
             }
             continue;
         }
+        if !required_extensions.is_empty() {
+            let supported = unsafe { instance.enumerate_device_extension_properties(physical)? };
+            let all_present = required_extensions.iter().all(|&name| {
+                let wanted = unsafe { CStr::from_ptr(name) };
+                supported.iter().any(|e| e.extension_name_as_c_str().ok() == Some(wanted))
+            });
+            if !all_present {
+                continue;
+            }
+        }
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut features2 =
@@ -788,12 +867,17 @@ fn select_device(
         }
         let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
         // More queues let independent frames overlap. If there are as many, one without
-        // graphics does not compete with the desktop.
-        let has_compute = |f: &vk::QueueFamilyProperties| {
-            f.queue_count > 0 && f.queue_flags.contains(vk::QueueFlags::COMPUTE)
+        // graphics does not compete with the desktop unless graphics is required.
+        let required_flags = if require_graphics {
+            vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS
+        } else {
+            vk::QueueFlags::COMPUTE
+        };
+        let has_required = |f: &vk::QueueFamilyProperties| {
+            f.queue_count > 0 && f.queue_flags.contains(required_flags)
         };
         let wanted = std::env::var("AV2_QUEUE_FAMILY").ok().and_then(|i| i.parse::<usize>().ok());
-        let is_usable = |&i: &usize| has_compute(&families[i]) && wanted.is_none_or(|w| w == i);
+        let is_usable = |&i: &usize| has_required(&families[i]) && wanted.is_none_or(|w| w == i);
         let family = (0..families.len()).filter(is_usable).max_by_key(|&i| {
             let family = &families[i];
             let graphics = family.queue_flags.contains(vk::QueueFlags::GRAPHICS);

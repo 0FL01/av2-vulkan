@@ -144,7 +144,8 @@ static int Decode(decoder_t *dec, block_t *block)
     if (block)
     {
         p_sys->pts = block->i_pts != VLC_TICK_INVALID ? block->i_pts : block->i_dts;
-        int res = av2_send_data(p_sys->dec, block->p_buffer, block->i_buffer);
+        int64_t pts = p_sys->pts != VLC_TICK_INVALID ? (int64_t)p_sys->pts : AV2_NOPTS_VALUE;
+        int res = av2_send_data_with_pts(p_sys->dec, block->p_buffer, block->i_buffer, pts, NULL);
         if (res == AV2_ERROR)
         {
             const char *err = av2_last_error(p_sys->dec);
@@ -201,7 +202,7 @@ static int Decode(decoder_t *dec, block_t *block)
             CopyPlane(out, 2, &pic, (pic.width + ss_x) >> ss_x, (pic.height + ss_y) >> ss_y);
         }
         out->b_progressive = true;
-        out->date = p_sys->pts;
+        out->date = pic.pts != AV2_NOPTS_VALUE ? (vlc_tick_t)pic.pts : p_sys->pts;
         decoder_QueueVideo(dec, out);
         av2_picture_unref(&pic);
     }
@@ -215,7 +216,9 @@ static void FlushDecoder(decoder_t *dec)
     if (p_sys->dec)
         av2_decoder_close(p_sys->dec);
     p_sys->dec = NULL;
-    Av2Settings settings = { .use_gpu = p_sys->use_gpu ? 1 : 0, .gpu_name = NULL };
+    Av2Settings settings;
+    av2_default_settings(&settings);
+    settings.use_gpu = p_sys->use_gpu ? 1 : 0;
     if (av2_decoder_open(&p_sys->dec, &settings) != AV2_OK)
         p_sys->dec = NULL;
     p_sys->format_set = false;
@@ -223,6 +226,7 @@ static void FlushDecoder(decoder_t *dec)
     p_sys->height = 0;
     p_sys->bpc = 0;
     p_sys->layout = 0;
+    p_sys->pts = VLC_TICK_INVALID;
 }
 
 static int OpenDecoder(vlc_object_t *p_this)
@@ -237,10 +241,9 @@ static int OpenDecoder(vlc_object_t *p_this)
         return VLC_ENOMEM;
 
     p_sys->use_gpu = var_InheritBool(p_this, "av2-gpu");
-    Av2Settings settings = {
-        .use_gpu = p_sys->use_gpu ? 1 : 0,
-        .gpu_name = NULL,
-    };
+    Av2Settings settings;
+    av2_default_settings(&settings);
+    settings.use_gpu = p_sys->use_gpu ? 1 : 0;
     if (av2_decoder_open(&p_sys->dec, &settings) != AV2_OK)
     {
         msg_Err(p_this, "could not open the av2 decoder");
