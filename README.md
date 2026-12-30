@@ -33,10 +33,15 @@ scaled references, and all prediction tools for inter blocks.
   It is written for clarity, not speed.
 - `crates/av2-gpu`: Vulkan device handling and compute stages.
 - `crates/av2-ffi`: C API for the decoder (dav1d-style), as `av2.dll` / `libav2.so` /
-  `libav2.a`; header in `crates/av2-ffi/include/av2.h`.
-- `crates/av2-player`: `av2play`, a minimal windowed player (winit + Vulkan swapchain).
+  `libav2.a`; header in `crates/av2-ffi/include/av2.h`, pkg-config template in
+  `crates/av2-ffi/av2.pc.in`.
+- `crates/av2-player`: `av2play`, a minimal windowed player (winit + Vulkan swapchain,
+  zero-copy shared GPU device by default).
 - `crates/av2-encoder`: the encoder (`av2enc`), see docs/encoder.md.
 - `contrib/vlc-av2`: a VLC codec module patch, modeled on VLC's dav1d module.
+- `contrib/ffmpeg-av2`: an FFmpeg `FFCodec` decoder wrapper (`libav2dec.c`), modeled on
+  FFmpeg's `libdav1d.c`.
+- `fuzz`: standalone libFuzzer harness (`parse_stream` and `ffi_decode`).
 - `docs/architecture.md`: what runs where, and why.
 - `docs/encoder.md`: how the encoder drives the bitstream parser, and its benchmarks.
 - `tools`: generators for tables and reference test data.
@@ -98,14 +103,21 @@ docs/encoder.md.
 ## Library API and player
 
 - `cargo build --release -p av2-ffi` builds a C library with a dav1d-style API
-  (`crates/av2-ffi/include/av2.h`): `av2_decoder_open`, `av2_send_data`,
-  `av2_get_picture`, `av2_picture_unref`, `av2_decoder_close`. Set
-  `Av2Settings.use_gpu` to decode with Vulkan compute or on the CPU.
+  (`crates/av2-ffi/include/av2.h`, `crates/av2-ffi/av2.pc.in`): `av2_default_settings`,
+  `av2_decoder_open`, `av2_send_data`, `av2_send_data_with_pts`, `av2_get_picture`,
+  `av2_picture_unref`, `av2_decoder_flush`, `av2_decoder_close`. `Av2Settings` supports
+  `use_gpu`, `gpu_name`, and `max_frame_pixels` (`0` = default 16384×9216); `Av2Picture`
+  exposes `order_hint`, `pts`, `user_data`, and CICP color fields (`color_primaries`,
+  `transfer_characteristics`, `matrix_coefficients`, `full_range`).
 - `cargo run --release -p av2-player -- clips/tears1080.obu` plays one of the bundled
-  sample clips (Tears of Steel, CC BY — see `clips/README.md`) in a window. Any other
-  length-delimited `.obu` stream works too (`--fps N`, `--cpu` to decode on the CPU).
-- `contrib/vlc-av2/` has a VLC codec module (`av2.c`) and a README with the steps
-  to build VLC with AV2 playback through the library.
+  sample clips (Tears of Steel, CC BY — see `clips/README.md`) in a window using
+  single-device zero-copy GPU presentation, letterboxing, and BT.601 / BT.709 / BT.2020 /
+  Identity / full-range color conversion. Supports `--fps N`, `--cpu`, `--loop`, Space to
+  pause/resume, and Q/Esc to quit.
+- `contrib/vlc-av2/` has a VLC codec module (`av2.c`) and `contrib/ffmpeg-av2/` has an
+  FFmpeg decoder wrapper (`libav2dec.c`), each with a README documenting integration.
+  Both preserve PTS and CICP color metadata and reuse the Vulkan context via
+  `av2_decoder_flush`.
 
 ## Performance
 
@@ -154,7 +166,8 @@ bit-exact with AVM v1.0.0 (hashes in `crates/av2-decoder/tests/data/reference.tx
 - Formats: 8 and 10 bit; monochrome, 4:2:0, 4:2:2 and 4:4:4; any `profile_idc`.
 - Frames and OBUs: closed- and open-loop key frames, intra-only, inter, switch,
   bridge, TIP and RAS frames, show-existing-frame, multi-frame headers,
-  film-grain OBUs, tiles (tile rows, weighted tile corners).
+  content-interpretation OBUs (CICP color/range, SAR, timing), film-grain OBUs,
+  tiles (tile rows, weighted tile corners).
 - Coding tools: segmentation, delta-q, lossless, TCQ, deblocking, CDEF, CCSO,
   loop restoration (Wiener, per-channel Wiener, non-separable Wiener, switchable),
   film grain, palette, intra block copy, frame resizing and scaled references,

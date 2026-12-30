@@ -19,6 +19,20 @@ Ordered by current plan.
    `AV2_MOTION_HOST=1` regression test over `tests/data/inter`. Only enable when the GPU is
    the bottleneck, after interleaved `tears1080` `thr` benches.
 
+   Update (2026-12-30): `bench_decode` on `clips/tears1080.obu` (RX 7900 XT) shows GPU
+   compute is ~1.0 ms/frame on typical inter frames, while CPU `motion` (~1.8–3.0 ms),
+   `prep` (~0.9–1.7 ms; ~17 ms on key frames), and `save` (~0.4–0.9 ms) drive the wait
+   chain. Landed: wait-any timeline semaphore `Savers` (1 waiter + up to 4 workers instead
+   of 8 blocking FIFO threads), zero-copy `RwLock<Option<Buffer>>` `RefinedMotion`,
+   narrowed `SHADER_WRITE -> HOST_READ` barriers, thread-local `SampledField` scratch +
+   unrolled 2×2 `Band::fill_gaps` in `motion/field.rs`, stack-allocated `SmallBank` in
+   `motion/mod.rs`, and single-pass `all_band_blends` + dense `BlendedSet` bitset in
+   `frame.rs`/`predict.rs`. All 34 `tears1080` frames match the CPU decoder; single-frame
+   `bench_decode` `call` time dropped across most inter frames (e.g. 11.09→5.32 ms on
+   frame 3, 8.76→4.03 ms on frame 10, 10.88→4.12 ms on frame 14, 8.51→5.45 ms on frame 27).
+   Next lever if pursued further: decouple motion-wait from `Slot` ownership so frames
+   waiting on earlier frames' motion do not hold GPU slots idle.
+
 2. **Encoder: reach at least parity with AVM `avmenc` per bit.** PARTIAL: adaptive
    tile CDFs are on by default (25-39% fewer bits, bit-identical decode;
    `AV2_CDF_UPDATE=0` restores the old streams), `AV2_RECT_PART=1` opts into

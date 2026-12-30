@@ -30,18 +30,29 @@ bit-exactness with the AVM v1.0.0 reference decoder on the test streams. See
   `av2dec` and AVM's `avmdec`
   (build AVM with `-DENABLE_EXAMPLES=1 -DAVM_TARGET_CPU=generic -DCONFIG_TENSORFLOW_LITE=0
   -DCONFIG_ML_PART_SPLIT=0 -DCONFIG_DIP_EXT_PRUNING=0`).
-- `crates/av2-ffi` — C API for the decoder (dav1d-style: `av2_decoder_open` /
-  `av2_send_data` / `av2_get_picture` / `av2_picture_unref`), built as cdylib+staticlib
-  (`lib name = "av2"`); header in `include/av2.h`. CPU or GPU backend via `Av2Settings`.
-  Tests feed all reference streams through the C API in odd-sized chunks and check the
-  AVM hashes. Not thread-safe; pictures borrow decoder memory until unref'd.
+- `crates/av2-ffi` — C API for the decoder (dav1d-style: `av2_default_settings` /
+  `av2_decoder_open` / `av2_send_data` / `av2_send_data_with_pts` / `av2_get_picture` /
+  `av2_picture_unref` / `av2_decoder_flush` / `av2_decoder_close`), built as
+  cdylib+staticlib (`lib name = "av2"`); header in `include/av2.h`, pkg-config template
+  in `av2.pc.in`. Supports `max_frame_pixels`, PTS/`user_data` passthrough, and CICP
+  color fields. Tests check all reference streams in odd-sized chunks, `gcc` header ABI
+  layout (`sizeof`/`offsetof`), flush reuse, PTS reordering, and color metadata. Not
+  thread-safe; pictures borrow decoder memory until unref'd.
 - `crates/av2-player` — `av2play`, a minimal windowed player: decodes an `.obu` stream
-  (GPU by default, `--cpu` otherwise) and presents it with its own Vulkan swapchain
-  (`src/present.rs`); the YUV→RGB shader is in `shaders/yuv.frag`. Own build.rs compiles
+  (zero-copy shared GPU device by default, `--cpu` otherwise; supports `--fps N`, `--loop`,
+  Space pause/resume, Q/Esc quit, letterboxing, live fps title) and presents it with a
+  Vulkan swapchain (`src/present.rs`); the YUV→RGB shader is in `shaders/yuv.frag`
+  (BT.601 / BT.709 / BT.2020 / Identity / full-range). Own build.rs compiles
   `shaders/*.vert|frag` (add new shaders to its `SHADERS` list).
 - `contrib/vlc-av2/` — a VLC codec module (`av2.c`, modeled on VLC's dav1d.c) plus a
-  README with the meson/fourcc steps to build VLC with AV2 playback. Not yet compiled
-  against a VLC tree.
+  README with the meson/fourcc steps to build VLC with AV2 playback. Syntax-checked with
+  `gcc -std=c11 -Wall -Wextra -Werror` against stub headers; not yet compiled against a
+  VLC tree.
+- `contrib/ffmpeg-av2/` — an FFmpeg `FFCodec` decoder wrapper (`libav2dec.c`, modeled on
+  FFmpeg's `libdav1d.c`) plus integration README. Syntax-checked with `gcc -std=c11 -Wall
+  -Wextra -Werror` against stub headers; not yet compiled against an FFmpeg tree.
+- `fuzz/` — standalone libFuzzer crate (excluded from workspace) with `parse_stream` and
+  `ffi_decode` targets capped at `256 * 256` pixels.
 - `tools/` — generators for kernel tables and reference test data (AVM v1.0.0). See
   `tools/README.md` before regenerating anything in `*/tests/data`.
 
@@ -55,8 +66,10 @@ stage. Keep all three exact; "bit-exact" is the bar, not approximate match.
   toolchains. (The default toolchain of this PC is older: run `rustup update stable`
   once, or use `cargo +1.95-x86_64-pc-windows-msvc`.)
 - Full check (what CI runs, `.github/workflows/test.yml`):
-  `cargo test --workspace` then `cargo clippy --workspace --all-targets -- -D warnings`
-  (CI sets `AV2_VALIDATION=1`).
+  `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo clippy -p av2-player --no-default-features --all-targets -- -D warnings`,
+  `cargo test --release --workspace` (`AV2_VALIDATION=1`), and
+  `cargo test --release -p av2-ffi --no-default-features`.
 - GPU tests need a Vulkan 1.3 device and panic with "this test needs a Vulkan device"
   otherwise. A software driver (lavapipe / `mesa-vulkan-drivers`) is enough for
   correctness. On a machine without any Vulkan device, test only the CPU crates:
