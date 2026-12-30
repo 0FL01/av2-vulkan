@@ -112,22 +112,26 @@ docs/encoder.md.
   (`crates/av2-ffi/include/av2.h`, `crates/av2-ffi/av2.pc.in`): `av2_default_settings`,
   `av2_decoder_open`, `av2_send_data`, `av2_send_data_with_pts`, `av2_get_picture`,
   `av2_picture_unref`, `av2_decoder_flush`, `av2_decoder_close`. `Av2Settings` supports
-  `use_gpu`, `gpu_name`, and `max_frame_pixels` (`0` = default 16384×9216); `Av2Picture`
-  exposes `order_hint`, `pts`, `user_data`, and CICP color fields (`color_primaries`,
-  `transfer_characteristics`, `matrix_coefficients`, `full_range`).
+  `use_gpu`, `gpu_name`, and `max_frame_pixels` (`0` = default 16384×9216), and pooled
+  async GPU readback via `Downloader::start_u16`; `Av2Picture` exposes `order_hint`,
+  `pts`, `user_data`, CICP color fields (`color_primaries`, `transfer_characteristics`,
+  `matrix_coefficients`, `full_range`), SAR (`sar_num`/`sar_den`), and timing
+  (`time_scale`/`tick_units`).
 - `cargo run --release -p av2-player -- clips/tears1080.obu` plays `.obu` or `.ivf`
-  streams in a window using single-device zero-copy GPU presentation, letterboxing,
-  BT.601 / BT.709 / BT.2020 / Identity / full-range color conversion, and HDR PQ/HLG
-  tone-mapping with BT.2020→BT.709 gamut mapping. Auto-detects frame rate from `--fps`,
-  IVF headers, or `ContentInterpretation` timing OBUs (default 25 fps). Supports
-  `--fps N`, `--cpu`, `--loop`, `--uncapped`, `--gpu <name>`, Space to pause/resume,
-  `.`/Right to step one frame while paused, `R` to restart, `F`/`F11` to toggle
-  fullscreen, and Q/Esc to quit.
+  streams in a window using single-device zero-copy GPU presentation, SAR-aware
+  letterboxing, pause/resize redraw, BT.601 / BT.709 / BT.2020 / Identity / full-range
+  color conversion, and HDR PQ/HLG tone-mapping with BT.2020→BT.709 gamut mapping.
+  Auto-detects frame rate from `--fps`, IVF headers, or `ContentInterpretation` timing
+  OBUs (default 25 fps). Supports `--fps N`, `--cpu`, `--loop`, `--uncapped`,
+  `--gpu <name>`, Space to pause/resume, `.`/Right to step one frame while paused,
+  Left/Home to seek to the previous keyframe/start, `R` to restart, `S` to save the
+  current frame as PPM, `F`/`F11` to toggle fullscreen, and Q/Esc to quit.
 - `contrib/vlc-av2/` has a VLC codec module (`av2.c`) and `contrib/ffmpeg-av2/` has an
-  FFmpeg decoder wrapper (`libav2dec.c`), each with a README documenting integration.
-  Both support 8/10/12-bit layouts, preserve PTS and CICP color metadata, and reuse the
-  Vulkan context via `av2_decoder_flush`. `tools/check-contrib.sh` syntax-checks both
-  plugins and runs a C linkage smoke test against `libav2`.
+  FFmpeg decoder wrapper (`libav2dec.c`) plus `ffmpeg-7.1-av2.patch` and
+  `build-ffmpeg.sh`. Both support 8/10/12-bit layouts, preserve PTS, CICP color
+  metadata, and SAR, and reuse the Vulkan context via `av2_decoder_flush`.
+  `tools/check-contrib.sh` syntax-checks both plugins and runs a C linkage smoke test
+  against `libav2`; `libav2dec.c` is also built and verified bit-exact inside FFmpeg 7.1.
 
 ## Performance
 

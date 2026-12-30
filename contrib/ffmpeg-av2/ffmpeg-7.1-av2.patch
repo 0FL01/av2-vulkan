@@ -1,0 +1,260 @@
+diff --git a/configure b/configure
+index f930f92..b6a47c4 100755
+--- a/configure
++++ b/configure
+@@ -224,6 +224,7 @@ External library support:
+   --enable-libcelt         enable CELT decoding via libcelt [no]
+   --enable-libcdio         enable audio CD grabbing with libcdio [no]
+   --enable-libcodec2       enable codec2 en/decoding using libcodec2 [no]
++  --enable-libav2          enable AV2 decoding via av2-vulkan libav2 [no]
+   --enable-libdav1d        enable AV1 decoding via libdav1d [no]
+   --enable-libdavs2        enable AVS2 decoding via libdavs2 [no]
+   --enable-libdc1394       enable IIDC-1394 grabbing using libdc1394
+@@ -1916,6 +1917,7 @@ EXTERNAL_LIBRARY_LIST="
+     libcaca
+     libcelt
+     libcodec2
++    libav2
+     libdav1d
+     libdc1394
+     libflite
+@@ -3524,6 +3526,7 @@ libaribcaption_decoder_deps="libaribcaption"
+ libcelt_decoder_deps="libcelt"
+ libcodec2_decoder_deps="libcodec2"
+ libcodec2_encoder_deps="libcodec2"
++libav2_decoder_deps="libav2"
+ libdav1d_decoder_deps="libdav1d"
+ libdav1d_decoder_select="atsc_a53 dovi_rpudec"
+ libdavs2_decoder_deps="libdavs2"
+@@ -6905,6 +6908,7 @@ enabled libcelt           && require libcelt celt/celt.h celt_decode -lcelt0 &&
+                                die "ERROR: libcelt must be installed and version must be >= 0.11.0."; }
+ enabled libcaca           && require_pkg_config libcaca caca caca.h caca_create_canvas
+ enabled libcodec2         && require libcodec2 codec2/codec2.h codec2_create -lcodec2
++enabled libav2            && require libav2 av2.h av2_decoder_open -lav2
+ enabled libdav1d          && require_pkg_config libdav1d "dav1d >= 0.5.0" "dav1d/dav1d.h" dav1d_version
+ enabled libdavs2          && require_pkg_config libdavs2 "davs2 >= 1.6.0" davs2.h davs2_decoder_open
+ enabled libdc1394         && require_pkg_config libdc1394 libdc1394-2 dc1394/dc1394.h dc1394_new
+diff --git a/libavcodec/Makefile b/libavcodec/Makefile
+index 9d1c1fc..6191dde 100644
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -1120,6 +1120,7 @@ OBJS-$(CONFIG_LIBCELT_DECODER)            += libcelt_dec.o
+ OBJS-$(CONFIG_LIBCODEC2_DECODER)          += libcodec2.o
+ OBJS-$(CONFIG_LIBCODEC2_ENCODER)          += libcodec2.o
+ OBJS-$(CONFIG_LIBDAV1D_DECODER)           += libdav1d.o av1_parse.o
++OBJS-$(CONFIG_LIBAV2_DECODER)             += libav2dec.o
+ OBJS-$(CONFIG_LIBDAVS2_DECODER)           += libdavs2.o
+ OBJS-$(CONFIG_LIBFDK_AAC_DECODER)         += libfdk-aacdec.o
+ OBJS-$(CONFIG_LIBFDK_AAC_ENCODER)         += libfdk-aacenc.o
+diff --git a/libavcodec/allcodecs.c b/libavcodec/allcodecs.c
+index aa0fc47..897fba7 100644
+--- a/libavcodec/allcodecs.c
++++ b/libavcodec/allcodecs.c
+@@ -764,6 +764,7 @@ extern const FFCodec ff_libcelt_decoder;
+ extern const FFCodec ff_libcodec2_encoder;
+ extern const FFCodec ff_libcodec2_decoder;
+ extern const FFCodec ff_libdav1d_decoder;
++extern const FFCodec ff_libav2_decoder;
+ extern const FFCodec ff_libdavs2_decoder;
+ extern const FFCodec ff_libfdk_aac_encoder;
+ extern const FFCodec ff_libfdk_aac_decoder;
+diff --git a/libavcodec/codec_desc.c b/libavcodec/codec_desc.c
+index d58c3d8..7439dfa 100644
+--- a/libavcodec/codec_desc.c
++++ b/libavcodec/codec_desc.c
+@@ -1959,6 +1959,13 @@ static const AVCodecDescriptor codec_descriptors[] = {
+         .long_name = NULL_IF_CONFIG_SMALL("LEAD MCMP"),
+         .props     = AV_CODEC_PROP_INTRA_ONLY | AV_CODEC_PROP_LOSSY,
+     },
++    {
++        .id        = AV_CODEC_ID_AV2,
++        .type      = AVMEDIA_TYPE_VIDEO,
++        .name      = "av2",
++        .long_name = NULL_IF_CONFIG_SMALL("Alliance for Open Media AV2"),
++        .props     = AV_CODEC_PROP_LOSSY | AV_CODEC_PROP_REORDER,
++    },
+ 
+     /* various PCM "codecs" */
+     {
+diff --git a/libavcodec/codec_id.h b/libavcodec/codec_id.h
+index 0a8d3be..c4bdbd7 100644
+--- a/libavcodec/codec_id.h
++++ b/libavcodec/codec_id.h
+@@ -322,6 +322,7 @@ enum AVCodecID {
+     AV_CODEC_ID_RTV1,
+     AV_CODEC_ID_VMIX,
+     AV_CODEC_ID_LEAD,
++    AV_CODEC_ID_AV2,
+ 
+     /* various PCM "codecs" */
+     AV_CODEC_ID_FIRST_AUDIO = 0x10000,     ///< A dummy id pointing at the start of audio codecs
+diff --git a/libavformat/Makefile b/libavformat/Makefile
+index 6b40465..444d93f 100644
+--- a/libavformat/Makefile
++++ b/libavformat/Makefile
+@@ -415,6 +415,7 @@ OBJS-$(CONFIG_NUT_DEMUXER)               += nutdec.o nut.o
+ OBJS-$(CONFIG_NUT_MUXER)                 += nutenc.o nut.o
+ OBJS-$(CONFIG_NUV_DEMUXER)               += nuv.o
+ OBJS-$(CONFIG_AV1_DEMUXER)               += av1dec.o
++OBJS-$(CONFIG_AV2OBU_DEMUXER)            += av2obu.o
+ OBJS-$(CONFIG_OBU_DEMUXER)               += av1dec.o
+ OBJS-$(CONFIG_OBU_MUXER)                 += rawenc.o
+ OBJS-$(CONFIG_OGG_DEMUXER)               += oggdec.o         \
+diff --git a/libavformat/allformats.c b/libavformat/allformats.c
+index 305fa46..18c7793 100644
+--- a/libavformat/allformats.c
++++ b/libavformat/allformats.c
+@@ -88,6 +88,7 @@ extern const FFOutputFormat ff_asf_stream_muxer;
+ extern const FFInputFormat  ff_au_demuxer;
+ extern const FFOutputFormat ff_au_muxer;
+ extern const FFInputFormat  ff_av1_demuxer;
++extern const FFInputFormat  ff_av2obu_demuxer;
+ extern const FFInputFormat  ff_avi_demuxer;
+ extern const FFOutputFormat ff_avi_muxer;
+ extern const FFOutputFormat ff_avif_muxer;
+diff --git a/libavformat/av2obu.c b/libavformat/av2obu.c
+new file mode 100644
+index 0000000..0ab8b65
+--- /dev/null
++++ b/libavformat/av2obu.c
+@@ -0,0 +1,94 @@
++/*
++ * Raw length-delimited AV2 OBU demuxer (leb128 size-prefixed OBUs).
++ *
++ * Emits packets retaining the leb128 length prefix so libav2dec.c can feed
++ * them directly to av2_send_data_with_pts() with zero extra framing copies.
++ *
++ * Copyright (c) 2026 av2-vulkan contributors
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include <stdint.h>
++#include <string.h>
++
++#include "avformat.h"
++#include "demux.h"
++#include "internal.h"
++
++static int av2obu_read_header(AVFormatContext *s)
++{
++    AVStream *st = avformat_new_stream(s, NULL);
++    if (!st)
++        return AVERROR(ENOMEM);
++    st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
++    st->codecpar->codec_id   = AV_CODEC_ID_AV2;
++    avpriv_set_pts_info(st, 64, 1, 25);
++    return 0;
++}
++
++static int av2obu_read_packet(AVFormatContext *s, AVPacket *pkt)
++{
++    uint8_t prefix[8];
++    int prefix_len = 0;
++    uint64_t obu_size = 0;
++    int total, ret, n;
++
++    for (;;) {
++        int b = avio_r8(s->pb);
++        if (b < 0 || avio_feof(s->pb)) {
++            if (prefix_len == 0)
++                return AVERROR_EOF;
++            return AVERROR_INVALIDDATA;
++        }
++        prefix[prefix_len] = (uint8_t)b;
++        obu_size |= (uint64_t)(b & 0x7f) << (prefix_len * 7);
++        prefix_len++;
++        if (!(b & 0x80))
++            break;
++        if (prefix_len == 8)
++            return AVERROR_INVALIDDATA;
++    }
++
++    if (obu_size > (uint64_t)(INT32_MAX - prefix_len))
++        return AVERROR_INVALIDDATA;
++
++    total = prefix_len + (int)obu_size;
++    ret = av_new_packet(pkt, total);
++    if (ret < 0)
++        return ret;
++
++    memcpy(pkt->data, prefix, (size_t)prefix_len);
++    n = avio_read(s->pb, pkt->data + prefix_len, (int)obu_size);
++    if (n != (int)obu_size) {
++        av_packet_unref(pkt);
++        return n < 0 ? n : AVERROR_INVALIDDATA;
++    }
++    pkt->stream_index = 0;
++    pkt->pts = AV_NOPTS_VALUE;
++    pkt->dts = AV_NOPTS_VALUE;
++    return total;
++}
++
++const FFInputFormat ff_av2obu_demuxer = {
++    .p.name       = "av2obu",
++    .p.long_name  = NULL_IF_CONFIG_SMALL("Raw AV2 length-delimited OBU"),
++    .p.extensions = "obu",
++    .p.flags      = AVFMT_GENERIC_INDEX,
++    .read_header  = av2obu_read_header,
++    .read_packet  = av2obu_read_packet,
++};
+diff --git a/libavformat/ivfenc.c b/libavformat/ivfenc.c
+index 9feaea3..361d49d 100644
+--- a/libavformat/ivfenc.c
++++ b/libavformat/ivfenc.c
+@@ -32,9 +32,10 @@ static int ivf_init(AVFormatContext *s)
+     AVCodecParameters *par = s->streams[0]->codecpar;
+ 
+     if (!(par->codec_id == AV_CODEC_ID_AV1 ||
++          par->codec_id == AV_CODEC_ID_AV2 ||
+           par->codec_id == AV_CODEC_ID_VP8 ||
+           par->codec_id == AV_CODEC_ID_VP9)) {
+-        av_log(s, AV_LOG_ERROR, "Currently only VP8, VP9 and AV1 are supported!\n");
++        av_log(s, AV_LOG_ERROR, "Currently only VP8, VP9, AV1 and AV2 are supported!\n");
+         return AVERROR(EINVAL);
+     }
+ 
+@@ -61,7 +62,8 @@ static int ivf_write_header(AVFormatContext *s)
+     avio_wl16(pb, 32); // header length
+     avio_wl32(pb,
+               par->codec_id == AV_CODEC_ID_VP9 ? AV_RL32("VP90") :
+-              par->codec_id == AV_CODEC_ID_VP8 ? AV_RL32("VP80") : AV_RL32("AV01"));
++              par->codec_id == AV_CODEC_ID_VP8 ? AV_RL32("VP80") :
++              par->codec_id == AV_CODEC_ID_AV2 ? AV_RL32("AV02") : AV_RL32("AV01"));
+     avio_wl16(pb, par->width);
+     avio_wl16(pb, par->height);
+     avio_wl32(pb, s->streams[0]->time_base.den);
+@@ -108,6 +110,7 @@ static const AVCodecTag codec_ivf_tags[] = {
+     { AV_CODEC_ID_VP8,  MKTAG('V', 'P', '8', '0') },
+     { AV_CODEC_ID_VP9,  MKTAG('V', 'P', '9', '0') },
+     { AV_CODEC_ID_AV1,  MKTAG('A', 'V', '0', '1') },
++    { AV_CODEC_ID_AV2,  MKTAG('A', 'V', '0', '2') },
+     { AV_CODEC_ID_NONE, 0 }
+ };
+ 
+diff --git a/libavformat/riff.c b/libavformat/riff.c
+index ca81b48..35545d3 100644
+--- a/libavformat/riff.c
++++ b/libavformat/riff.c
+@@ -507,6 +507,7 @@ const AVCodecTag ff_codec_bmp_tags[] = {
+     { AV_CODEC_ID_VMIX,         MKTAG('V', 'M', 'X', '1') },
+     { AV_CODEC_ID_LEAD,         MKTAG('L', 'E', 'A', 'D') },
+     { AV_CODEC_ID_EVC,          MKTAG('e', 'v', 'c', '1') },
++    { AV_CODEC_ID_AV2,          MKTAG('A', 'V', '0', '2') },
+     { AV_CODEC_ID_NONE,         0 }
+ };
+ 

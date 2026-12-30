@@ -125,7 +125,7 @@ enum DecodedPic {
     Cpu(Arc<Frame>),
     #[cfg(feature = "gpu")]
     Gpu {
-        copy: HostPicture,
+        copy: Box<HostPicture>,
         order_hint: i32,
         color: ColorInfo,
         timing: Option<TimingInfo>,
@@ -192,7 +192,7 @@ impl Backend {
                     let copy = downloader.start_u16(&picture).map_err(|e| e.to_string())?;
                     ready.push_back((
                         DecodedPic::Gpu {
-                            copy,
+                            copy: Box::new(copy),
                             order_hint: picture.order_hint,
                             color: picture.color,
                             timing: picture.timing,
@@ -222,7 +222,7 @@ impl Backend {
                         let copy = downloader.start_u16(&picture).map_err(|e| e.to_string())?;
                         ready.push_back((
                             DecodedPic::Gpu {
-                                copy,
+                                copy: Box::new(copy),
                                 order_hint: picture.order_hint,
                                 color: picture.color,
                                 timing: picture.timing,

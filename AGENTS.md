@@ -35,16 +35,19 @@ bit-exactness with the AVM v1.0.0 reference decoder on the test streams. See
 - `crates/av2-ffi` — C API for the decoder (dav1d-style: `av2_default_settings` /
   `av2_decoder_open` / `av2_send_data` / `av2_send_data_with_pts` / `av2_get_picture` /
   `av2_picture_unref` / `av2_decoder_flush` / `av2_decoder_close`), built as
-  cdylib+staticlib (`lib name = "av2"`); header in `include/av2.h`, pkg-config template
-  in `av2.pc.in`. Supports `max_frame_pixels`, PTS/`user_data` passthrough, and CICP
-  color fields. Tests check all reference streams in odd-sized chunks, `gcc` header ABI
-  layout (`sizeof`/`offsetof`), flush reuse, PTS reordering, and color metadata. Not
-  thread-safe; pictures borrow decoder memory until unref'd.
+  cdylib+staticlib (`lib name = "av2"`); header in `include/av2.h`, Windows export list
+  in `av2.def`, pkg-config template in `av2.pc.in`. Uses pooled async GPU readback
+  (`Downloader::start_u16`), supports `max_frame_pixels`, PTS/`user_data` passthrough,
+  CICP color fields, SAR (`sar_num`/`sar_den`), and timing (`time_scale`/`tick_units`).
+  Tests check all reference streams in odd-sized chunks, 12-bit + picture-outlives-decoder,
+  `gcc` header ABI layout (`sizeof`/`offsetof`), flush reuse, PTS reordering, and color/SAR/timing
+  metadata. Not thread-safe; pictures borrow decoder memory until unref'd.
 - `crates/av2-player` — `av2play`, a minimal windowed player: decodes `.obu` or `.ivf`
   streams (zero-copy shared GPU device by default, `--cpu` otherwise; auto-FPS from
   `--fps`, IVF headers, or `ContentInterpretation` timing; `--loop`, `--uncapped`,
-  `--gpu <name>`, Space pause/resume, `.`/Right step frame, `R` restart, `F`/`F11`
-  fullscreen, Q/Esc quit, letterboxing, live fps title) and presents it with a Vulkan
+  `--gpu <name>`, Space pause/resume, `.`/Right step frame, Left/Home keyframe seek,
+  `R` restart, `S` save PPM frame, `F`/`F11` fullscreen, Q/Esc quit, SAR-aware
+  letterboxing, pause/resize redraw, live fps title) and presents it with a Vulkan
   swapchain (`src/present.rs`); the YUV→RGB shader is in `shaders/yuv.frag` (BT.601 /
   BT.709 / BT.2020 / Identity / full-range, HDR PQ/HLG tone-mapping, BT.2020→BT.709
   gamut mapping). Own build.rs compiles `shaders/*.vert|frag` (add new shaders to its
@@ -54,8 +57,9 @@ bit-exactness with the AVM v1.0.0 reference decoder on the test streams. See
   `tools/check-contrib.sh` (`gcc -std=c11 -Wall -Wextra -Werror` against stub headers,
   plus a C linkage smoke test against `libav2`); not yet compiled against a VLC tree.
 - `contrib/ffmpeg-av2/` — an FFmpeg `FFCodec` decoder wrapper (`libav2dec.c`, modeled on
-  FFmpeg's `libdav1d.c`) plus integration README. Syntax-checked with
-  `tools/check-contrib.sh`; not yet compiled against an FFmpeg tree.
+  FFmpeg's `libdav1d.c`), `ffmpeg-7.1-av2.patch` (adds `AV_CODEC_ID_AV2`, `AV02` IVF tags,
+  and the `av2obu` demuxer), `build-ffmpeg.sh`, and README. Syntax-checked with
+  `tools/check-contrib.sh` and verified bit-exact inside a real FFmpeg 7.1 build.
 - `fuzz/` — standalone libFuzzer crate (excluded from workspace) with `parse_stream` and
   `ffi_decode` targets capped at `256 * 256` pixels.
 - `tools/` — generators for kernel tables and reference test data (AVM v1.0.0). See

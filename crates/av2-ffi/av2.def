@@ -1,0 +1,12 @@
+LIBRARY av2.dll
+EXPORTS
+    av2_default_settings
+    av2_decoder_open
+    av2_send_data
+    av2_send_data_with_pts
+    av2_get_picture
+    av2_picture_unref
+    av2_decoder_flush
+    av2_decoder_close
+    av2_last_error
+    av2_version

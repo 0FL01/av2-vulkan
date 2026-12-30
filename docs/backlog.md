@@ -44,6 +44,15 @@ Ordered by current plan.
    inter-frame `prep` trimmed across the clip (e.g. frame 2 1.35→1.22, frame 11
    1.24→1.08, frame 12 1.11→0.83, frame 20 1.66→1.20 ms).
 
+   Update 3 (2026-12-30): stack-allocated `Stack::derived`/`singles` in
+   `motion/stack.rs` and `warp_samples` in `motion/mod.rs`, and added fixed-tap
+   `Levels::sum_fixed<const N: usize>` in `tile_data/coefs.rs` (`29c6106`).
+   `bench_decode` (RX 7900 XT, all frames match CPU):
+   `clips/tears1080.obu` 471.2 fps on-device / 485.8 fps to host (`device` wait
+   0.1 ms); `clips/tears4k.obu` baseline 153.8 / 137.4 fps → 148.6 / 153.0 fps
+   (`device` wait 0.2 ms; inter `parse` e.g. frame 6 1.9→1.4, frame 12 3.0→1.9,
+   frame 14 2.0→1.5 ms).
+
 2. **Encoder: reach at least parity with AVM `avmenc` per bit.** PARTIAL: adaptive
    tile CDFs are on by default (25-39% fewer bits, bit-identical decode;
    `AV2_CDF_UPDATE=0` restores the old streams), `AV2_RECT_PART=1` opts into
@@ -114,8 +123,12 @@ Ordered by current plan.
    sizes (tex256 17598 B/51.50 dB, noise2f 49761 B/45.59 dB). High-qp gen512 remains
    prediction-dominated (AVM 723 B/34.16 vs our best 2378 B/32.63 at qp220).
 
-3. **FFmpeg integration & real-world transcode test.** Download and build FFmpeg
-   with our AV2 codec (`contrib/ffmpeg-av2/` decoder, plus an encoder wrapper once
-   encoder parity is ready), then select a few representative local movies and
-   transcode them to AV2 via FFmpeg with our codec to validate end-to-end encoding,
-   muxing, and playback.
+3. **FFmpeg integration & real-world transcode test.** PARTIAL (decoder done):
+   FFmpeg 7.1 builds and links against `libav2` via
+   `contrib/ffmpeg-av2/build-ffmpeg.sh` + `ffmpeg-7.1-av2.patch` (adds
+   `AV_CODEC_ID_AV2`, `AV02` IVF tags, `av2obu` demuxer, and `libav2dec.c`),
+   verified bit-exact vs `av2dec`/`av2dec-gpu` on `coarse.obu` (CPU & GPU) and
+   `clips/tears1080.obu` (33 shown frames on GPU with `-fps_mode passthrough`).
+   Still open: add an FFI encoder API + `libav2enc.c` wrapper once encoder parity
+   is ready, then transcode representative local movies to AV2 via FFmpeg with our
+   codec to validate end-to-end encoding, muxing, and playback.
