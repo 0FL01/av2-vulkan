@@ -20,3 +20,5 @@ jobs:
         env:
           AV2_VALIDATION: 1
       - run: cargo test --release -p av2-ffi --no-default-features
+      - run: cargo build --release -p av2-ffi
+      - run: bash tools/check-contrib.sh
