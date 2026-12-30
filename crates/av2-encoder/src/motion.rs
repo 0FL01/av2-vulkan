@@ -263,7 +263,7 @@ fn near_on_device(
     }
     let mut results = vec![0; 3 * blocks.len()];
     pass.run(&planes, &blocks, &mut results)?;
-    Ok(results.chunks_exact(3).map(|result| [result[0] * 8, result[1] * 8]).collect())
+    Ok(results.as_chunks::<3>().0.iter().map(|&[row, col, _]| [row * 8, col * 8]).collect())
 }
 
 /// The best vector of each superblock in a wider area, from smaller pictures.

@@ -4,7 +4,7 @@ use crate::{
     context::{Commands, HOST_READ, SHADER_WRITE, Submission, barrier},
     program::{Program, shader},
 };
-use av2_bitstream::ChromaFormat;
+use av2_bitstream::{ChromaFormat, VisibleArea};
 use std::sync::{Arc, Mutex};
 
 /// Samples per workgroup of shaders/download.comp.
@@ -163,6 +163,10 @@ impl Downloader {
 }
 
 impl HostPicture {
+    pub fn visible(&self) -> VisibleArea {
+        VisibleArea::new((self.width, self.height), self.cropping)
+    }
+
     /// The planes. Waits until the copy is complete.
     pub fn planes(&self) -> Result<Vec<HostPlane<'_>>> {
         let slot = self.slot.as_ref().expect("only drop() removes it");

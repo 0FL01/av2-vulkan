@@ -64,31 +64,27 @@ impl Frame {
     /// Appends the visible samples in raster order, with one byte per sample or,
     /// if `wide`, two in little endian order.
     pub fn write_raw(&self, wide: bool, out: &mut Vec<u8>) {
-        let size = (self.width, self.height);
-        write_raw(&self.planes, size, self.cropping, self.chroma_format, wide, out);
+        write_raw(&self.planes, self.visible(), self.chroma_format, wide, out);
+    }
+
+    pub fn visible(&self) -> VisibleArea {
+        VisibleArea::new((self.width, self.height), self.cropping)
     }
 }
 
-/// Appends the samples of a picture to `out`, without those that `cropping` removes from the
-/// left, the right, the top and the bottom of `width` x `height` luma samples.
+/// Appends the samples of a part of a picture to `out`.
 pub fn write_raw(
     planes: &[Plane],
-    (width, height): (u32, u32),
-    [left, right, top, bottom]: [u32; 4],
+    area: VisibleArea,
     format: ChromaFormat,
     wide: bool,
     out: &mut Vec<u8>,
 ) {
     for (i, plane) in planes.iter().enumerate() {
         let (ss_x, ss_y) = if i > 0 { format.subsampling() } else { (0, 0) };
-        let half = |size: u32, shift: u32| ((size + shift) >> shift) as usize;
-        // More than everything could be removed.
-        let columns = left.min(width)..width.saturating_sub(right).max(left.min(width));
-        let rows = top.min(height)..height.saturating_sub(bottom).max(top.min(height));
-        let (x, y) = ((columns.start >> ss_x) as usize, (rows.start >> ss_y) as usize);
-        let (w, h) = (half(columns.len() as u32, ss_x), half(rows.len() as u32, ss_y));
-        for y in y..y + h {
-            let row = &plane.row(y)[x..x + w];
+        let (start, [w, h]) = area.in_plane((ss_x, ss_y), plane.stride);
+        for y in 0..h {
+            let row = &plane.data[start + y * plane.stride..][..w];
             if wide {
                 out.extend(row.iter().flat_map(|sample| sample.to_le_bytes()));
             } else {

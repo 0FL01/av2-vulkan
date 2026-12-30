@@ -38,17 +38,17 @@ enum ShownFrame {
 impl ShownFrame {
     fn width(&self) -> u32 {
         match self {
-            Self::Cpu(frame) => frame.width,
+            Self::Cpu(frame) => frame.visible().width,
             #[cfg(feature = "gpu")]
-            Self::Gpu(picture) => picture.width,
+            Self::Gpu(picture) => picture.visible().width,
         }
     }
 
     fn height(&self) -> u32 {
         match self {
-            Self::Cpu(frame) => frame.height,
+            Self::Cpu(frame) => frame.visible().height,
             #[cfg(feature = "gpu")]
-            Self::Gpu(picture) => picture.height,
+            Self::Gpu(picture) => picture.visible().height,
         }
     }
 
@@ -63,12 +63,12 @@ impl ShownFrame {
     fn save_ppm(&self, path: &Path) -> Result<(), String> {
         #[cfg(feature = "gpu")]
         let gpu_planes;
-        let (width, height, bit_depth, format, color, planes) = match self {
+        let (area, bit_depth, format, color, planes) = match self {
             Self::Cpu(f) => {
                 let p = std::array::from_fn::<_, 3, _>(|i| {
                     f.planes.get(i).map_or((&[][..], 0), |p| (p.data.as_slice(), p.stride))
                 });
-                (f.width, f.height, f.bit_depth, f.chroma_format, f.color, p)
+                (f.visible(), f.bit_depth, f.chroma_format, f.color, p)
             }
             #[cfg(feature = "gpu")]
             Self::Gpu(p) => {
@@ -76,10 +76,10 @@ impl ShownFrame {
                 let pl = std::array::from_fn::<_, 3, _>(|i| {
                     gpu_planes.get(i).map_or((&[][..], 0), |p| (p.data.as_slice(), p.stride))
                 });
-                (p.width, p.height, p.bit_depth, p.chroma_format, p.color, pl)
+                (p.visible(), p.bit_depth, p.chroma_format, p.color, pl)
             }
         };
-        let (w, h) = (width as usize, height as usize);
+        let (w, h) = (area.width as usize, area.height as usize);
         let maxv = ((1u32 << bit_depth) - 1) as f64;
         let s = maxv / 255.0;
         let (ss_x, ss_y) = format.subsampling();
@@ -98,7 +98,11 @@ impl ShownFrame {
             let scale = if full { maxv } else { 224.0 * s };
             ((f64::from(v) - 128.0 * s) / scale).clamp(-0.5, 0.5)
         };
-        let at = |plane: usize, x: usize, y: usize| planes[plane].0[y * planes[plane].1 + x];
+        let at = |plane: usize, x: usize, y: usize| {
+            let (samples, stride) = planes[plane];
+            let ss = if plane > 0 { (ss_x, ss_y) } else { (0, 0) };
+            samples[area.in_plane(ss, stride).0 + y * stride + x]
+        };
         for y in 0..h {
             for x in 0..w {
                 let (r, g, b) = if mc == 0 {

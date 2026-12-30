@@ -53,75 +53,9 @@ Ordered by current plan.
    (`device` wait 0.2 ms; inter `parse` e.g. frame 6 1.9→1.4, frame 12 3.0→1.9,
    frame 14 2.0→1.5 ms).
 
-2. **Encoder: reach at least parity with AVM `avmenc` per bit.** PARTIAL: adaptive
-   tile CDFs are on by default (25-39% fewer bits, bit-identical decode;
-   `AV2_CDF_UPDATE=0` restores the old streams), `AV2_RECT_PART=1` opts into
-   HORZ/VERT partitions in the key-frame search, the default search offers inter
-   HORZ/VERT partitions (`AV2_INTER_RECT`) and the extra luma tx partitions
-   (`AV2_TX_PART`), and the RDO now uses a real rate model: bits estimated from the
-   default CDFs (coefficient set by qp, contexts approximated) times a lambda from
-   AVM's own rdmult formula (`rdmult/2048` SSE per bit, qp-scaled) — `AV2_RD_MODEL=0`
-   plus `AV2_FULL_CANDIDATES=3;AV2_FULL_CANDIDATES_LOSSY=5` reproduces the
-   pre-model default byte-for-byte; `AV2_RD_SCALE` multiplies the lambda (default 1.0)
-   or the legacy per-symbol costs. 8 luma candidates are fully evaluated per block
-   (default; `AV2_FULL_CANDIDATES*`). Effects (table in docs/encoder.md): tex256
-   qp64 and noise2f qp220/255 dominate the old default, gen512 qp64 +3.7 dB for
-   2.4x bits; at qp220/255 sizes now match AVM almost exactly (tex256 61 B vs AVM
-   59 B) but PSNR does not — the remaining gap is intra prediction/search depth
-   (prediction-only is ~17 dB on gen512 vs AVM's ~33 dB), not the rate model. AVM
-   full RDO is still stronger per bit (gen512 at AVM qp220: 548 B at 34.3 dB vs our
-   1558 B at 19.4 dB). Remaining ideas: more intra modes/angles (wide angles) and
-   deeper partitions at high qp where they win under the real lambda, non-DCT tx
-   types for small blocks, CfL/palette/warp where they win. Quarter-pel MVs
-   (`AV2_MV_PRECISION=5`) measured slightly worse per bit than the half-pel default
-   and stay opt-in. Gate every change on bit-identical streams + AVM SHA-256
-   equality.
-   Update (wt-enc13): the high-qp prediction gap is fixed — the root causes were
-   (a) the wavefront diagonals `r+c` reading stale above-right samples from the
-   same-diagonal superblock (r-1, c+1) that the raster decoder has decoded (now
-   wavefronts of level `2r+c`), (b) below-left not capped at the superblock bottom
-   like the parser's flags, (c) only 3 angle deltas searched and only 3 (5) candidates
-   fully evaluated. Now: all 7 angle deltas (`AV2_ANGLE_STEP=3`), up to 61 fully
-   evaluated candidates at qindex >= 192 (`AV2_FULL_CANDIDATES_HI*`). Key-frame
-   prediction-only on gen512 1f qp255: 19.75 -> 28.36 dB (AVM 29.05); gen512 10f
-   qp255 25.41 -> 28.89 dB (AVM 27.82), qp220 31.24 -> 31.69 (AVM 34.16). Luma recon now
-   matches av2dec's reconstruction dump byte-for-byte (`AV2_ENC_DUMP_RECON`); chroma
-   recon still differs by +-1-2 when residuals are coded (open, small). Remaining:
-   inter ME depth on the 9 inter frames of gen512, CfL/palette for chroma, and the
-   chroma recon mismatch.
-
-   Findings from a validated default-off experiment bundle (kept unpushed): opt-in
-   AV2_FWD_CALIB=1 fixes a forward-transform scale bug (levels were 2-8x off at small
-   tx sizes) and closes tex256 qp220 on quality (199 B @ 27.08 dB vs AVM 59 B @
-   27.17 dB) but costs PSNR on smooth multi-SB gen512, so it is not default;
-   AV2_WIDE_ANGLE=1, AV2_TX_TYPES=1, AV2_MV_RDO=1 are also validated opt-in.
-   Headline remaining gap is gen512 high qp (AVM qp220 10f: 635 B @ 34.36 dB vs our
-   2616 B @ 31.65 dB); leading root cause is cross-superblock intra prediction using
-   the unfiltered reconstruction while the decoder loop-filters between superblocks.
-   Next lever: model/apply the loop filter in the encoder cross-SB prediction, then
-   wider high-qp candidate search under AV2_RD_MODEL=1.
-    wt-enc6 (key qindex + MRL): AVM vmenc --end-usage=q --qp=N --lag-in-frames=0 does
-    NOT code a multi-frame clip's key frame at the qp — with no stats stage
-    kf_boost = DEFAULT_KF_BOOST = 2300, and the key goes through
-    get_kf_active_quality (the kf minq LUTs, kf_low=400/kf_high=5000) plus a
-    0.75 q adjustment for frames up to 352x288; inter frames stay at the qp, and a
-    single-frame clip uses the qp directly (rames_to_key <= 1). Measured on AVM
-    streams: gen512 10f key = 21/55/196/255 at qp 64/100/220/255, noise2f 2f key =
-    11/45/186/245, tex256 1f key = qp. v2_encoder::rate::key_frame_qindex
-    reproduces this exactly (unit test) and av2enc now uses it for the key frame
-    (AV2_KF_QINDEX=0 restores the old qp-for-key streams byte-for-byte). Gate bench
-    (all rows SHA-equal under av2dec and avmdec): gen512 qp220 2388 B/32.96 dB vs old
-    2616 B/31.65 dB, qp255 unchanged (key clamps at 255), qp64/100 spend more bits
-    like AVM does (88771 B/30.93 vs 37142/30.81 at qp64); tex256 unchanged (1f);
-    noise2f qp220 2940 B/11.35 dB vs AVM 4073 B/12.90 dB (old 459 B/10.70).
-    MRL (enable_mrls, av2enc AV2_MRL=1) is implemented and bit-exact but stays
-    default-off: gen512 qp220 drops to 3133 B/27.53 dB (vs 2388/32.96), tex256 gains
-    ~+0.1-0.2 dB for ~+1-30 B, noise2f unchanged.
-   Addendum (AVM reference column now complete): the low-qp PSNR gaps (tex256 qp64
-   33.03 dB vs AVM 57.15; noise2f qp64 12.47 vs 49.87) were mostly the forward-calibration
-   bug (levels alpha x too small). AV2_FWD_CALIB=1 lands near AVM quality at comparable
-   sizes (tex256 17598 B/51.50 dB, noise2f 49761 B/45.59 dB). High-qp gen512 remains
-   prediction-dominated (AVM 723 B/34.16 vs our best 2378 B/32.63 at qp220).
+2. **Encoder: reach at least parity with AVM `avmenc` per bit.** PARTIAL: at the fastest
+   setting of AVM, luma needs 6 to 13% more data and chroma 48 to 92% on small parts of a
+   film. Numbers and the next steps are in docs/encoder.md.
 
 3. **FFmpeg integration & real-world transcode test.** PARTIAL (decoder done):
    FFmpeg 7.1 builds and links against `libav2` via

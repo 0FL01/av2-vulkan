@@ -740,13 +740,18 @@ impl Presenter {
         });
         unsafe { self.owner.device().update_descriptor_sets(&writes, &[]) };
 
+        let area = frame.visible();
+        let start = |i: usize| {
+            let ss = if i > 0 { frame.chroma_format.subsampling() } else { (0, 0) };
+            frame.planes.get(i).map_or(0, |p| area.in_plane(ss, p.stride).0 as i32)
+        };
         let strides = |i: usize| frame.planes.get(i).map_or(0, |p| p.stride as i32);
         let pc = PushConstants {
             stride: [strides(0), strides(1), strides(2), 0],
-            offset: [0, 0, 0, 0],
+            offset: [start(0), start(1), start(2), 0],
             size_fmt: [
-                frame.width as i32,
-                frame.height as i32,
+                area.width as i32,
+                area.height as i32,
                 frame.bit_depth as i32,
                 layout_code(frame.chroma_format),
             ],
@@ -798,12 +803,17 @@ impl Presenter {
         unsafe { self.owner.device().update_descriptor_sets(&writes, &[]) };
 
         let (strides, offsets) = picture.plane_strides_and_offsets();
+        let area = picture.visible();
+        let start = |i: usize| {
+            let ss = if i > 0 { picture.chroma_format.subsampling() } else { (0, 0) };
+            offsets[i] + area.in_plane(ss, strides[i] as usize).0 as i32
+        };
         let pc = PushConstants {
             stride: [strides[0], strides[1], strides[2], 0],
-            offset: [offsets[0], offsets[1], offsets[2], 0],
+            offset: [start(0), start(1), start(2), 0],
             size_fmt: [
-                picture.width as i32,
-                picture.height as i32,
+                area.width as i32,
+                area.height as i32,
                 picture.bit_depth as i32,
                 layout_code(picture.chroma_format),
             ],

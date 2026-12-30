@@ -4,7 +4,7 @@
 //!
 //! With `AV2_DUMP_PLANES=<base>` the samples after each stage are appended to
 //! `<base>.<stage>`, always with two bytes.
-use av2_bitstream::{ChromaFormat, ObuIter, extract_obu_bytes};
+use av2_bitstream::{ChromaFormat, ObuIter, VisibleArea, extract_obu_bytes};
 use av2_decoder::{Decoder, Frame, Stage, write_raw};
 use std::{
     collections::HashMap,
@@ -79,12 +79,13 @@ fn write_y4m_header(
     frame: &Frame,
     fps_ratio: (u64, u64),
 ) -> std::io::Result<()> {
+    let area = frame.visible();
     let (sar_w, sar_h) = frame.sar.unwrap_or((1, 1));
     let cs = y4m_colorspace(frame.chroma_format, frame.bit_depth);
     writeln!(
         out,
         "YUV4MPEG2 W{} H{} F{}:{} Ip A{}:{} C{cs}",
-        frame.width, frame.height, fps_ratio.0, fps_ratio.1, sar_w, sar_h
+        area.width, area.height, fps_ratio.0, fps_ratio.1, sar_w, sar_h
     )
 }
 
@@ -141,8 +142,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let c = frame.color;
                 summary = Some(format!(
                     "{}x{}, {}-bit {:?}, color cp={} trc={} mc={} full={}, fps={}/{}",
-                    frame.width,
-                    frame.height,
+                    frame.visible().width,
+                    frame.visible().height,
                     frame.bit_depth,
                     frame.chroma_format,
                     c.color_primaries,
@@ -173,8 +174,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let frames = decoder.decode_with(&obu?, &mut |frame, stage, planes| {
             if dump.is_some() {
                 let size = (frame.header.width, frame.header.height);
+                let area = VisibleArea::new(size, [0; 4]);
                 let mut bytes = Vec::new();
-                write_raw(planes, size, [0; 4], frame.sequence.chroma_format, true, &mut bytes);
+                write_raw(planes, area, frame.sequence.chroma_format, true, &mut bytes);
                 dumps.push((extension(stage), bytes));
             }
         })?;
@@ -184,8 +186,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let frames = decoder.finish_with(&mut |frame, stage, planes| {
         if dump.is_some() {
             let size = (frame.header.width, frame.header.height);
+            let area = VisibleArea::new(size, [0; 4]);
             let mut bytes = Vec::new();
-            write_raw(planes, size, frame.sequence.chroma_format, true, &mut bytes);
+            write_raw(planes, area, frame.sequence.chroma_format, true, &mut bytes);
             dumps.push((extension(stage), bytes));
         }
     })?;

@@ -1,6 +1,6 @@
-//! Writes a deterministic structured YUV 4:2:0 test clip (moving gradient background,
+//! Writes a deterministic structured Y4M test clip with 4:2:0 chroma (moving gradient background,
 //! moving bright square, mild noise), for encoder benchmarks:
-//! `gen_clip <width> <height> <frames> <out.yuv>`.
+//! `gen_clip <width> <height> <frames> <out.y4m>`.
 use std::io::Write;
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -8,7 +8,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let (Some(w), Some(h), Some(n), Some(out)) =
         (args.first(), args.get(1), args.get(2), args.get(3))
     else {
-        return Err("usage: gen_clip <width> <height> <frames> <out.yuv>".into());
+        return Err("usage: gen_clip <width> <height> <frames> <out.y4m>".into());
     };
     let (w, h, n): (usize, usize, usize) = (w.parse()?, h.parse()?, n.parse()?);
     let mut raw = vec![0u8; w * h * 3 / 2 * n];
@@ -37,7 +37,13 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             raw[off + w * h + w * h / 4 + i] = (100 + (f * 5) % 30) as u8;
         }
     }
-    std::fs::File::create(out)?.write_all(&raw)?;
+    let mut file = std::io::BufWriter::new(std::fs::File::create(out)?);
+    writeln!(file, "YUV4MPEG2 W{w} H{h} F30:1 Ip A1:1 C420jpeg")?;
+    for frame in raw.chunks(w * h * 3 / 2) {
+        file.write_all(b"FRAME\n")?;
+        file.write_all(frame)?;
+    }
+    file.flush()?;
     eprintln!("wrote {out}: {w}x{h}x{n}");
     Ok(())
 }

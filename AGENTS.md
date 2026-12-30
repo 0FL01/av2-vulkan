@@ -16,22 +16,16 @@ bit-exactness with the AVM v1.0.0 reference decoder on the test streams. See
   is tested against. Binary `av2dec` (`.obu`/`.ivf`, `--y4m`, `-`, `--null`, `--info`)
   lives here.
 - `crates/av2-gpu` — Vulkan 1.3 compute device handling and stages, for decoding
-  (inverse transform, prediction, filters, grain) and for encoding (the forward
-  transform and quantization, `forward_transform.comp` / `ForwardPass`). Binary
+  (inverse transform, prediction, filters, grain) and for encoding (motion search,
+  `me.comp` / `MotionPass`, and the forward transform and quantization,
+  `forward_transform.comp` / `ForwardPass`). Binary
   `av2dec-gpu` lives here. Shaders in
   `crates/av2-gpu/shaders/*.comp` with checked-in compiled `*.spv` next to them.
-- `crates/av2-encoder` — encoder, key frames and simple inter frames. The bitstream crate's
-  tile parser runs off encoder-chosen symbols (`encode_tile`, `TileEncoder`, `Symbols`);
-  headers go through `header_writer`. The forward transform and quantization run on the
-  CPU, or on the GPU with `AV2_ENC_GPU=1` (`ForwardPass` in av2-gpu); both produce
-  identical streams. Key frames are searched superblock by superblock in raster order —
-  each block is predicted from the reconstruction of the blocks before it, exactly as the
-  decoder reconstructs, so the coded residuals match the decoder's prediction. Inter
-  motion estimation runs on several threads (`AV2_ENC_THREADS`, default: available
-  parallelism); the stream does not depend on the thread count. Verify output with both
-  `av2dec` and AVM's `avmdec`
-  (build AVM with `-DENABLE_EXAMPLES=1 -DAVM_TARGET_CPU=generic -DCONFIG_TENSORFLOW_LITE=0
-  -DCONFIG_ML_PART_SPLIT=0 -DCONFIG_DIP_EXT_PRUNING=0`).
+- `crates/av2-encoder` — encoder for key frames and inter frames with one reference, see
+  `docs/encoder.md`. It hands symbols to `TileSymbols` in the bitstream crate, whose tile
+  parser finds their contexts; headers go through `header_writer`. The tests compare its
+  reconstruction with that of the decoder. Also verify streams with AVM's `avmdec`. Write
+  encoder code from the specification and measurements, not from AVM's source.
 - `crates/av2-ffi` — C API for the decoder (dav1d-style: `av2_default_settings` /
   `av2_decoder_open` / `av2_send_data` / `av2_send_data_with_pts` / `av2_get_picture` /
   `av2_picture_unref` / `av2_decoder_flush` / `av2_decoder_close`), built as
@@ -105,11 +99,7 @@ If you add a new shader, also add its name to the `SHADERS` array in `build.rs`.
 ## Environment variables
 
 - `AV2_GPU=<text>` — pick the device whose name contains `<text>`.
-- `AV2_ENC_GPU=1` — run the encoder's forward transform and motion estimation on the GPU.
-- `AV2_ENC_THREADS=<n>` — threads the encoder's RDO runs on (default: available
-  parallelism; the encoded stream does not depend on it).
-- `AV2_INTER_SPLIT=0` — disable the inter partition search; `=32` stops at 32x32 leaves
-  (default: square leaves down to 16x16).
+- `AV2_ENC_GPU=1` — `av2enc` searches motion vectors on the GPU; the stream is the same.
 - `AV2_VALIDATION=1` — enable the Khronos validation layer (any value except `0` enables it).
 - `AV2_WAIT=0|1` — force how prediction workgroups wait for neighbouring blocks
   (default: wait-in-one-dispatch on AMD/NVIDIA/Intel/CPU devices, else one dispatch per

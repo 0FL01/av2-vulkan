@@ -12,7 +12,7 @@ use crate::{
 };
 use av2_bitstream::{
     BlockDeriver, ChromaFormat, CodedFrame, ColorInfo, FrameMotion, MotionDeriver, REFS_PER_FRAME,
-    TimingInfo, UnrefinedMotion, derive_copies,
+    TimingInfo, UnrefinedMotion, VisibleArea, derive_copies,
 };
 use av2_decoder::{
     Stage,
@@ -82,6 +82,10 @@ pub struct Picture {
 }
 
 impl Picture {
+    pub fn visible(&self) -> VisibleArea {
+        VisibleArea::new((self.width, self.height), self.cropping)
+    }
+
     /// A picture of the same format with other samples.
     pub(crate) fn with_samples(&self, samples: Buffer<u16>, ready: Point) -> Self {
         let Self { context, layouts, .. } = self;

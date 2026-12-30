@@ -19,6 +19,10 @@ pub struct Quantizers {
     rounding: f32,
 }
 
+/// Coefficients of the specification have 8 times the size of orthonormal ones, and quantizers
+/// 8 times that of coefficients.
+const STEP_SCALE: f32 = 64.0;
+
 /// Levels are rounded up if the rest is at least one minus this. Residuals of inter prediction
 /// have more small coefficients that are not worth their bits.
 const INTRA_ROUNDING: f32 = 0.35;
@@ -29,12 +33,15 @@ impl Quantizers {
         let quant = &header.quant;
         let q = |delta: i32| quant.quantizer(quant.base_q_idx, delta) as u32;
         let steps = std::array::from_fn(|i| [q(quant.dc_delta[i]), q(quant.ac_delta[i])]);
-        // Coefficients of the specification have 8 times the size of orthonormal ones, and
-        // steps 8 times that of coefficients.
-        let step = steps[0][1] as f32 / 64.0;
+        let step = steps[0][1] as f32 / STEP_SCALE;
         let rounding = if header.inter.is_some() { INTER_ROUNDING } else { INTRA_ROUNDING };
         let bit_depth = if quant.max_q > 255 { 10 } else { 8 };
         Self { steps, lambda: 0.12 * step * step, max: 1 << (7 + bit_depth), rounding }
+    }
+
+    /// The distance between AC levels of luma, relative to samples with 8 bits
+    pub fn step(&self) -> f32 {
+        self.steps[0][1] as f32 / STEP_SCALE / (self.max >> 15) as f32
     }
 
     fn shift(size: TxSize) -> u32 {

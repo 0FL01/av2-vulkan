@@ -56,6 +56,9 @@ fn check(size: (usize, usize), bit_depth: u8, pictures: &[Picture], key_interval
             let encoded = encoder.encode(picture).unwrap();
             let is_key = i == 0 || key_interval > 0 && i % key_interval as usize == 0;
             assert_eq!(encoded.is_key, is_key);
+            let area = encoded.picture.visible();
+            assert_eq!((area.x, area.y), (0, 0));
+            assert_eq!((area.width as usize, area.height as usize), size);
             let mut count = 0;
             for obu in ObuIter::new(&encoded.data) {
                 let inspect = &mut |_: &_, stage: Stage, planes: &[Plane]| {

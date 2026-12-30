@@ -212,6 +212,33 @@ pub struct SequenceHeader {
     pub film_grain_params_present: bool,
 }
 
+/// The part of a frame to show, in luma samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisibleArea {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl VisibleArea {
+    /// `cropping` is what [`FrameHeader::cropping`](crate::FrameHeader::cropping) returns.
+    pub fn new((width, height): (u32, u32), [left, right, top, bottom]: [u32; 4]) -> Self {
+        // More than everything could be removed.
+        let (x, y) = (left.min(width), top.min(height));
+        let (right, bottom) = (width.saturating_sub(right), height.saturating_sub(bottom));
+        Self { x, y, width: right.saturating_sub(x), height: bottom.saturating_sub(y) }
+    }
+
+    /// The first sample of each row in a plane with this subsampling, relative to the plane, and
+    /// the number of columns and rows.
+    pub fn in_plane(&self, (ss_x, ss_y): (u32, u32), stride: usize) -> (usize, [usize; 2]) {
+        let size = |size: u32, shift: u32| ((size + shift) >> shift) as usize;
+        let start = (self.y >> ss_y) as usize * stride + (self.x >> ss_x) as usize;
+        (start, [size(self.width, ss_x), size(self.height, ss_y)])
+    }
+}
+
 impl SequenceHeader {
     /// The embedded layers that a layer depends on, directly or not, and the layer
     /// itself: one row of MLayerPresenceMap.

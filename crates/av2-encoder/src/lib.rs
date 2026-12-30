@@ -16,7 +16,8 @@ mod recon;
 mod transform;
 
 use av2_bitstream::{
-    ChromaFormat, FrameHeader, ObuIter, ObuType, SequenceHeader, write_obu, write_tiles,
+    CdefParams, CdefStrength, ChromaFormat, FrameHeader, ObuIter, ObuType, SequenceHeader,
+    write_obu, write_tiles,
 };
 use av2_decoder::{Decoder, Frame};
 use av2_dsp::plane::Plane;
@@ -104,6 +105,18 @@ pub struct Settings {
 /// Key frames get a finer quantizer if other frames follow, because these copy from them.
 const KEY_FRAME_BOOST: i32 = 18;
 
+/// One strength of the constrained directional enhancement filter for the whole frame, if the
+/// distance between levels is large enough. Chosen by measurements with film.
+fn cdef(step: f32) -> Option<CdefParams> {
+    let strength = |scale: f32| (step * scale).round().min(15.0) as u8;
+    let (y_pri, uv_pri) = (strength(0.1), strength(0.05));
+    (y_pri > 0).then(|| CdefParams {
+        damping: 4,
+        on_skip_txfm: true,
+        strengths: vec![CdefStrength { y_pri, y_sec: 0, uv_pri, uv_sec: 0 }],
+    })
+}
+
 /// Encodes pictures of the same size.
 pub struct Encoder {
     sequence: Arc<SequenceHeader>,
@@ -176,6 +189,7 @@ impl Encoder {
             FrameHeader::simple_inter_frame(seq, settings.q_index, order_hint)?
         };
         header.deblock = [true; 4];
+        header.cdef = cdef(recon::Quantizers::new(&header).step());
         // Only the DCT for intra blocks
         header.reduced_tx_set = 2;
         Ok(header)

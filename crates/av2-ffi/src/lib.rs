@@ -565,14 +565,17 @@ fn fill_picture(decoded: &DecodedPic, meta: PacketMeta) -> Result<Av2Picture, St
     let (width, height, coded_width, coded_height, bpc, format, order_hint, color, timing, sar) =
         match decoded {
             DecodedPic::Cpu(frame) => {
+                let area = frame.visible();
                 for (i, plane) in frame.planes.iter().enumerate() {
-                    data[i] = plane.data.as_ptr() as *mut c_void;
+                    let ss = if i > 0 { frame.chroma_format.subsampling() } else { (0, 0) };
+                    let (start, _) = area.in_plane(ss, plane.stride);
+                    data[i] = plane.data[start..].as_ptr() as *mut c_void;
                     stride[i] = plane.stride as isize;
                 }
                 let luma = frame.planes.first();
                 (
-                    frame.width as c_int,
-                    frame.height as c_int,
+                    area.width as c_int,
+                    area.height as c_int,
                     luma.map_or(0, |p| p.width as c_int),
                     luma.map_or(0, |p| p.height as c_int),
                     frame.bit_depth as c_int,
@@ -586,14 +589,17 @@ fn fill_picture(decoded: &DecodedPic, meta: PacketMeta) -> Result<Av2Picture, St
             #[cfg(feature = "gpu")]
             DecodedPic::Gpu { copy, order_hint, color, timing, sar } => {
                 let planes = copy.planes().map_err(|e| e.to_string())?;
+                let area = copy.visible();
                 for (i, plane) in planes.iter().enumerate() {
-                    data[i] = plane.data.as_ptr() as *mut c_void;
+                    let ss = if i > 0 { copy.chroma_format.subsampling() } else { (0, 0) };
+                    let (start, _) = area.in_plane(ss, plane.stride / 2);
+                    data[i] = plane.data[2 * start..].as_ptr() as *mut c_void;
                     stride[i] = (plane.stride / 2) as isize;
                 }
                 let luma = planes.first();
                 (
-                    copy.width as c_int,
-                    copy.height as c_int,
+                    area.width as c_int,
+                    area.height as c_int,
                     luma.map_or(0, |p| p.width as c_int),
                     luma.map_or(0, |p| p.height as c_int),
                     copy.bit_depth as c_int,

@@ -2,7 +2,7 @@
 
 An AV2 video codec in Rust, with reconstruction in Vulkan compute shaders.
 It targets the [AV2 v1.0.0 specification](https://av2.aomedia.org/). The decoder
-comes first. The encoder will reuse its reconstruction stages.
+came first. The encoder uses its parser and its reconstruction.
 
 **Status: early work. It decodes key frames and inter frames, on the CPU or with all
 sample work on the GPU. There is a C library, a demo player (`av2play`) and a VLC module
@@ -15,9 +15,7 @@ patch; speed is still to be worked on.**
 | Prediction, transforms and in-loop filters on the CPU | done, bit-exact with the reference decoder |
 | Prediction, transforms and in-loop filters on the GPU | done, bit-exact with the CPU decoder |
 | Film grain | bit-exact with AVM, on the CPU and the GPU |
-| Encoder | key frames with mode/partition/transform RDO, inter frames with motion
-  estimation; every stream decodes bit-exact under both `av2dec` and AVM's `avmdec`
-  (see docs/encoder.md) |
+| Encoder | key frames and inter frames with one reference, 8 and 10 bit, any size; mostly on the CPU so far (see docs/encoder.md) |
 
 "Bit-exact" means that every sample matches AVM v1.0.0 on the test streams.
 These cover 8 and 10 bit, 4:0:0 to 4:4:4, lossless, screen content, tiles,
@@ -91,19 +89,16 @@ To time the decoding of a stream, encode a large clip and run the benchmark:
 `bench_decode` checks every frame against the CPU decoder before it times; `thr` with
 the same argument gives the throughput alone in a few seconds.
 
-To encode a raw YUV 4:2:0 file (first frame key, the rest inter with motion
-estimation; sizes must be multiples of 64):
+To encode a Y4M file with 4:2:0 chroma, here 10 frames with a quantizer index of 120:
 
-    cargo run --release --bin av2enc -- input.yuv 1920 1024 out.obu 10 100
+    cargo run --release --bin av2enc -- input.y4m out.obu 120 10
 
 Verify the output decodes identically everywhere:
 
     cargo run --release --bin av2dec -- out.obu out.yuv
     avmdec --rawvideo -o out-avm.yuv out.obu   # AVM v1.0.0, see docs/encoder.md
 
-`AV2_ENC_GPU=1` runs the forward transform and motion estimation on the GPU,
-`AV2_ENC_THREADS=<n>` sets the inter ME threads, and `AV2_MV_PRECISION=5` opts into
-quarter-pel motion vectors (default is half-pel). Details and benchmarks:
+`AV2_ENC_GPU=1` searches motion vectors on the GPU. How it works and how good it is:
 docs/encoder.md.
 
 ## Library API and player
@@ -152,24 +147,6 @@ Reproduce with `cargo run --release -p av2-gpu --example thr -- clip.obu`, which
 takes seconds. `bench_decode` measures the same speed after checking every frame
 against the CPU decoder (see "Build and test" above for making clips).
 
-Encode speed of `av2enc`, median of 3 interleaved runs on the same machine, synthetic
-clips from `cargo run --release -p av2-encoder --example gen_clip`; every stream is
-bit-identical under `av2dec` and AVM's `avmdec` (full table in docs/encoder.md):
-
-| Clip | qp | Size | PSNR (luma) | CPU | GPU |
-| --- | --- | --- | --- | --- | --- |
-| 512x512, 1 key frame | 60 | 37.7 KB | 21.6 dB | 0.68 s | 0.86 s |
-| 512x512, 1 key frame | 100 | 6.2 KB | 24.1 dB | 0.60 s | — |
-| 512x512, 10 frames | 60 | 45.5 KB | 25.7 dB | 2.2 s | — |
-| 512x512, 10 frames | 100 | 12.6 KB | 28.2 dB | 2.2 s | 2.0 s |
-| 1920x1024, 3 frames | 100 | 44.7 KB | 23.6 dB | 6.5 s | 6.9 s |
-| 256x256, 10 frames | 100 | 5.1 KB | 26.0 dB | 0.64 s | 0.75 s |
-
-AVM's `avmenc` (full RDO, lossless signaling) is much stronger per bit on noise-like
-content — 59-73 B at ~26-27 dB on the 256x256 textured frame where we spend kilobytes —
-but its `--qp` scale is not comparable and it is far slower at fine settings; see
-docs/encoder.md.
-
 ## FAQ
 
 **How much of the AV2 v1.0.0 standard is implemented?**
@@ -198,8 +175,7 @@ Not yet:
 - User-defined quantizer matrices (rejected; `avmenc` cannot produce them, so
   no test covers them).
 - The MSDO OBU type.
-- Encoder RDO strength: `av2enc` is a deliberately simple RDO with key + inter frames,
-  not AVM-level full RDO; see docs/encoder.md.
+- Many tools in the encoder, see docs/encoder.md.
 - Speed: still being optimized, with dav2d as the mark to beat.
 
 **How is correctness verified?**
@@ -235,7 +211,9 @@ streams yet; the synthetic test streams live in `crates/av2-decoder/tests/data`.
 
 ## License
 
-BSD 2-Clause, see `LICENSE`, except for the third-party material below.
+BSD 2-Clause, see `LICENSE`, except for the third-party material below and the modules for
+other programs: `contrib/ffmpeg-av2` and `contrib/vlc-av2` are modeled on the dav1d wrappers of
+FFmpeg and VLC, and are under the LGPL, version 2.1 or later, like these.
 
 ## Third-party material
 

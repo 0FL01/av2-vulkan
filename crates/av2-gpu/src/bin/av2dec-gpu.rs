@@ -92,6 +92,7 @@ fn write_host_picture(
     ivf_fps: Option<(u64, u64)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let copy = &pending.copy;
+    let area = copy.visible();
     let fps_ratio =
         ivf_fps.or_else(|| pending.timing.and_then(|t| t.fps_ratio())).unwrap_or((25, 1));
     if y4m {
@@ -101,7 +102,7 @@ fn write_host_picture(
             writeln!(
                 out,
                 "YUV4MPEG2 W{} H{} F{}:{} Ip A{}:{} C{cs}",
-                copy.width, copy.height, fps_ratio.0, fps_ratio.1, sar_w, sar_h
+                area.width, area.height, fps_ratio.0, fps_ratio.1, sar_w, sar_h
             )?;
             *wrote_header = true;
         }
@@ -111,11 +112,10 @@ fn write_host_picture(
     let planes = copy.planes()?;
     for (i, plane) in planes.iter().enumerate() {
         let (ss_x, ss_y) = if i > 0 { copy.chroma_format.subsampling() } else { (0, 0) };
-        let w = ((copy.width + ss_x) >> ss_x) as usize * bpp;
-        let h = ((copy.height + ss_y) >> ss_y) as usize;
+        let (start, [w, h]) = area.in_plane((ss_x, ss_y), plane.stride / bpp);
         for y in 0..h {
-            let start = y * plane.stride;
-            out.write_all(&plane.data[start..start + w])?;
+            let row = &plane.data[start * bpp + y * plane.stride..];
+            out.write_all(&row[..w * bpp])?;
         }
     }
     Ok(())
@@ -161,8 +161,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let c = pending.color;
             summary = Some(format!(
                 "{}x{}, {}-bit {:?}, color cp={} trc={} mc={} full={}, fps={}/{}",
-                pending.copy.width,
-                pending.copy.height,
+                pending.copy.visible().width,
+                pending.copy.visible().height,
                 pending.copy.bit_depth,
                 pending.copy.chroma_format,
                 c.color_primaries,
