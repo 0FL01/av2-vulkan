@@ -776,8 +776,7 @@ impl Slot {
     /// Waits also for the submission of rows of the references and for motion vectors of
     /// earlier frames, so other threads must submit these frames in the meantime, unless they
     /// are complete. The slot must not have a pending frame.
-    #[allow(clippy::too_many_arguments)]
-    pub fn start<'a>(
+    pub fn start(
         &mut self,
         frame: PreparedFrame,
         reference: impl Fn(usize) -> Option<Arc<Picture>>,
@@ -785,10 +784,9 @@ impl Slot {
         last: Stage,
         saver: &Savers,
         trace: &Option<Arc<Trace>>,
-        motion: (&'a Arc<CodedFrame>, &MotionDeriver<'a>, Duration),
     ) -> Result<DecodedFrame> {
         let coded = frame.frame.clone();
-        let decoded = self.try_start(frame, reference, announce, last, saver, trace, motion);
+        let decoded = self.try_start(frame, reference, announce, last, saver, trace);
         if decoded.is_err() {
             coded.abandon_motion();
             // The device and saver threads can already work on a part of the frame.
@@ -800,8 +798,7 @@ impl Slot {
         decoded
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn try_start<'a>(
+    fn try_start(
         &mut self,
         prepared: PreparedFrame,
         reference: impl Fn(usize) -> Option<Arc<Picture>>,
@@ -809,7 +806,6 @@ impl Slot {
         last: Stage,
         saver: &Savers,
         trace: &Option<Arc<Trace>>,
-        (coded, deriver, pre_wait): (&'a Arc<CodedFrame>, &MotionDeriver<'a>, Duration),
     ) -> Result<DecodedFrame> {
         let start = Instant::now();
         let PreparedFrame {
@@ -886,7 +882,7 @@ impl Slot {
         // references. A third thread uploads the input that does not need motion vectors.
         let (sender, tasks) = channel();
         let saved = pending.saved.clone();
-        times.wait += pre_wait;
+        let deriver = MotionDeriver::new(&frame);
         let slices = deriver.motion().slice_count();
         let threads = if header.inter.is_some() {
             crate::env_usize("AV2_MOTION_THREADS", MOTION_THREADS).min(slices)
@@ -895,13 +891,13 @@ impl Slot {
         };
         let submitter = Submitter {
             context,
-            frame: coded,
+            frame: &frame,
             bands,
             layouts: &layouts,
             transforms: &transforms,
             last,
             shared,
-            deriver,
+            deriver: &deriver,
             refined,
             saved: &saved,
             saves,
@@ -928,8 +924,8 @@ impl Slot {
         let motion_ready = OnceLock::<bool>::new();
         let mut workers: Vec<_> = (0..threads)
             .map(|_| MotionWorker {
-                frame: coded,
-                deriver,
+                frame: &frame,
+                deriver: &deriver,
                 submissions,
                 tasks: sender.clone(),
                 helpers: helpers.clone(),
@@ -939,13 +935,13 @@ impl Slot {
             .collect();
         drop((sender, helpers));
         let (first, mut own) = channel();
-        let _ = first.send(BlockDeriver::new(deriver));
+        let _ = first.send(BlockDeriver::new(&deriver));
         for slice in 0..slices {
             let (next, after) = channel();
             let turn = SliceTurn { slice, own: std::mem::replace(&mut own, after), next };
             workers[slice % threads].slices.push(turn);
         }
-        let ready = &motion_ready;
+        let (ready, deriver) = (&motion_ready, &deriver);
         context.team.scope(|scope| {
             let _ready_guard = MotionReadyGuard(&motion_ready);
             let (own_frame, own_layouts) = (&*frame, &*layouts);
@@ -978,6 +974,7 @@ impl Slot {
                 Ok::<_, Error>(UploadedPasses { transform, predict, filters })
             })?;
             let submitter = scope.spawn(move || submitter.run(tasks, uploads))?;
+            let deriver = &deriver;
             for (i, slices) in helped.into_iter().enumerate() {
                 scope.spawn(move || {
                     for slice in slices {
@@ -1317,7 +1314,7 @@ impl FramePass {
         last: Stage,
     ) -> Result<DecodedFrame> {
         let context = self.slots[self.next].context.clone();
-        let mut prepared = PreparedFrame::new(&context, frame.clone(), Submissions::Frame);
+        let mut frame = PreparedFrame::new(&context, frame.clone(), Submissions::Frame);
         let start = Instant::now();
         let index = self.next;
         self.next = (index + 1) % self.slots.len();
@@ -1325,19 +1322,10 @@ impl FramePass {
         if let Some(times) = slot.finish()? {
             self.times = times;
         }
-        prepared.times.wait += start.elapsed();
-        prepared.upload(&mut slot.transform)?;
+        frame.times.wait += start.elapsed();
+        frame.upload(&mut slot.transform)?;
         let reference = |i: usize| Some(refs.get(i)?.as_ref()?.picture.clone());
-        let deriver = MotionDeriver::new(frame);
-        slot.start(
-            prepared,
-            reference,
-            |_| (),
-            last,
-            &self.savers,
-            &None,
-            (frame, &deriver, Duration::ZERO),
-        )
+        slot.start(frame, reference, |_| (), last, &self.savers, &None)
     }
 
     /// Waits until all frames are complete.

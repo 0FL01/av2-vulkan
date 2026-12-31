@@ -7,10 +7,7 @@ use crate::{
     trace::Trace,
     transform::TransformPass,
 };
-use av2_bitstream::{
-    CodedFrame, DEFAULT_MAX_FRAME_PIXELS, FrameTask, MotionDeriver, Obu, ObuHeader, ObuType,
-    StreamParser,
-};
+use av2_bitstream::{DEFAULT_MAX_FRAME_PIXELS, FrameTask, Obu, ObuHeader, ObuType, StreamParser};
 use av2_decoder::{FrameStore, PacketMeta, ParsedPart, Shown, Stage};
 use std::{
     collections::VecDeque,
@@ -268,16 +265,7 @@ impl Workshop {
         let frame = task.run()?;
         let symbols = Instant::now();
         let order = frame.header.order_hint;
-        let coded: Arc<CodedFrame> = frame.into();
-        let frame = PreparedFrame::new(&self.context, coded.clone(), Submissions::Split);
-        // Pre-project slice 0 before acquiring an upload pass or GPU slot so frames
-        // waiting on earlier frames' motion do not hold GPU slots idle.
-        let deriver = MotionDeriver::new(&coded);
-        let pre_wait = if coded.header.inter.is_some() && deriver.motion().slice_count() > 0 {
-            coded.project_motion(&deriver, 0)
-        } else {
-            Duration::ZERO
-        };
+        let frame = PreparedFrame::new(&self.context, frame.into(), Submissions::Split);
         let mut transform = LineGuard { line: &self.uploads, item: Some(upload_turn.take()) };
         frame.upload(&mut transform)?;
         let prepared = Instant::now();
@@ -294,15 +282,7 @@ impl Workshop {
         };
         let last = Stage::Restoration;
         let decoded = match &finished {
-            Ok(_) => slot.start(
-                frame,
-                reference,
-                announce,
-                last,
-                saver,
-                &self.trace,
-                (&coded, &deriver, pre_wait),
-            ),
+            Ok(_) => slot.start(frame, reference, announce, last, saver, &self.trace),
             Err(_) => Err(Error::Stopped),
         };
         {

@@ -139,9 +139,6 @@ impl MotionField {
         saved: impl Fn(usize) -> Option<SavedRows<'s>>,
     ) {
         let Some(own) = self.slices.get(slice) else { return };
-        if own.get().is_some() {
-            return;
-        }
         let Layout { unit_log2, rows, cols, .. } = trajectories.layout;
         let slice_rows = SLICE_ROWS8.min(rows - slice * SLICE_ROWS8);
         let mut slice_mvs = vec![FieldMv::NOTHING; slice_rows * cols];
