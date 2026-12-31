@@ -136,9 +136,17 @@ const WEIGHT_BOOST: f32 = 13.0;
 /// How many levels of a group are filtered, and with how many pictures before and after
 const FILTERED_LEVELS: usize = 2;
 const FILTER_RANGE: usize = 4;
+/// A key frame has only pictures after it.
+const KEY_FILTER_RANGE: usize = 8;
+
+/// Up to this quantizer index with 8 bits, vectors have 1/8 sample, and 1/4 above it.
+const MAX_PRECISE_Q: i32 = 130;
+
+/// mv_precision of vectors with 1/4 sample. One more is for 1/8.
+const QUARTER_SAMPLE: u8 = 5;
 
 /// Added to the quantizer index of chroma, which would lose more than luma otherwise.
-const CHROMA_DELTA_Q: i32 = -8;
+const CHROMA_DELTA_Q: i32 = -4;
 
 /// A picture of a group in the order of coding
 struct Step {
@@ -255,6 +263,7 @@ impl Encoder {
         sequence.enable_tip_hole_fill = settings.group > 1;
         sequence.max_drl_bits = 1;
         sequence.enabled_motion_modes |= 1 << motion_mode::DELTAWARP;
+        sequence.enable_six_param_warp_delta = true;
         sequence.df_par_bits = 3;
         sequence.num_ref_frames = SLOTS as u8;
         sequence.monotonic_output_order = settings.group == 1;
@@ -333,8 +342,8 @@ impl Encoder {
             let first = key.is_some().then_some((0, 0));
             for (picture, level) in levels.chain(first) {
                 if level < FILTERED_LEVELS {
-                    let filtered =
-                        denoise::filter(&sources, picture, FILTER_RANGE, bit_depth, step)?;
+                    let range = if picture == 0 { KEY_FILTER_RANGE } else { FILTER_RANGE };
+                    let filtered = denoise::filter(&sources, picture, range, bit_depth, step)?;
                     clean[picture] = Some(filtered);
                 }
             }
@@ -383,6 +392,9 @@ impl Encoder {
         if let Some(inter) = &mut header.inter {
             inter.motion_modes = seq.enabled_motion_modes;
             inter.allow_warpmv_mode = true;
+            let extra = 24 * (i32::from(seq.bit_depth) - 8);
+            let is_precise = task.q_index - extra <= MAX_PRECISE_Q;
+            inter.mv_precision = QUARTER_SAMPLE + u8::from(is_precise);
         }
         // The parser finds the references.
         let parsed = |data: &[u8]| {
@@ -461,15 +473,17 @@ impl Encoder {
         let header = Arc::new(header);
         let base = header.quant.base_q_idx;
         let quant = recon::Quantizers::new(&header, base, recon::LAMBDA);
-        let inter = match &header.inter {
+        let lambda = quant.lambda.sqrt();
+        let tip_reference;
+        let mut inter = match &header.inter {
             Some(inter) => {
-                let lambda = quant.lambda.sqrt();
+                let step = if inter.mv_precision > QUARTER_SAMPLE { 1 } else { 2 };
                 let mut sources = Vec::new();
                 for (&slot, distance) in inter.ref_frame_idx.iter().zip(inter.frame_distance) {
                     let slot = self.slots[usize::from(slot)].as_ref();
                     let slot = slot.ok_or(Error::Unsupported("a missing reference"))?;
                     let pass = self.motion_pass.as_mut();
-                    let search = Search::new(&slot.reference, &source[0], lambda, pass)?;
+                    let search = Search::new(&slot.reference, &source[0], lambda, step, pass)?;
                     sources.push(analysis::Source {
                         search,
                         planes: &slot.picture.planes,
@@ -484,11 +498,15 @@ impl Encoder {
                 let candidates = MotionCandidates::new(&seq, &header, refs, saved);
                 let closest = inter.closest.map(|reference| reference.unwrap_or(0).into());
                 let has_tip = inter.tip.mode == TipFrameMode::AsReference;
-                Some(analysis::Inter { sources, candidates, closest, has_tip })
+                Some(analysis::Inter { sources, candidates, closest, has_tip, tip: None, step })
             }
             None => None,
         };
 
+        if let Some(inter) = inter.as_mut().filter(|inter| inter.has_tip) {
+            tip_reference = Reference::new(&inter.interpolated(&source[0], bit_depth), bit_depth);
+            inter.tip = Some(Search::new(&tip_reference, &source[0], lambda, inter.step, None)?);
+        }
         let analysis = analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref());
         let (trees, planes) = analysis.frame();
         let size = (source[0].width, source[0].height);

@@ -1,5 +1,6 @@
 //! Motion vectors: the reference frame between its samples, and the search in it. All vectors
-//! are rows and columns in units of 1/8 sample, and multiples of [`STEP`].
+//! are rows and columns in units of 1/8 sample.
+use crate::transform::satd;
 use crate::{Error, SUPERBLOCK};
 use av2_bitstream::ref_frame::TIP;
 use av2_bitstream::{Motion, WarpParams};
@@ -8,6 +9,7 @@ use av2_dsp::plane::Plane;
 use av2_gpu::{MeBlock, MotionPass, RADIUS};
 use rayon::prelude::*;
 use std::cmp::Ordering;
+use std::sync::OnceLock;
 
 pub type Mv = [i32; 2];
 
@@ -34,9 +36,11 @@ impl Vectors {
 }
 
 /// The ways to code vectors, and those that take few bits instead of them. `find` returns the
-/// candidates for references. Each choice has what it takes in bits.
+/// candidates for references. Each choice has what it takes in bits. New vectors are multiples of
+/// `step`.
 pub fn options(
     wanted: &Vectors,
+    step: i32,
     find: impl Fn([i8; 2]) -> Vec<[Mv; 2]>,
 ) -> Vec<(Motion, Vectors, f32)> {
     let refs = wanted.refs;
@@ -51,10 +55,10 @@ pub fn options(
         }
         for list in (0..2).filter(|&list| is_new[list]) {
             let difference =
-                [0, 1].map(|c| (wanted.mvs[list][c] - predicted[list][c]) / STEP * STEP);
+                [0, 1].map(|c| (wanted.mvs[list][c] - predicted[list][c]) / step * step);
             motion.differences[list] = Some(difference);
             vectors.mvs[list] = [0, 1].map(|c| predicted[list][c] + difference[c]);
-            bits += NEW_BITS + self::bits(difference) - NEAR_BITS[0];
+            bits += NEW_BITS + self::bits(difference, step) - NEAR_BITS[0];
         }
         match options.iter_mut().find(|(_, known, _)| *known == vectors) {
             Some(known) if known.2 <= bits => {}
@@ -90,14 +94,18 @@ pub fn options(
     options
 }
 
+/// The positions next to one: those that share a side with it come first.
+const AROUND: [[i32; 2]; 8] =
+    [[0, -1], [0, 1], [-1, 0], [1, 0], [-1, -1], [-1, 1], [1, -1], [1, 1]];
+
 /// How many bits it takes to take over a warp
 pub const WARP_BITS: [f32; 4] = [3.5, 4.5, 5.5, 6.0];
 
 /// How many bits it takes to say that a block has a new warp and a new vector
 pub const NEW_WARP_BITS: f32 = 3.5;
 
-/// Vectors are in units of 1/4 sample.
-pub const STEP: i32 = 2;
+/// How many positions of a vector are between two samples
+const PHASES: usize = 8;
 /// Blocks can start this far outside of the picture.
 const MARGIN: i32 = 8;
 /// How many samples around the picture are stored
@@ -133,11 +141,20 @@ fn sad(a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, (w, h): (usize, u
     .sum()
 }
 
+/// The filter for a fraction in units of 1/8
+fn filter(phase: usize) -> [i32; 8] {
+    SUBPEL_FILTERS[0][16 / PHASES * phase].map(i32::from)
+}
+
 /// A luma plane at all positions that motion vectors can have.
 pub struct Reference {
     size: (usize, usize),
-    /// By the fraction of the row and of the column in units of 1/4
-    phases: Vec<Extended>,
+    /// The largest sample
+    max: i32,
+    /// The rows between the samples of each, before the columns are filtered
+    rows: Vec<Vec<i16>>,
+    /// By the fraction of the row and of the column in units of 1/8, as far as they were needed
+    phases: Vec<OnceLock<Extended>>,
 }
 
 impl Reference {
@@ -145,9 +162,7 @@ impl Reference {
     /// four rows and columns all have the same filters.
     pub fn new(plane: &Plane, bit_depth: u32) -> Self {
         let size @ (width, height) = (plane.width, plane.height);
-        let max = (1 << bit_depth) - 1;
-        let filter = |phase: usize| SUBPEL_FILTERS[0][4 * phase].map(i32::from);
-        let rows: Vec<Vec<i16>> = (0..4)
+        let rows: Vec<Vec<i16>> = (0..PHASES)
             .into_par_iter()
             .map(|phase| {
                 let taps = filter(phase);
@@ -167,39 +182,43 @@ impl Reference {
                 rows
             })
             .collect();
-        let phases = (0..16)
-            .into_par_iter()
-            .map(|phase| {
-                let (taps, rows) = (filter(phase / 4), &rows[phase % 4]);
-                let mut result = Extended::new(size);
-                let stride = result.stride;
-                let row =
-                    |y: i32| &rows[y.clamp(0, height as i32 - 1) as usize * stride..][..stride];
-                let mut sums = vec![0i32; stride];
-                for (y, out) in result.data.chunks_exact_mut(stride).enumerate() {
-                    sums.fill(1 << 10);
-                    for (t, tap) in taps.iter().enumerate().filter(|(_, tap)| **tap != 0) {
-                        let source = row(y as i32 - BORDER as i32 + t as i32 - 3);
-                        for (sum, value) in sums.iter_mut().zip(source) {
-                            *sum += tap * i32::from(*value);
-                        }
-                    }
-                    for (out, sum) in out.iter_mut().zip(&sums) {
-                        *out = (sum >> 11).clamp(0, max) as u16;
-                    }
+        let phases = (0..PHASES * PHASES).map(|_| OnceLock::new()).collect();
+        Self { size, max: (1 << bit_depth) - 1, rows, phases }
+    }
+
+    fn interpolate(&self, phase: usize) -> Extended {
+        let (taps, rows) = (filter(phase / PHASES), &self.rows[phase % PHASES]);
+        let mut result = Extended::new(self.size);
+        let stride = result.stride;
+        let last = self.size.1 as i32 - 1;
+        let row = |y: i32| &rows[y.clamp(0, last) as usize * stride..][..stride];
+        let mut sums = vec![0i32; stride];
+        for (y, out) in result.data.chunks_exact_mut(stride).enumerate() {
+            sums.fill(1 << 10);
+            for (t, tap) in taps.iter().enumerate().filter(|(_, tap)| **tap != 0) {
+                let source = row(y as i32 - BORDER as i32 + t as i32 - 3);
+                for (sum, value) in sums.iter_mut().zip(source) {
+                    *sum += tap * i32::from(*value);
                 }
-                result
-            })
-            .collect();
-        Self { size, phases }
+            }
+            for (out, sum) in out.iter_mut().zip(&sums) {
+                *out = (sum >> 11).clamp(0, self.max) as u16;
+            }
+        }
+        result
     }
 
     /// The prediction of a luma block that starts at (`x`, `y`), and its stride.
     pub fn block(&self, (x, y): (usize, usize), mv: Mv) -> (&[u16], usize) {
-        let phase = |v: i32| (v & 7) / STEP;
-        let plane = &self.phases[(4 * phase(mv[0]) + phase(mv[1])) as usize];
+        let phase = (PHASES as i32 * (mv[0] & 7) + (mv[1] & 7)) as usize;
+        let plane = self.phases[phase].get_or_init(|| self.interpolate(phase));
         let start = plane.index(x as i32 + (mv[1] >> 3), y as i32 + (mv[0] >> 3));
         (&plane.data[start..], plane.stride)
+    }
+
+    /// The samples themselves
+    fn whole(&self) -> &Extended {
+        self.phases[0].get_or_init(|| self.interpolate(0))
     }
 
     /// The nearest vector that does not leave the stored samples.
@@ -275,9 +294,9 @@ impl ReferenceBits {
     }
 }
 
-/// About how many bits a difference of motion vectors takes.
-pub fn bits(difference: Mv) -> f32 {
-    match difference.map(|v| (v / STEP).abs()).iter().sum::<i32>() {
+/// About how many bits a difference of motion vectors takes, if all are multiples of `step`.
+pub fn bits(difference: Mv, step: i32) -> f32 {
+    match difference.map(|v| (v / step).abs()).iter().sum::<i32>() {
         0 => 1.0,
         sum => 4.0 + 2.5 * (sum as f32).log2(),
     }
@@ -292,6 +311,8 @@ pub struct Search<'a> {
     columns: usize,
     /// How many absolute differences a bit is worth
     lambda: f32,
+    /// The vectors that it finds are multiples of this.
+    step: i32,
 }
 
 impl<'a> Search<'a> {
@@ -300,6 +321,7 @@ impl<'a> Search<'a> {
         reference: &'a Reference,
         source: &'a Plane,
         lambda: f32,
+        step: i32,
         pass: Option<&mut MotionPass>,
     ) -> Result<Self, Error> {
         let (columns, rows) = (source.width / SUPERBLOCK, source.height / SUPERBLOCK);
@@ -314,9 +336,9 @@ impl<'a> Search<'a> {
                 })
                 .collect(),
         };
-        let far = far(&reference.phases[0], source);
+        let far = far(reference.whole(), source);
         let starts = near.into_iter().zip(far).map(|(near, far)| [near, far]).collect();
-        Ok(Self { reference, source, starts, columns, lambda })
+        Ok(Self { reference, source, starts, columns, lambda, step })
     }
 
     /// The vectors to begin with in a superblock
@@ -333,7 +355,7 @@ impl<'a> Search<'a> {
             let (reference, stride) = self.reference.block(at, mv);
             let difference = [mv[0] - predicted[0], mv[1] - predicted[1]];
             sad(source, self.source.stride, reference, stride, size) as f32
-                + self.lambda * bits(difference)
+                + self.lambda * bits(difference, self.step)
         };
         let mut best = (f32::INFINITY, [0; 2]);
         let consider = |best: &mut (f32, Mv), mv: Mv| {
@@ -368,6 +390,58 @@ impl<'a> Search<'a> {
                 }
             }
         }
+        self.refined(at, size, starts, best.1)
+    }
+
+    /// Finds the best vector near `best` and `starts`, with the cost of transformed differences.
+    fn refined(
+        &self,
+        at: (usize, usize),
+        size: (usize, usize),
+        starts: &[Mv],
+        best: Mv,
+    ) -> (f32, Mv) {
+        let source = &self.source.data[at.1 * self.source.stride + at.0..];
+        let mut residual = vec![0.0; size.0 * size.1];
+        let mut cost = |mv: Mv| {
+            let (reference, stride) = self.reference.block(at, mv);
+            let rows = source.chunks(self.source.stride).zip(reference.chunks(stride));
+            for (out, (a, b)) in residual.chunks_mut(size.0).zip(rows) {
+                for (out, (a, b)) in out.iter_mut().zip(a.iter().zip(b)) {
+                    *out = f32::from(*a) - f32::from(*b);
+                }
+            }
+            let difference = [0, 1].map(|c| mv[c] - starts[0][c]);
+            satd(&residual, size.0) + self.lambda * bits(difference, self.step)
+        };
+        let mut known: Vec<Mv> = Vec::new();
+        let mut best = (f32::INFINITY, best);
+        let mut consider = |best: &mut (f32, Mv), mv: Mv| {
+            let mv = self.reference.limited(at, size, mv);
+            if known.contains(&mv) {
+                return false;
+            }
+            known.push(mv);
+            let cost = cost(mv);
+            let is_better = cost < best.0;
+            if is_better {
+                *best = (cost, mv);
+            }
+            is_better
+        };
+        for start in [best.1].into_iter().chain(starts.iter().copied()) {
+            consider(&mut best, start);
+        }
+        for step in [4, 2, 1].into_iter().filter(|&step| step >= self.step) {
+            for _ in 0..2 {
+                let [row, col] = best.1;
+                let around = AROUND.map(|[y, x]| [row + y * step, col + x * step]);
+                let found = around.map(|mv| consider(&mut best, mv));
+                if found == [false; 8] {
+                    break;
+                }
+            }
+        }
         best
     }
 }
@@ -398,17 +472,16 @@ impl Search<'_> {
             let row = |(a, b): (&[i32], &[u16])| {
                 a.iter().zip(b).map(|(a, &b)| (a - i32::from(b)).unsigned_abs()).sum::<u32>()
             };
-            let bits = |candidate: &Mv| bits([0, 1].map(|c| mv[c] - candidate[c]));
+            let bits = |candidate: &Mv| bits([0, 1].map(|c| mv[c] - candidate[c]), self.step);
             let bits = candidates.iter().map(bits).fold(f32::INFINITY, f32::min);
             0.5 * rows.map(row).sum::<u32>() as f32 + self.lambda * bits
         };
         let mut best = (cost(start), start);
-        for step in [8, 4, 2] {
+        for step in [8, 4, 2, 1].into_iter().filter(|&step| step >= self.step) {
             for _ in 0..2 {
                 let [row, col] = best.1;
                 let before = best.0;
-                for [y, x] in [[0, -1], [0, 1], [-1, 0], [1, 0], [-1, -1], [-1, 1], [1, -1], [1, 1]]
-                {
+                for [y, x] in AROUND {
                     let mv = [row + y * step, col + x * step];
                     let mv = self.reference.limited(at, (w, h), mv);
                     let cost = cost(mv);
@@ -449,7 +522,7 @@ fn near_on_device(
     reference: &Reference,
     source: &Plane,
 ) -> Result<Vec<Mv>, Error> {
-    let samples = &reference.phases[0];
+    let samples = reference.whole();
     let planes = [&source.data[..], &samples.data[..]].concat();
     let mut blocks = Vec::new();
     for by in (0..source.height).step_by(SUPERBLOCK) {
@@ -536,8 +609,8 @@ mod tests {
         let plane = noise(128, 64);
         let reference = Reference::new(&plane, 8);
         for (at, mv) in [((0, 0), [0, 0]), ((64, 32), [-30, 14]), ((112, 48), [70, 190])] {
-            for fraction in 0..16 {
-                let mv = [mv[0] + fraction / 4 * 2, mv[1] + fraction % 4 * 2];
+            for fraction in 0..64 {
+                let mv = [mv[0] + fraction / 8, mv[1] + fraction % 8];
                 let position = Position::new(at, mv.map(|v| 2 * v), [1 << 14; 2]);
                 let bounds = Bounds::of(&plane);
                 let expected =
@@ -564,7 +637,7 @@ mod tests {
             }
         }
         let reference = Reference::new(&moved, 8);
-        let search = Search::new(&reference, &source, 1.0, None).unwrap();
+        let search = Search::new(&reference, &source, 1.0, 2, None).unwrap();
         let starts = search.starts((64, 64));
         assert_eq!(search.block((64, 64), (32, 32), &starts).1, [-24 * 8, 40 * 8]);
     }

@@ -72,9 +72,17 @@ pub enum WarpChoice {
     /// It takes over the candidate with this index, with its translation (WARPMV). The motion
     /// vector does not count.
     Inherited(u8),
-    /// Its vector is new (WARP_NEWMV). What is added to the zoom and the rotation of the
-    /// first candidate, in units of 1/64
-    Difference([i32; 2]),
+    /// Its vector is new (WARP_NEWMV), and so are other parameters.
+    Difference(WarpDelta),
+}
+
+/// What is added to the parameters of a warp, in units of 1/64
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WarpDelta {
+    /// To the zoom and the rotation of the first candidate. The model has no more than these.
+    Similar([i32; 2]),
+    /// To the second candidate: how much x and y change with x and y, in the order xx, xy, yx, yy
+    Affine([i32; 4]),
 }
 
 impl TileSymbols {
@@ -219,10 +227,13 @@ impl TileSymbols {
             }
             if let Some(WarpChoice::Difference(delta)) = warp {
                 self.push(0);
-                self.unary(0, 3);
+                self.unary(matches!(delta, WarpDelta::Affine(_)).into(), 3);
                 self.unary(candidates[0], header.max_drl_bits.into());
                 self.mv_differences(new(), header.mv_precision);
-                return self.warp_difference(delta);
+                return match delta {
+                    WarpDelta::Similar(delta) => self.warp_difference(&delta),
+                    WarpDelta::Affine(delta) => self.warp_difference(&delta),
+                };
             }
             if let Some(WarpChoice::Inherited(index)) = warp {
                 self.push(1);
@@ -242,11 +253,11 @@ impl TileSymbols {
         self.mv_differences(new(), header.mv_precision);
     }
 
-    /// The counterpart of read_warp_delta() without six parameters
-    fn warp_difference(&mut self, delta: [i32; 2]) {
+    /// The counterpart of read_warp_delta()
+    fn warp_difference(&mut self, delta: &[i32]) {
         let is_precise = delta.iter().any(|v| v % 2 != 0);
         self.push(is_precise.into());
-        for value in delta {
+        for &value in delta {
             let size = value.unsigned_abs() as usize >> usize::from(!is_precise);
             self.push(size.min(7));
             if is_precise && size >= 7 {

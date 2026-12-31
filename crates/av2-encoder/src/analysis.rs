@@ -301,6 +301,8 @@ struct Known {
     /// The best vector for each reference, with its cost
     searches: HashMap<Area, Vec<(f32, Mv)>>,
     pairs: HashMap<(Area, [i8; 2]), Vectors>,
+    /// The best vector in the interpolation
+    tips: HashMap<Area, Mv>,
     trials: HashMap<(Area, Vectors), Trial>,
 }
 
@@ -410,6 +412,10 @@ pub struct Inter<'a> {
     pub closest: [usize; 2],
     /// Whether blocks can use it
     pub has_tip: bool,
+    /// The search in the interpolation of the whole frame, once there is one
+    pub tip: Option<Search<'a>>,
+    /// New vectors are multiples of this, in units of 1/8 sample.
+    pub step: i32,
 }
 
 impl Inter<'_> {
@@ -476,6 +482,21 @@ impl Inter<'_> {
         result
     }
 
+    /// The interpolation of a luma plane with the size of `like`
+    pub fn interpolated(&self, like: &Plane, bit_depth: u32) -> Plane {
+        let mut plane = Plane::new(like.width, like.height);
+        for y in (0..like.height).step_by(SUPERBLOCK) {
+            for x in (0..like.width).step_by(SUPERBLOCK) {
+                let area = ((x, y), (SUPERBLOCK, SUPERBLOCK));
+                let samples = self.interpolation(0, bit_depth, area, [0; 2]);
+                for (row, samples) in samples.chunks(SUPERBLOCK).enumerate() {
+                    plane.block_mut(x, y + row)[..SUPERBLOCK].copy_from_slice(samples);
+                }
+            }
+        }
+        plane
+    }
+
     /// The samples of a block with a warp
     fn warped(
         &self,
@@ -512,7 +533,7 @@ impl Inter<'_> {
         if let Some(params) = vectors.warp {
             return self.warped(plane, bit_depth, (at, size), first, params);
         }
-        if plane == 0 && second < 0 && vectors.mvs[0].iter().all(|v| v % motion::STEP == 0) {
+        if plane == 0 && second < 0 {
             let reference = self.sources[first as usize].search.reference;
             let (samples, stride) = reference.block(at, vectors.mvs[0]);
             return samples
@@ -886,11 +907,12 @@ impl<'a> Analysis<'a> {
         let has_both = (1..count).any(|reference| is_past(reference) != is_past(0));
         let reference_bits = ReferenceBits::new(around, count, has_both, inter.has_tip);
         let find = |refs: [i8; 2]| candidates.find((at.1 / 4, at.0 / 4), size, refs);
-        let Known { searches, pairs, trials, .. } = known;
+        let Known { searches, pairs, tips, trials, .. } = known;
+        let coarse = |mv: Mv| mv.map(|v| v / inter.step * inter.step);
         let near: Vec<[Mv; 2]> = (0..count as i8)
             .map(|reference| {
                 let found = find([reference, -1]);
-                [0, 1].map(|i| found[i][0].map(|v| v / motion::STEP * motion::STEP))
+                [0, 1].map(|i| coarse(found[i][0]))
             })
             .collect();
         let searches = searches.entry((at, size)).or_insert_with(|| {
@@ -907,7 +929,7 @@ impl<'a> Analysis<'a> {
 
         let mut best: Option<Block> = None;
         let mut consider = |wanted: Vectors, base: f32, limit: usize| {
-            let mut options = motion::options(&wanted, find);
+            let mut options = motion::options(&wanted, inter.step, find);
             options.sort_by(|a, b| a.2.total_cmp(&b.2));
             let is_wanted = |vectors: &Vectors| *vectors == wanted;
             for (i, (motion, vectors, bits)) in options.into_iter().enumerate() {
@@ -927,9 +949,12 @@ impl<'a> Analysis<'a> {
             let base = reference_bits.single(reference);
             consider(Vectors::single(reference, searches[reference].1), base, OPTIONS);
         }
-        if inter.has_tip {
-            let wanted = find([TIP, -1]).into_iter().next().map_or([0; 2], |found| found[0]);
-            let wanted = Vectors { refs: [TIP, -1], mvs: [wanted, [0; 2]], warp: None };
+        if let Some(search) = &inter.tip {
+            let mv = *tips.entry((at, size)).or_insert_with(|| {
+                let near = find([TIP, -1]).into_iter().take(2).map(|found| coarse(found[0]));
+                search.block(at, dims, &near.chain(search.starts(at)).collect::<Vec<_>>()).1
+            });
+            let wanted = Vectors { refs: [TIP, -1], mvs: [mv, [0; 2]], warp: None };
             consider(wanted, reference_bits.tip(), OPTIONS);
         }
         // The best one with the best one from the other side in time
@@ -956,7 +981,7 @@ impl<'a> Analysis<'a> {
             let warps = candidates.warps((at.1 / 4, at.0 / 4), size, reference as i8);
             let target = warp::Target {
                 inter,
-                source: &self.source[0],
+                source: self.source,
                 bit_depth: self.bit_depth,
                 at,
                 size,
@@ -964,7 +989,7 @@ impl<'a> Analysis<'a> {
                 lambda,
             };
             let refs = [reference as i8, -1];
-            if let Some(fitted) = target.fit(&warps[0].1, &find(refs), searches[reference].1) {
+            for fitted in target.fit(&warps, &find(refs), searches[reference].1) {
                 let vectors = fitted.vectors;
                 let trial = self.with_vectors(inter, at, size, &vectors);
                 let bits = base + motion::NEW_WARP_BITS + fitted.bits;

@@ -1,8 +1,8 @@
-//! Fits affine models to blocks: zoom, rotation and translation.
+//! Fits affine models to blocks: movement, zoom, rotation and shear.
 use crate::analysis::Inter;
 use crate::motion::{self, Mv, Vectors};
 use crate::transform::satd;
-use av2_bitstream::{BlockSize, WarpParams, warp_with};
+use av2_bitstream::{BlockSize, DEFAULT_WARP_PARAMS, WarpDelta, WarpParams, warp_with};
 use av2_dsp::plane::Plane;
 
 /// The differences of the parameters are at most this many units.
@@ -16,10 +16,10 @@ const ONE: f32 = 65536.0;
 /// How often the model is improved
 const ROUNDS: usize = 3;
 
-/// A block of the luma plane
+/// A block
 pub struct Target<'a> {
     pub inter: &'a Inter<'a>,
-    pub source: &'a Plane,
+    pub source: &'a [Plane; 3],
     pub bit_depth: u32,
     pub at: (usize, usize),
     pub size: BlockSize,
@@ -30,8 +30,8 @@ pub struct Target<'a> {
 
 /// A way to code a model
 pub struct Fitted {
-    /// What is added to the zoom and the rotation of the first candidate
-    pub delta: [i32; 2],
+    /// What is added to the parameters of a candidate
+    pub delta: WarpDelta,
     /// Which candidate vector is used, what is added to it, and the result
     pub candidate: usize,
     pub difference: Mv,
@@ -40,38 +40,72 @@ pub struct Fitted {
 }
 
 /// About how many bits the differences of the parameters take
-fn delta_bits(delta: [i32; 2]) -> f32 {
+fn delta_bits(delta: &[i32]) -> f32 {
     let bits = |v: i32| if v == 0 { 1.0 } else { 2.5 + 1.5 * (v.abs() as f32).log2() };
-    1.0 + delta.into_iter().map(bits).sum::<f32>()
+    1.0 + delta.iter().map(|&v| bits(v)).sum::<f32>()
 }
 
 impl Target<'_> {
-    /// Finds a model that predicts the block better than its movement by `mv`. `base` is the first
-    /// candidate for the model, and `near` are those for the vector.
-    pub fn fit(&self, base: &WarpParams, near: &[[Mv; 2]], mv: Mv) -> Option<Fitted> {
+    /// Finds a model that predicts the block better than its movement by `mv`. `bases` are the
+    /// candidates for the model, and `near` are those for the vector.
+    pub fn fit(&self, bases: &[(Mv, WarpParams)], near: &[[Mv; 2]], mv: Mv) -> Vec<Fitted> {
+        let samples = |mv: Mv| mv.map(|v| v as f32 / 8.0);
+        // From the movement alone, and from the first warp of a neighbor
+        let mut starts = vec![([0.0; 4], samples(mv))];
+        let warp = bases.iter().find(|(_, params)| params[2..] != DEFAULT_WARP_PARAMS[2..]);
+        starts.extend(warp.map(|(mv, params)| (deviation(params), samples(*mv))));
+        let better = |a: Option<(f32, Fitted)>, b: Option<(f32, Fitted)>| {
+            a.into_iter().chain(b).min_by(|a, b| a.0.total_cmp(&b.0))
+        };
+        let mut similar = None;
+        for (model, moved) in starts {
+            similar = better(similar, self.improve(&bases[0].1, near, model, moved, false));
+        }
+        let mut found = Vec::new();
+        if let (Some(&(_, base)), Some((_, fitted))) = (bases.get(1), &similar)
+            && let Some(params) = fitted.vectors.warp
+        {
+            let fitted = Some((fitted.vectors.mvs[0], params));
+            let mut affine = None;
+            for (mv, params) in fitted.into_iter().chain(warp.copied()) {
+                let model = deviation(&params);
+                affine = better(affine, self.improve(&base, near, model, samples(mv), true));
+            }
+            found.extend(affine.map(|(_, fitted)| fitted));
+        }
+        found.extend(similar.map(|(_, fitted)| fitted));
+        found
+    }
+
+    fn improve(
+        &self,
+        base: &WarpParams,
+        near: &[[Mv; 2]],
+        mut model: [f32; 4],
+        mut moved: [f32; 2],
+        is_affine: bool,
+    ) -> Option<(f32, Fitted)> {
         let (w, h) = (self.size.width(), self.size.height());
-        let base_of = [(base[2] as f32 - ONE) / ONE, base[3] as f32 / ONE];
-        let center = [(w as f32 - 1.0) / 2.0, (h as f32 - 1.0) / 2.0];
-        let mut model = [0.0, 0.0];
-        let mut moved = mv.map(|v| v as f32 / 8.0);
+        let base_of = deviation(base);
         let mut best: Option<(f32, Fitted)> = None;
         for round in 0..=ROUNDS {
-            let delta = [0, 1].map(|i| {
+            let units: [i32; 4] = [0, 1, 2, 3].map(|i| {
                 ((model[i] - base_of[i]) * UNITS).round().clamp(-MAX_DELTA, MAX_DELTA) as i32
             });
-            let (candidate, difference, bits) = nearest(near, moved)?;
+            let (delta, delta_bits) = if is_affine {
+                (WarpDelta::Affine(units), delta_bits(&units) + 1.0)
+            } else {
+                (WarpDelta::Similar([units[0], units[1]]), delta_bits(&units[..2]))
+            };
+            let (candidate, difference, bits) = nearest(near, moved, self.inter.step)?;
             let mv = [0, 1].map(|c| near[candidate][0][c] + difference[c]);
             let params = warp_with(base, Some(delta), self.at, self.size, mv);
             let refs = [self.reference as i8, -1];
             let vectors = Vectors { refs, mvs: [mv, [0; 2]], warp: Some(params) };
-            let predicted = self.inter.prediction(0, self.bit_depth, (self.at, (w, h)), &vectors);
-            let mut residual = Vec::with_capacity(w * h);
-            for (y, row) in predicted.chunks(w).enumerate() {
-                let source = &self.source.row(self.at.1 + y)[self.at.0..][..w];
-                residual.extend(source.iter().zip(row).map(|(&a, &b)| f32::from(a) - f32::from(b)));
-            }
-            let bits = bits + delta_bits(delta);
-            let cost = satd(&residual, w) + self.lambda * bits;
+            let parts: Vec<Part> = (0..3).map(|plane| self.part(plane, &vectors)).collect();
+            let bits = bits + delta_bits;
+            let errors = parts.iter().map(|part| satd(&part.residual, part.width));
+            let cost = errors.sum::<f32>() + self.lambda * bits;
             let is_better = best.as_ref().is_none_or(|(known, _)| cost < *known);
             if is_better {
                 best = Some((cost, Fitted { delta, candidate, difference, vectors, bits }));
@@ -82,73 +116,126 @@ impl Target<'_> {
                 break;
             }
             // Go on from what can be coded.
-            model = [0, 1].map(|i| base_of[i] + delta[i] as f32 / UNITS);
+            model = deviation(&params);
             moved = mv.map(|v| v as f32 / 8.0);
-            let [zoom, rotation, x, y] = improvement(&predicted, &residual, w, center)?;
-            model = [model[0] + zoom, model[1] + rotation];
-            moved = [moved[0] + y, moved[1] + x];
+            let change = if is_affine {
+                let [x, y, change @ ..] = improvement(&parts, (w, h), |g, d| {
+                    [g[0], g[1], g[0] * d[0], g[0] * d[1], g[1] * d[0], g[1] * d[1]]
+                })?;
+                moved = [moved[0] + y, moved[1] + x];
+                change
+            } else {
+                let [x, y, zoom, turn] = improvement(&parts, (w, h), |g, d| {
+                    [g[0], g[1], g[0] * d[0] + g[1] * d[1], g[0] * d[1] - g[1] * d[0]]
+                })?;
+                moved = [moved[0] + y, moved[1] + x];
+                [zoom, turn, -turn, zoom]
+            };
+            model = std::array::from_fn(|i| model[i] + change[i]);
         }
-        best.map(|(_, fitted)| fitted)
+        best
+    }
+
+    fn part(&self, plane: usize, vectors: &Vectors) -> Part {
+        let ss = usize::from(plane > 0);
+        let (at, w, h) =
+            ((self.at.0 >> ss, self.at.1 >> ss), self.size.width() >> ss, self.size.height() >> ss);
+        let predicted = self.inter.prediction(plane, self.bit_depth, (at, (w, h)), vectors);
+        let mut residual = Vec::with_capacity(w * h);
+        for (y, row) in predicted.chunks(w).enumerate() {
+            let source = &self.source[plane].row(at.1 + y)[at.0..][..w];
+            residual.extend(source.iter().zip(row).map(|(&a, &b)| f32::from(a) - f32::from(b)));
+        }
+        Part { predicted, residual, width: w, scale: (1 << ss) as f32 }
     }
 }
 
+/// One plane of a block
+struct Part {
+    predicted: Vec<u16>,
+    residual: Vec<f32>,
+    width: usize,
+    /// How many luma samples are between two
+    scale: f32,
+}
+
+/// How a warp differs from a movement: xx, xy, yx and yy
+fn deviation(params: &WarpParams) -> [f32; 4] {
+    let one = [ONE, 0.0, 0.0, ONE];
+    std::array::from_fn(|i| (params[i + 2] as f32 - one[i]) / ONE)
+}
+
 /// The candidate from which a vector in samples takes the fewest bits, with the difference
-fn nearest(near: &[[Mv; 2]], moved: [f32; 2]) -> Option<(usize, Mv, f32)> {
-    let step = motion::STEP as f32;
+fn nearest(near: &[[Mv; 2]], moved: [f32; 2], step: i32) -> Option<(usize, Mv, f32)> {
     let ways = near.iter().enumerate().map(|(i, [near, _])| {
-        let difference = [0, 1]
-            .map(|c| ((moved[c] * 8.0 - near[c] as f32) / step).round() as i32 * motion::STEP);
-        (i, difference, motion::NEAR_BITS[i] + motion::bits(difference))
+        let difference =
+            [0, 1].map(|c| ((moved[c] * 8.0 - near[c] as f32) / step as f32).round() as i32 * step);
+        (i, difference, motion::NEAR_BITS[i] + motion::bits(difference, step))
     });
     ways.min_by(|a, b| a.2.total_cmp(&b.2))
 }
 
-/// The change of zoom, rotation and translation (x and y) that would remove most of the
-/// residual, if the samples were a plane around each position
-fn improvement(
-    predicted: &[u16],
-    residual: &[f32],
-    w: usize,
-    center: [f32; 2],
-) -> Option<[f32; 4]> {
-    let h = predicted.len() / w;
-    let mut matrix = [[0.0f32; 5]; 4];
-    let value = |x: usize, y: usize| f32::from(predicted[y * w + x]);
-    for y in 0..h {
-        let (up, down) = (y.saturating_sub(1), (y + 1).min(h - 1));
-        for x in 0..w {
-            let (left, right) = (x.saturating_sub(1), (x + 1).min(w - 1));
-            let gx = (value(right, y) - value(left, y)) / (right - left) as f32;
-            let gy = (value(x, down) - value(x, up)) / (down - up) as f32;
-            let (dx, dy) = (x as f32 - center[0], y as f32 - center[1]);
-            let terms = [gx * dx + gy * dy, gx * dy - gy * dx, gx, gy];
-            let difference = residual[y * w + x];
-            for (row, a) in matrix.iter_mut().zip(terms) {
-                for (sum, b) in row.iter_mut().zip(terms) {
-                    *sum += a * b;
+/// The change of the parameters that would remove most of the residual, if the samples were a
+/// plane around each position. `terms` has how much each parameter changes a sample with a
+/// gradient and a distance from the center. The first two are the movement.
+fn improvement<const N: usize>(
+    parts: &[Part],
+    (w, h): (usize, usize),
+    terms: impl Fn([f32; 2], [f32; 2]) -> [f32; N],
+) -> Option<[f32; N]> {
+    let center = [w as f32 / 2.0, h as f32 / 2.0];
+    let mut matrix = [[0.0f32; N]; N];
+    let mut right_side = [0.0f32; N];
+    for Part { predicted, residual, width, scale } in parts {
+        let (w, h) = (*width, predicted.len() / width);
+        let value = |x: usize, y: usize| f32::from(predicted[y * w + x]);
+        let mut sums = [0.0f32; N];
+        let mut sum_of_differences = 0.0f32;
+        for y in 0..h {
+            let (up, down) = (y.saturating_sub(1), (y + 1).min(h - 1));
+            for x in 0..w {
+                let (left, right) = (x.saturating_sub(1), (x + 1).min(w - 1));
+                let gx = (value(right, y) - value(left, y)) / ((right - left) as f32 * scale);
+                let gy = (value(x, down) - value(x, up)) / ((down - up) as f32 * scale);
+                let from = |v: usize, center: f32| (v as f32 + 0.5) * scale - center;
+                let terms = terms([gx, gy], [from(x, center[0]), from(y, center[1])]);
+                let difference = residual[y * w + x];
+                sums.iter_mut().zip(terms).for_each(|(sum, term)| *sum += term);
+                sum_of_differences += difference;
+                for ((row, sum), a) in matrix.iter_mut().zip(&mut right_side).zip(terms) {
+                    for (sum, b) in row.iter_mut().zip(terms) {
+                        *sum += a * b;
+                    }
+                    *sum += a * difference;
                 }
-                row[4] += a * difference;
             }
+        }
+        // The best difference of brightness is no part of the model.
+        let count = (w * h) as f32;
+        for ((row, sum), a) in matrix.iter_mut().zip(&mut right_side).zip(sums) {
+            for (sum, b) in row.iter_mut().zip(sums) {
+                *sum -= a * b / count;
+            }
+            *sum -= a * sum_of_differences / count;
         }
     }
     // A little of the diagonal keeps flat blocks from large changes.
     let area = (w * h) as f32;
     let radius = (center[0] * center[0] + center[1] * center[1]) / 3.0 + 1.0;
     for (i, row) in matrix.iter_mut().enumerate() {
-        row[i] = row[i] * 1.001 + area * if i < 2 { radius } else { 1.0 };
+        row[i] = row[i] * 1.001 + area * if i < 2 { 1.0 } else { radius };
     }
-    for i in 0..4 {
-        let pivot = matrix[i];
+    for i in 0..N {
+        let (pivot, value) = (matrix[i], right_side[i]);
         if pivot[i] <= 0.0 {
             return None;
         }
-        for (j, row) in matrix.iter_mut().enumerate() {
-            if j != i {
-                let factor = row[i] / pivot[i];
-                row.iter_mut().zip(pivot).for_each(|(v, p)| *v -= factor * p);
-            }
+        for j in (0..N).filter(|&j| j != i) {
+            let factor = matrix[j][i] / pivot[i];
+            matrix[j].iter_mut().zip(pivot).for_each(|(v, p)| *v -= factor * p);
+            right_side[j] -= factor * value;
         }
     }
-    let result = [0, 1, 2, 3].map(|i| matrix[i][4] / matrix[i][i]);
+    let result: [f32; N] = std::array::from_fn(|i| right_side[i] / matrix[i][i]);
     result.iter().all(|v| v.is_finite()).then_some(result)
 }

@@ -82,9 +82,11 @@ pub fn forward(size: TxSize, (row_kind, col): (Tx1d, Tx1d), residual: &[f32]) ->
 }
 
 /// The sum of the absolute coefficients of 4x4 Hadamard transforms, about in the scale of a sum
-/// of absolute orthonormal coefficients.
+/// of absolute orthonormal coefficients. The averages of the 4x4 parts are transformed again, so
+/// that a difference of brightness counts as little as in a large transform.
 pub fn satd(residual: &[f32], w: usize) -> f32 {
     let mut sum = 0.0;
+    let mut averages = Vec::with_capacity(residual.len() / 16);
     for rows in residual.chunks_exact(4 * w) {
         for x in (0..w).step_by(4) {
             let mut m = [[0.0f32; 4]; 4];
@@ -96,11 +98,31 @@ pub fn satd(residual: &[f32], w: usize) -> f32 {
             for x in 0..4 {
                 let (a, b) = (m[0][x] + m[1][x], m[0][x] - m[1][x]);
                 let (c, d) = (m[2][x] + m[3][x], m[2][x] - m[3][x]);
-                sum += (a + c).abs() + (b + d).abs() + (a - c).abs() + (b - d).abs();
+                match x {
+                    0 => averages.push((a + c) / 4.0),
+                    _ => sum += (a + c).abs(),
+                }
+                sum += (b + d).abs() + (a - c).abs() + (b - d).abs();
             }
         }
     }
-    sum / 4.0
+    let (w, h) = (w / 4, residual.len() / w / 4);
+    let of_averages = match (w, h) {
+        (4.., 4..) => satd(&averages, w),
+        (2.., 2..) => {
+            let mut sum = 0.0;
+            for rows in averages.chunks_exact(2 * w) {
+                for x in (0..w).step_by(2) {
+                    let (a, b, c, d) = (rows[x], rows[x + 1], rows[w + x], rows[w + x + 1]);
+                    sum += (a + b + c + d).abs() + (a - b + c - d).abs();
+                    sum += (a + b - c - d).abs() + (a - b - c + d).abs();
+                }
+            }
+            sum / 2.0
+        }
+        _ => averages.iter().map(|v| v.abs()).sum(),
+    };
+    sum / 4.0 + of_averages
 }
 
 #[cfg(test)]

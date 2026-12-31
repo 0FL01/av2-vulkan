@@ -11,7 +11,7 @@ use crate::ref_frame::NONE;
 use crate::tile_data::MV_PRECISION_EIGHTH_PEL;
 use crate::{
     Block, BlockSize, CodedFrame, DEFAULT_WARP_PARAMS, FrameHeader, InterHeader, ParsedFrame,
-    RefSlots, SequenceHeader, WarpParams,
+    RefSlots, SequenceHeader, WarpDelta, WarpParams,
 };
 use std::sync::{Arc, OnceLock};
 
@@ -43,21 +43,28 @@ pub struct Moved {
     pub warp: Option<WarpParams>,
 }
 
-/// The warp of a block that moves by `mv`, from the zoom, rotation and shear of `params`. `delta`,
-/// in units of 1/64, is added to the zoom and the rotation of a model that has no more than
-/// these. The position is in luma samples.
+/// The warp of a block that moves by `mv`, from the zoom, rotation and shear of `params`. `delta`
+/// is added to these. The position is in luma samples.
 pub fn warp_with(
     params: &WarpParams,
-    delta: Option<[i32; 2]>,
+    delta: Option<WarpDelta>,
     (x, y): (usize, usize),
     size: BlockSize,
     mv: Mv,
 ) -> WarpParams {
     let mut params = params.map(i64::from);
-    if let Some(delta) = delta {
-        params[2] += i64::from(delta[0]) << WARP_DELTA_BITS;
-        params[3] += i64::from(delta[1]) << WARP_DELTA_BITS;
-        (params[4], params[5]) = (-params[3], params[2]);
+    let mut add = |delta: &[i32]| {
+        for (param, delta) in params[2..].iter_mut().zip(delta) {
+            *param += i64::from(*delta) << WARP_DELTA_BITS;
+        }
+    };
+    match delta {
+        Some(WarpDelta::Similar(delta)) => {
+            add(&delta);
+            (params[4], params[5]) = (-params[3], params[2]);
+        }
+        Some(WarpDelta::Affine(delta)) => add(&delta),
+        None => {}
     }
     warp::with_translation(&params, Area { row: (y / 4) as i32, col: (x / 4) as i32, size }, mv)
 }

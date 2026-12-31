@@ -13,6 +13,9 @@ const BLOCK: usize = 16;
 /// that is estimated too low.
 const SHARE: f32 = 1.5;
 
+/// How many times the noise a difference has to exceed it to lower the weight to 1/e
+const TOLERANCE: f32 = 3.0;
+
 /// The share of the samples whose differences count as noise alone
 const QUIET: f32 = 0.4;
 
@@ -39,7 +42,7 @@ pub fn filter(
     others.sort_by_key(|other| other.abs_diff(index));
     for other in others {
         let reference = Reference::new(&pictures[other][0], bit_depth);
-        let search = Search::new(&reference, &source[0], 0.3 * step, None)?;
+        let search = Search::new(&reference, &source[0], 0.3 * step, 1, None)?;
         let vectors: Vec<Mv> = (0..blocks)
             .into_par_iter()
             .map(|i| {
@@ -68,7 +71,7 @@ pub fn filter(
             {
                 // Differences like those of noise do not matter.
                 let excess = (difference * scale - 1.0).max(0.0);
-                let weight = SHARE * (-excess).exp();
+                let weight = SHARE * (-excess / TOLERANCE).exp();
                 sum[0] += weight * value;
                 sum[1] += weight;
             }

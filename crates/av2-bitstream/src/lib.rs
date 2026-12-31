@@ -52,7 +52,7 @@ pub use symbol::Symbols;
 pub use tile::TileInfo;
 pub use tile_data::transform_types;
 pub use tile_writer::{
-    BlockPartition, LumaTransform, Motion, TileSymbols, WarpChoice, likely_y_modes,
+    BlockPartition, LumaTransform, Motion, TileSymbols, WarpChoice, WarpDelta, likely_y_modes,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

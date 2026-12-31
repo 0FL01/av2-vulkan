@@ -54,7 +54,7 @@ pub fn weights(
         let source = pictures[step.offset];
         let searches = near.iter().filter_map(|&i| Some((i, references[i].as_ref()?)));
         let searches = searches
-            .map(|(i, reference)| Ok((i, Search::new(reference, source, lambda, None)?)))
+            .map(|(i, reference)| Ok((i, Search::new(reference, source, lambda, 2, None)?)))
             .collect::<Result<Vec<_>, Error>>()?;
         let block =
             |i: usize| origin(source, &searches, (i % columns * BLOCK, i / columns * BLOCK), floor);

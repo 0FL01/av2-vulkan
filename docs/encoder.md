@@ -22,12 +22,19 @@ still run on the CPU.
    average: if errors count twice as much, its index is 13 lower. Doing the same for each
    superblock took 3 to 4% more data, so all blocks of a frame have the same quantizer.
    `denoise.rs` averages the key frame, the last and the middle picture of a group with
-   up to 8 pictures around them, along their motion. A frame that no other needs is replaced by
+   up to 8 pictures around or after them, along their motion. At high quality this saves about
+   10% of the data. A frame that no other needs is replaced by
    the interpolation of its neighbors (a TIP frame of about 5 bytes) if that costs less.
-1. `motion.rs` interpolates each reference at all quarter sample positions, and finds two
+1. `motion.rs` interpolates each reference between its samples, and finds two
    vectors for each superblock: the best of a dense search within 16 samples, and that of a
    wider search in pictures with a quarter of the width and height. With `AV2_ENC_GPU=1` the
-   dense search runs on the GPU (`MotionPass`); the stream is the same.
+   dense search runs on the GPU (`MotionPass`); the stream is the same. The interpolation of the
+   whole frame (TIP) is searched like another reference. Vectors have 1/8 sample up to a
+   quantizer index of 130, and 1/4 sample above it.
+   `warp.rs` fits warps to blocks: from the gradients of the prediction and what is left of the
+   source, it solves for the movement and either zoom and rotation, or four free parameters. It
+   starts from the vector and from the warp of a neighbor. A difference of brightness is left out
+   of the model, since it takes few bits as a coefficient.
 2. `analysis.rs` divides each superblock into blocks of 64x64 to 8x8 samples, by halves in
    both directions, and chooses intra modes, one motion vector, the average of two
    references, or the interpolation along the motion field (TIP). Costs are squared errors plus an estimate of the bits. All decisions use decoded
@@ -47,7 +54,7 @@ still run on the CPU.
 Used of AV2: all angles and smooth modes of intra prediction with edge filters and IBP, chroma
 from luma of all kinds, a quantizer of its own for chroma, CDFs from the last frame, up
 to 5 reference frames, compound prediction by averages, TIP frames and blocks, warps (those of
-neighbors, or with a new zoom and rotation), vectors of 1/4 sample with candidates from
+neighbors, or with two or four new parameters), vectors of 1/4 or 1/8 sample with candidates from
 the motion of the references, transforms with 4 to 64 samples (DCT
 and both directions of the ADST, with a secondary transform for intra blocks), deblocking, and CDEF
 with one strength per frame. The sequence turns all other tools off.
@@ -72,8 +79,8 @@ With `--cpu-used=5` AVM itself needs about 1% less luma data than with 9, and wi
 less for luma and 14% less for chroma.
 
 With pictures ahead of time AVM is still better: with `--lag-in-frames=19` against groups of 16,
-25 frames of the parts b, c and d of the film take 8%, 10% and 1% more luma data, and on average 12%
-less chroma data than AVM with `--cpu-used=9`. Single key frames (5 pictures of the film) take 4% more for luma and 22% less for
+25 frames of the parts b and c of the film take 6% and 5% more luma data, part d 2% less, and
+all of them on average 2% less chroma data than AVM with `--cpu-used=9`. Single key frames (5 pictures of the film) take 4% more for luma and 22% less for
 chroma.
 
 Earlier versions of this encoder had a wrong scale of the forward transform, which limited
