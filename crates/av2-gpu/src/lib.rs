@@ -18,6 +18,7 @@ mod me;
 mod plan;
 mod predict;
 mod program;
+pub mod stages;
 mod team;
 mod trace;
 mod transform;

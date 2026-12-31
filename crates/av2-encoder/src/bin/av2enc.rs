@@ -1,13 +1,15 @@
 //! Encodes a Y4M file with 4:2:0 chroma:
 //! `av2enc <input.y4m> <output.obu> <base_q_idx> [frames] [key frame interval] [group]`.
 //! Without an interval, or with 0, only the first frame is a key frame. A group is how many
-//! pictures are coded together, 1 if it is missing. `AV2_ENC_GPU=1` searches motion
+//! pictures are coded together, 1 if it is missing. Several files with commas between them, and as
+//! many outputs, are encoded at the same time. `AV2_ENC_GPU=1` searches motion
 //! vectors on the GPU; the output is the same.
 use av2_dsp::plane::Plane;
 use av2_encoder::{Encoder, Picture, Settings};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Instant;
 
 #[global_allocator]
 static ALLOCATOR: av2_gpu::BlockCache = av2_gpu::BlockCache::new();
@@ -63,34 +65,28 @@ fn read_picture(
     Ok(Some(Picture { width, height, planes }))
 }
 
-fn main() -> Result<(), Error> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let [input, output, q_index, rest @ ..] = &args[..] else {
-        return Err(
-            "usage: av2enc <input.y4m> <output.obu> <base_q_idx> [frames] [key interval] [group]"
-                .into(),
-        );
-    };
-    let limit = rest.first().map_or(Ok(usize::MAX), |frames| frames.parse())?;
-    let mut input = BufReader::new(File::open(input)?);
+/// Encodes one file. Returns the number of pictures and bytes.
+fn encode(
+    input: &str,
+    output: &str,
+    settings: Settings,
+    limit: usize,
+    device: Option<&Arc<av2_gpu::Context>>,
+) -> Result<(usize, usize), Error> {
+    let mut input = BufReader::with_capacity(1 << 20, File::open(input)?);
     let mut output = BufWriter::new(File::create(output)?);
     let format @ (width, height, bit_depth) = read_header(&mut input)?;
-    let key_interval = rest.get(1).map_or(Ok(0), |interval| interval.parse())?;
-    let group = rest.get(2).map_or(Ok(1), |group| group.parse())?;
-    let settings = Settings { q_index: q_index.parse()?, key_interval, group };
     let mut encoder = Encoder::new((width, height), bit_depth, settings)?;
-    if std::env::var_os("AV2_ENC_GPU").is_some_and(|v| v != "0") {
-        encoder.use_device(&av2_gpu::Context::new()?)?;
+    if let Some(device) = device {
+        encoder.use_device(device)?;
     }
-    let (mut count, mut bytes, mut time) = (0, 0, Duration::ZERO);
+    let (mut count, mut bytes) = (0, 0);
     loop {
         let picture = if count < limit { read_picture(&mut input, format)? } else { None };
-        let start = Instant::now();
         let encoded = match &picture {
             Some(picture) => encoder.push(picture)?,
             None => encoder.finish()?,
         };
-        time += start.elapsed();
         for encoded in encoded {
             output.write_all(&encoded.data)?;
             bytes += encoded.data.len();
@@ -101,7 +97,55 @@ fn main() -> Result<(), Error> {
         count += 1;
     }
     output.flush()?;
+    Ok((count, bytes))
+}
+
+fn main() -> Result<(), Error> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [inputs, outputs, q_index, rest @ ..] = &args[..] else {
+        return Err(
+            "usage: av2enc <input.y4m> <output.obu> <base_q_idx> [frames] [key interval] [group]"
+                .into(),
+        );
+    };
+    let limit = rest.first().map_or(Ok(usize::MAX), |frames| frames.parse())?;
+    let key_interval = rest.get(1).map_or(Ok(0), |interval| interval.parse())?;
+    let group = rest.get(2).map_or(Ok(1), |group| group.parse())?;
+    let settings = Settings { q_index: q_index.parse()?, key_interval, group };
+    let has_device = std::env::var_os("AV2_ENC_GPU").is_some_and(|v| v != "0");
+    let device = if has_device { Some(av2_gpu::Context::new()?) } else { None };
+    let inputs: Vec<&str> = inputs.split(',').collect();
+    let outputs: Vec<&str> = outputs.split(',').collect();
+    if inputs.len() != outputs.len() {
+        return Err("there must be as many outputs as inputs".into());
+    }
+    let start = Instant::now();
+    // Files share the device, which one alone does not keep busy.
+    let results: Vec<Result<(usize, usize), String>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = inputs
+            .iter()
+            .zip(&outputs)
+            .map(|(input, output)| {
+                let device = device.as_ref();
+                scope.spawn(move || {
+                    encode(input, output, settings, limit, device)
+                        .map_err(|error| format!("{input}: {error}"))
+                })
+            })
+            .collect();
+        let join = |thread: std::thread::ScopedJoinHandle<_>| {
+            thread.join().unwrap_or_else(|_| Err("a thread panicked".into()))
+        };
+        threads.into_iter().map(join).collect()
+    });
+    let time = start.elapsed();
     av2_encoder::stages::report();
-    println!("{count} pictures, {bytes} bytes, {:.2} s", time.as_secs_f64());
+    let (mut count, mut bytes) = (0, 0);
+    for result in results {
+        let (pictures, len) = result?;
+        (count, bytes) = (count + pictures, bytes + len);
+    }
+    let seconds = time.as_secs_f64();
+    println!("{count} pictures, {bytes} bytes, {seconds:.2} s, {:.2} fps", count as f64 / seconds);
     Ok(())
 }

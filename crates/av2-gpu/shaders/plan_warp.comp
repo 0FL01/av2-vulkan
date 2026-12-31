@@ -11,7 +11,9 @@
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint BIT_DEPTH = 8;
 
-const int ROUNDS = 3;
+// Three rounds, and warps for the second best reference too, saved up to 0.4% of the data.
+const int ROUNDS = 1;
+
 const float UNITS = 64.0; // in 1
 const float MAX_DELTA = 14.0;
 const float NEW_WARP_BITS = 3.5;
@@ -211,7 +213,7 @@ void main() {
     at = 64 * ivec2(superblock % columns, superblock / columns)
         + ivec2(packed & 255, packed >> 8 & 255);
     size = ivec2(packed >> 16 & 255, packed >> 24);
-    reference = best_references(superblock, index)[which];
+    reference = which == 0 ? best_references(superblock, index)[0] : -1;
     Warp result = Warp(reference, 0.0, vec2(0.0), vec4(0.0));
     if (reference >= 0) {
         starts_of(superblock, index, reference, near);

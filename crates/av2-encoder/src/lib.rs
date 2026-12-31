@@ -21,7 +21,7 @@ mod importance;
 mod motion;
 mod plan;
 mod recon;
-pub mod stages;
+pub use av2_gpu::stages;
 mod transform;
 mod trial;
 mod warp;

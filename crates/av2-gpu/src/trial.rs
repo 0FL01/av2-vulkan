@@ -225,8 +225,14 @@ impl TrialPass {
         parts.push(input.steps.len());
         self.submission.reset()?;
         let mut before = 0..0;
-        for part in parts.windows(2) {
-            self.submission.submit(0, [], |commands: Commands| {
+        let last = parts.len() - 2;
+        // Parts follow each other on the same queue.
+        let queue = context.choose_queue([]);
+        for (i, part) in parts.windows(2).enumerate() {
+            self.submission.submit(queue, [], |commands: Commands| {
+                if i == 0 {
+                    context.write_timestamp(commands, 0);
+                }
                 let wait = || barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
                 program.push(commands, 0, &push);
                 let chroma_costs = (most * LUMA_MODES) as i32;
@@ -269,9 +275,15 @@ impl TrialPass {
                     context.copy_buffer(commands, totals.raw, host_totals.raw, size);
                     barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
                 }
+                if i == last {
+                    context.write_timestamp(commands, 1);
+                }
             })?;
         }
         self.submission.wait()?;
+        if let Some([time]) = self.submission.timestamp_deltas()? {
+            crate::stages::add("3k device: trials", time);
+        }
         let samples = host_decoded.slice(samples)?;
         let planes = std::array::from_fn(|i| {
             let mut plane = input.source[i].clone();

@@ -54,10 +54,14 @@ void evaluate(int count, uint reference, int kind) {
     if (id < MOST) sums[id] = 0;
     barrier();
     ivec2 units = area.zw / 4;
-    int items = units.x * units.y * count;
+    // The first steps only compare every other unit of large areas.
+    bool skips = kind == SAMPLES && units.x * units.y >= 64;
+    int items = units.x * units.y * count / (skips ? 2 : 1);
     PlaneLayout source = layouts[0], picture = layouts[3 * (reference + 1)];
     for (int i = int(id); i < items; i += 64) {
         int which = i % count, c = i / count;
+        // Like a chessboard
+        if (skips) c = 2 * c + (2 * c / units.x & 1);
         ivec2 at = area.xy + 4 * ivec2(c % units.x, c / units.x);
         [[unroll]] for (int y = 0; y < 4; y++) {
             if (PAIRS == 1) {
@@ -82,7 +86,7 @@ void evaluate(int count, uint reference, int kind) {
         } else {
             vec4 total = vec4(0.0);
             [[unroll]] for (int y = 0; y < 4; y++) total += abs(target[y] - unit[y]);
-            sum = uint(8.0 * dot(total, vec4(1.0)));
+            sum = uint((skips ? 16.0 : 8.0) * dot(total, vec4(1.0)));
         }
         ADD(sums[which], sum);
     }

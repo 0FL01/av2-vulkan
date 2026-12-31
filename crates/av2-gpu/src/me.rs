@@ -82,19 +82,26 @@ impl MotionPass {
         let block_buf =
             Buffer::reserve(&mut self.blocks, &context, blocks.len(), MemoryUse::Upload)?;
         block_buf.write(0, blocks);
-        let out_buf = Buffer::reserve(&mut self.out, &context, out.len(), MemoryUse::Upload)?;
+        let out_buf = Buffer::reserve(&mut self.out, &context, out.len(), MemoryUse::Readback)?;
         self.program.set_buffers(&[plane_buf.raw, block_buf.raw, out_buf.raw]);
 
         let count = blocks.len();
         self.submission.reset()?;
-        self.submission.submit(0, [], |commands: Commands| {
+        // Others use the first queue for much longer.
+        let queue = context.choose_queue([]);
+        self.submission.submit(queue, [], |commands: Commands| {
+            context.write_timestamp(commands, 0);
             for (shader, blocks) in [0..small, small..count].into_iter().enumerate() {
                 self.program.bind(commands, shader);
                 self.program.dispatch_range(commands, blocks);
             }
             barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
+            context.write_timestamp(commands, 1);
         })?;
         self.submission.wait()?;
+        if let Some([time]) = self.submission.timestamp_deltas()? {
+            crate::stages::add("1b device: search", time);
+        }
         out_buf.read(0, out)?;
         Ok(())
     }

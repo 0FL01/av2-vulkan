@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 // Integer-pel motion estimation of the encoder: for each block of BS x BS samples, find the
 // motion vector in [-R, R]^2 with the smallest SAD against the reference plane.
 // One workgroup per block. Samples are packed two per word, the first in the low half.
@@ -36,11 +37,6 @@ layout(push_constant) uniform Push {
     uint block_count;
 };
 
-uint read_sample(uint base, uint stride, uint x, uint y) {
-    uint at = base + y * stride + x;
-    return (planes[at >> 1] >> ((at & 1u) * 16u)) & 0xffffu;
-}
-
 shared uint best_sad[GROUP];
 shared int best_mv[GROUP]; // (row + R) << 8 | (col + R)
 
@@ -59,12 +55,24 @@ void main() {
         // SAD of the current block against the reference moved by (dr, dc).
         uint sad = 0;
         for (uint j = 0; j < BS; j++) {
-            for (uint i = 0; i < BS; i++) {
-                uint cur = read_sample(b.cur_base, b.cur_stride, b.bx + i, b.by + j);
-                int rx = int(b.bx + i) + dc;
-                int ry = int(b.by + j) + dr;
-                uint r = read_sample(b.ref_base, b.ref_stride, uint(rx), uint(ry));
-                sad += abs(int(cur) - int(r));
+            // The rows of blocks begin at even samples, but not those of the reference.
+            uint cur = b.cur_base + (b.by + j) * b.cur_stride + b.bx >> 1;
+            uint ref = b.ref_base + uint(int(b.by + j) + dr) * b.ref_stride + uint(int(b.bx) + dc);
+            bool is_odd = (ref & 1u) == 1u;
+            ref >>= 1;
+            uint next = planes[ref + BS / 2];
+            // From the right, so that each word is read once
+            [[unroll]] for (int i = int(BS / 8) - 1; i >= 0; i--) {
+                uint at = cur + 4 * uint(i), from = ref + 4 * uint(i);
+                uvec4 c = uvec4(planes[at], planes[at + 1], planes[at + 2], planes[at + 3]);
+                uvec4 r = uvec4(planes[from], planes[from + 1], planes[from + 2], planes[from + 3]);
+                uint first_word = r.x;
+                if (is_odd) r = r >> 16 | uvec4(r.yzw, next) << 16;
+                next = first_word;
+                ivec4 low = abs(ivec4(c & 0xffffu) - ivec4(r & 0xffffu));
+                ivec4 high = abs(ivec4(c >> 16) - ivec4(r >> 16));
+                ivec4 sum = low + high;
+                sad += uint(sum.x + sum.y + sum.z + sum.w);
             }
         }
         if (PREFERS_SMALL) sad = 16 * sad + uint(abs(dr) + abs(dc));

@@ -22,6 +22,9 @@ pub const UNKNOWN: f32 = 1e30;
 /// The intra modes of the specification without fine angles
 pub const INTRA_MODES: usize = 13;
 
+/// How many of them are compared with motion: DC, vertical, horizontal, Paeth and smooth
+const MOTION_INTRA_MODES: usize = 5;
+
 const SUPERBLOCK: usize = 64;
 
 /// How many samples around each plane are copies of the nearest ones, as in shaders/plan.glsl
@@ -213,12 +216,14 @@ impl PlanPass {
         let context = self.context.clone();
         let depth = input.bit_depth;
         if self.program.as_ref().is_none_or(|program| program.0 != depth) {
-            let shaders: [(_, &[u32]); 5] = [
+            let intra_modes = INTRA_MODES as u32;
+            let shaders: [(_, &[u32]); 6] = [
                 (shader!("plan_motion"), &[0, depth]),
                 (shader!("plan_motion"), &[1, depth]),
                 (shader!("plan_warp"), &[depth]),
                 (shader!("plan_cost"), &[KINDS as u32, depth]),
-                (shader!("plan_intra"), &[INTRA_MODES as u32, depth]),
+                (shader!("plan_intra"), &[intra_modes, depth, intra_modes]),
+                (shader!("plan_intra"), &[intra_modes, depth, MOTION_INTRA_MODES as u32]),
             ];
             self.program = Some((depth, Program::new(&context, 10, 28, &shaders)?));
         }
@@ -303,7 +308,7 @@ impl PlanPass {
         let levels: Vec<usize> = depths.chunk_by(|a, b| a == b).map(|level| level.len()).collect();
         let prepared = began.elapsed();
         self.submission.reset()?;
-        self.submission.submit(0, [], |commands: Commands| {
+        self.submission.submit(context.choose_queue([]), [], |commands: Commands| {
             let push = [
                 0,
                 areas.len() as i32,
@@ -335,8 +340,10 @@ impl PlanPass {
             };
             program.push(commands, 0, &push);
             let intra = || {
-                program.bind(commands, 4);
-                program.dispatch(commands, (areas.len() * INTRA_MODES, superblocks));
+                let (shader, modes) =
+                    if references == 0 { (4, INTRA_MODES) } else { (5, MOTION_INTRA_MODES) };
+                program.bind(commands, shader);
+                program.dispatch(commands, (areas.len() * modes, superblocks));
                 wait();
             };
             time(0);
