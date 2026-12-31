@@ -17,6 +17,7 @@ use av2_dsp::plane::Plane;
 use av2_dsp::transform::TxSize;
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// The modes of a block.
@@ -459,23 +460,20 @@ impl Inter<'_> {
             for x in (0..size.0).step_by(part) {
                 let at = (at.0 + x, at.1 + y);
                 let mvs = self.candidates.tip_mvs((at.1 << ss >> 2, at.0 << ss >> 2), mv);
-                let [a, b] = [0, 1].map(|list| {
+                let lists = [0, 1].map(|list| {
                     let plane = &self.sources[self.closest[list]].planes[plane];
                     let moved = inter::displacement(mvs[list], (ss as u32, ss as u32));
                     let position = Position::new(at, moved, [UNSCALED; 2]);
                     let (bounds, filter) = (Bounds::of(plane), interp_filter::SHARP);
                     let precision = Precision::Compound;
-                    inter::translate(plane, &bounds, &position, (part, part), filter, precision)
+                    let size = (part, part);
+                    let samples =
+                        inter::translate(plane, &bounds, &position, size, filter, precision);
+                    (samples, inside(plane, &position, size))
                 });
-                const SHIFT: u32 = inter::COMPOUND_BITS + 1;
-                let average = |(a, b): (&i32, &i32)| {
-                    ((a + b + (1 << SHIFT >> 1)) >> SHIFT).clamp(0, max) as u16
-                };
-                for (row, (a, b)) in a.chunks(part).zip(b.chunks(part)).enumerate() {
-                    let out = &mut result[(y + row) * size.0 + x..][..part];
-                    out.iter_mut()
-                        .zip(a.iter().zip(b))
-                        .for_each(|(out, pair)| *out = average(pair));
+                let average = average(lists, part, max);
+                for (row, samples) in average.chunks(part).enumerate() {
+                    result[(y + row) * size.0 + x..][..part].copy_from_slice(samples);
                 }
             }
         }
@@ -552,12 +550,16 @@ impl Inter<'_> {
         let max = (1 << bit_depth) - 1;
         let mut lists = vectors.iter();
         match (lists.next(), lists.next()) {
-            (Some(a), Some(b)) => {
-                let [a, b] = [a, b].map(|list| translate(list, Precision::Compound));
-                const SHIFT: u32 = inter::COMPOUND_BITS + 1;
-                let average = |(a, b)| (a + b + (1 << SHIFT >> 1)) >> SHIFT;
-                a.into_iter().zip(b).map(average).map(|v: i32| v.clamp(0, max) as u16).collect()
-            }
+            (Some(a), Some(b)) => average(
+                [a, b].map(|list| {
+                    let plane = &self.sources[list.0].planes[plane];
+                    let moved = inter::displacement(list.1, (ss, ss));
+                    let position = Position::new(at, moved, [UNSCALED; 2]);
+                    (translate(list, Precision::Compound), inside(plane, &position, size))
+                }),
+                size.0,
+                max,
+            ),
             (Some(a), None) => translate(a, Precision::Single)
                 .into_iter()
                 .map(|v| v.clamp(0, max) as u16)
@@ -565,6 +567,37 @@ impl Inter<'_> {
             _ => Vec::new(),
         }
     }
+}
+
+/// The columns and rows of a block that come from the inside of a reference
+fn inside(plane: &Plane, position: &Position, size: (usize, usize)) -> [Range<i32>; 2] {
+    let [x, y] = position.sample();
+    let range = |start: i32, size: usize, end: usize| {
+        (-start).clamp(0, size as i32)..(end as i32 - start).clamp(0, size as i32)
+    };
+    [range(x, size.0, plane.width), range(y, size.1, plane.height)]
+}
+
+/// The average of two predictions, or only one of them where the other is from outside of its
+/// reference. Each has the area that is not.
+fn average(lists: [(Vec<i32>, [Range<i32>; 2]); 2], width: usize, max: i32) -> Vec<u16> {
+    const SHIFT: u32 = inter::COMPOUND_BITS + 1;
+    let [(a, inside_a), (b, inside_b)] = lists;
+    let sum = |a: i32, b: i32| ((a + b + (1 << SHIFT >> 1)) >> SHIFT).clamp(0, max) as u16;
+    if inside_a == inside_b {
+        return a.into_iter().zip(b).map(|(a, b)| sum(a, b)).collect();
+    }
+    let is_in = |[columns, rows]: &[Range<i32>; 2], i: usize| {
+        columns.contains(&((i % width) as i32)) && rows.contains(&((i / width) as i32))
+    };
+    let pairs = a.into_iter().zip(b).enumerate();
+    pairs
+        .map(|(i, (a, b))| match (is_in(&inside_a, i), is_in(&inside_b, i)) {
+            (true, false) => sum(a, a),
+            (false, true) => sum(b, b),
+            _ => sum(a, b),
+        })
+        .collect()
 }
 
 /// What the blocks before the next one left

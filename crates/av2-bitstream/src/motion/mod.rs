@@ -318,6 +318,7 @@ impl<'a> MotionDeriver<'a> {
     }
 }
 
+type MvBanks = [SmallBank<BankEntry, BANK_SIZE>; 9];
 type WarpBanks = [SmallBank<WarpParams, BANK_SIZE>; REFS_PER_FRAME];
 
 /// Derives the motion of the blocks of a frame one after the other.
@@ -336,7 +337,7 @@ pub struct BlockDeriver<'d, 'a> {
     tile_rows: Range<usize>,
     tile_cols: Range<usize>,
     /// RefMvBankParams, the oldest entry first.
-    mv_banks: [SmallBank<BankEntry, BANK_SIZE>; 9],
+    mv_banks: MvBanks,
     /// WarpBankParams for each reference
     warp_banks: WarpBanks,
     /// WarpBankHits, RefMvBankHits, RefMvRemainHits, RefMvUnitHits

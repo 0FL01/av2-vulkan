@@ -24,8 +24,9 @@ mod transform;
 mod warp;
 
 use av2_bitstream::{
-    CdefParams, ChromaFormat, CodedFrame, FrameHeader, MotionCandidates, ObuIter, ObuType,
-    ParsedFrame, SequenceHeader, TipFrameMode, interp_filter, motion_mode, write_obu, write_tiles,
+    CdefParams, ChromaFormat, CodedFrame, DrlReorder, FrameHeader, MotionCandidates, ObuIter,
+    ObuType, ParsedFrame, SequenceHeader, TipFrameMode, interp_filter, motion_mode, write_obu,
+    write_tiles,
 };
 use av2_decoder::{Decoder, Frame};
 use av2_dsp::plane::Plane;
@@ -264,6 +265,10 @@ impl Encoder {
         sequence.max_drl_bits = 1;
         sequence.enabled_motion_modes |= 1 << motion_mode::DELTAWARP;
         sequence.enable_six_param_warp_delta = true;
+        sequence.enable_refmvbank = true;
+        sequence.drl_reorder = DrlReorder::Constrained;
+        sequence.enable_mv_traj = true;
+        sequence.enable_imp_msk_bld = true;
         sequence.df_par_bits = 3;
         sequence.num_ref_frames = SLOTS as u8;
         sequence.monotonic_output_order = settings.group == 1;

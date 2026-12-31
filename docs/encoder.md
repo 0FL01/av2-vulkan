@@ -79,8 +79,8 @@ With `--cpu-used=5` AVM itself needs about 1% less luma data than with 9, and wi
 less for luma and 14% less for chroma.
 
 With pictures ahead of time AVM is still better: with `--lag-in-frames=19` against groups of 16,
-25 frames of the parts b and c of the film take 6% and 5% more luma data, part d 2% less, and
-all of them on average 2% less chroma data than AVM with `--cpu-used=9`. Single key frames (5 pictures of the film) take 4% more for luma and 22% less for
+25 frames of the parts b and c of the film take 5% more luma data, part d 4% less, and
+all of them on average 3% less chroma data than AVM with `--cpu-used=9`. Single key frames (5 pictures of the film) take 4% more for luma and 22% less for
 chroma.
 
 Earlier versions of this encoder had a wrong scale of the forward transform, which limited
@@ -91,6 +91,8 @@ luma to about 34 dB on key frames of the same film.
 - transforms with an identity, and transform partitions
 - blocks with three or four parts, or with sides of 4 samples
 - warps that are fitted to neighbors or continue them, and compound types other than averages
+- no gain in the comparison with AVM: brightness of blocks from their neighbors (BAWP), and data
+  driven transforms (DDT)
 - the analysis and the reconstruction on the GPU. The analysis needs an order of superblocks now.
 - speed: the analysis of a 320x192 picture takes about a second of CPU time
 

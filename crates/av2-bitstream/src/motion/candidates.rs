@@ -3,8 +3,8 @@ use super::field::Trajectories;
 use super::stack::Target;
 use super::warp::{self, Area};
 use super::{
-    BlockDeriver, BlockMotion, FrameMotion, MotionDeriver, Mv, SavedMotion, SavedRows, WarpBanks,
-    is_reference,
+    BlockDeriver, BlockMotion, FrameMotion, MotionDeriver, Mv, MvBanks, SavedMotion, SavedRows,
+    WarpBanks, is_reference,
 };
 use crate::motion::MV_LIMIT;
 use crate::ref_frame::NONE;
@@ -15,24 +15,45 @@ use crate::{
 };
 use std::sync::{Arc, OnceLock};
 
-/// The blocks of a frame with one tile so far, for sequences without banks of motion vectors and
-/// trajectories.
+/// The blocks of a frame with one tile so far
 #[derive(Clone)]
 pub struct MotionCandidates {
     frame: CodedFrame,
     motion: FrameMotion,
+    trajectories: Arc<Trajectories<'static>>,
     /// The first block of the superblock, and the recent warps before it
     first: usize,
-    recent: RecentWarps,
+    recent: Recent,
     /// Those after each superblock
-    after: Vec<RecentWarps>,
+    after: Vec<Recent>,
 }
 
 /// Width and height of a superblock in units of 4x4 samples
 const SB4: usize = 16;
 
-/// WarpBankParams and WarpBankHits
-type RecentWarps = (WarpBanks, u32);
+/// The banks of recent vectors and warps, with their counters
+#[derive(Clone, Default)]
+struct Recent {
+    mv_banks: MvBanks,
+    warp_banks: WarpBanks,
+    /// Those of warps and vectors, the remaining ones, and those of the unit
+    hits: [u32; 4],
+}
+
+impl Recent {
+    fn of(deriver: &BlockDeriver) -> Self {
+        Self {
+            mv_banks: deriver.mv_banks,
+            warp_banks: deriver.warp_banks,
+            hits: [deriver.warp_hits, deriver.mv_hits, deriver.remaining_hits, deriver.unit_hits],
+        }
+    }
+
+    fn restore(self, deriver: &mut BlockDeriver) {
+        (deriver.mv_banks, deriver.warp_banks) = (self.mv_banks, self.warp_banks);
+        [deriver.warp_hits, deriver.mv_hits, deriver.remaining_hits, deriver.unit_hits] = self.hits;
+    }
+}
 
 /// The motion of a block
 #[derive(Clone, Copy, Debug)]
@@ -86,15 +107,16 @@ impl MotionCandidates {
         let (rows, cols) = (header.mi_rows as usize, header.mi_cols as usize);
         frame.parsed.block_map[0].reset(rows, cols, u32::MAX);
         let mut motion = FrameMotion::default();
-        {
+        let trajectories = {
             let deriver = MotionDeriver::new(&frame);
             for slice in 0..deriver.motion.slice_count() {
                 deriver.project(slice, |i| Some(SavedRows { motion: saved(i)?, first: 0 }));
             }
             motion.field = deriver.motion.field;
-        }
-        let after = vec![RecentWarps::default(); rows.div_ceil(SB4) * cols.div_ceil(SB4)];
-        Self { frame, motion, first: 0, recent: Default::default(), after }
+            Arc::new(deriver.trajectories.finished())
+        };
+        let after = vec![Recent::default(); rows.div_ceil(SB4) * cols.div_ceil(SB4)];
+        Self { frame, motion, trajectories, first: 0, recent: Default::default(), after }
     }
 
     /// The first candidates of a block that refers to one frame, or to two, for each value of
@@ -102,8 +124,11 @@ impl MotionCandidates {
     /// if there is none.
     pub fn find(&self, (row, col): (usize, usize), size: BlockSize, refs: [i8; 2]) -> Vec<[Mv; 2]> {
         let Some(header) = &self.frame.header.inter else { return Vec::new() };
-        let trajectories = Trajectories::default();
-        let deriver = self.deriver(header, &trajectories);
+        let deriver = if self.frame.sequence.enable_refmvbank {
+            self.with_warps(header)
+        } else {
+            self.deriver(header)
+        };
         let target = Target {
             index: self.frame.parsed.blocks.len(),
             area: Area { row: row as i32, col: col as i32, size },
@@ -117,12 +142,8 @@ impl MotionCandidates {
         stack.candidates[..count].iter().map(|candidate| candidate.mvs).collect()
     }
 
-    fn deriver<'d>(
-        &'d self,
-        header: &'d InterHeader,
-        trajectories: &'d Trajectories<'static>,
-    ) -> BlockDeriver<'d, 'static> {
-        let mut deriver = BlockDeriver::of(&self.frame, header, &self.motion, trajectories);
+    fn deriver<'d>(&'d self, header: &'d InterHeader) -> BlockDeriver<'d, 'static> {
+        let mut deriver = BlockDeriver::of(&self.frame, header, &self.motion, &self.trajectories);
         deriver.tile_rows = 0..deriver.mi_rows;
         deriver.tile_cols = 0..deriver.mi_cols;
         deriver
@@ -132,21 +153,19 @@ impl MotionCandidates {
     pub fn start_superblock(&mut self, (row, col): (usize, usize)) {
         self.first = self.frame.parsed.blocks.len();
         let left = col.checked_sub(SB4).map(|col| self.superblock((row, col)));
-        let recent = left.map(|left| self.after[left]).unwrap_or_default();
+        let recent = left.map(|left| self.after[left].clone()).unwrap_or_default();
         let Some(header) = &self.frame.header.inter else { return };
-        let trajectories = Trajectories::default();
-        let mut deriver = self.deriver(header, &trajectories);
-        (deriver.warp_banks, deriver.warp_hits) = recent;
+        let mut deriver = self.deriver(header);
+        recent.restore(&mut deriver);
         deriver.start_superblock(self.first, row, col);
-        self.recent = (deriver.warp_banks, deriver.warp_hits);
+        self.recent = Recent::of(&deriver);
     }
 
     /// Has to come after the last block of each superblock if there are warps.
     pub fn finish_superblock(&mut self, at: (usize, usize)) {
         let Some(header) = &self.frame.header.inter else { return };
-        let trajectories = Trajectories::default();
-        let deriver = self.with_warps(header, &trajectories);
-        let recent = (deriver.warp_banks, deriver.warp_hits);
+        let deriver = self.with_warps(header);
+        let recent = Recent::of(&deriver);
         let index = self.superblock(at);
         self.after[index] = recent;
     }
@@ -155,14 +174,10 @@ impl MotionCandidates {
         row / SB4 * (self.frame.header.mi_cols as usize).div_ceil(SB4) + col / SB4
     }
 
-    fn with_warps<'d>(
-        &'d self,
-        header: &'d InterHeader,
-        trajectories: &'d Trajectories<'static>,
-    ) -> BlockDeriver<'d, 'static> {
-        let mut deriver = self.deriver(header, trajectories);
-        (deriver.warp_banks, deriver.warp_hits) = self.recent;
-        (self.first..self.frame.parsed.blocks.len()).for_each(|i| deriver.update_warp_bank(i));
+    fn with_warps<'d>(&'d self, header: &'d InterHeader) -> BlockDeriver<'d, 'static> {
+        let mut deriver = self.deriver(header);
+        self.recent.clone().restore(&mut deriver);
+        (self.first..self.frame.parsed.blocks.len()).for_each(|i| deriver.update_banks(i));
         deriver
     }
 
@@ -175,8 +190,7 @@ impl MotionCandidates {
         reference: i8,
     ) -> Vec<(Mv, WarpParams)> {
         let Some(header) = &self.frame.header.inter else { return Vec::new() };
-        let trajectories = Trajectories::default();
-        let deriver = self.with_warps(header, &trajectories);
+        let deriver = self.with_warps(header);
         let area = Area { row: row as i32, col: col as i32, size };
         let target = Target {
             index: self.frame.parsed.blocks.len(),

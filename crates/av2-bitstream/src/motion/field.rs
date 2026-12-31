@@ -441,6 +441,17 @@ pub(super) struct Trajectories<'s> {
 }
 
 impl Trajectories<'_> {
+    /// All of them, without what they came from. The whole motion field must be known.
+    pub fn finished(self) -> Trajectories<'static> {
+        let Layout { unit_log2, cols, .. } = self.layout;
+        if self.references > 0 {
+            let across = cols.div_ceil(1 << unit_log2);
+            (0..self.units.len()).for_each(|i| _ = self.unit(i / across, i % across));
+        }
+        let Self { references, layout, units, .. } = self;
+        Trajectories { projections: Vec::new(), references, layout, units }
+    }
+
     /// get_motion_field_mv(): a motion vector to a reference at `distance`.
     pub fn mv(
         &self,
