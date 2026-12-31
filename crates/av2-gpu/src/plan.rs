@@ -87,7 +87,7 @@ pub struct Warp {
 
 /// Mirrors `Numbers` in shaders/plan.glsl.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct PlanNumbers {
     /// Quantizer steps by the logarithms of width and height less 2, plane, and DC or AC
     pub steps: [[[[f32; 2]; 3]; 5]; 5],
@@ -112,7 +112,7 @@ pub struct PlanNumbers {
 
 pub struct PlanInput<'a> {
     /// The source, the references, and the interpolation between them if there is one. There are
-    /// none for a key frame.
+    /// none for a key frame. They have three planes, or only luma if only vectors are needed.
     pub pictures: &'a [&'a [Plane]],
     /// About the decoded picture, if it is known. Intra modes predict from this instead of the
     /// source.
@@ -126,6 +126,8 @@ pub struct PlanInput<'a> {
     pub numbers: &'a PlanNumbers,
     /// Vectors are multiples of this, in units of 1/8 sample.
     pub step: i32,
+    /// Finds nothing else than a vector in each reference.
+    pub only_vectors: bool,
 }
 
 /// The results for each superblock and area
@@ -213,12 +215,16 @@ impl PlanPass {
         let samples = Buffer::reserve(&mut buffers.samples, &context, samples, upload)?;
         let mut layouts = Vec::new();
         let mut start = 0;
-        for plane in planes() {
-            samples.write(start, &with_border(plane));
-            let stride = plane.width + 2 * BORDER;
-            let offset = start + BORDER * stride + BORDER;
-            layouts.push([offset, stride, plane.width, plane.height].map(|v| v as u32));
-            start += len(plane);
+        for picture in input.pictures.iter().copied().chain(input.decoded) {
+            for plane in picture {
+                samples.write(start, &with_border(plane));
+                let stride = plane.width + 2 * BORDER;
+                let offset = start + BORDER * stride + BORDER;
+                layouts.push([offset, stride, plane.width, plane.height].map(|v| v as u32));
+                start += len(plane);
+            }
+            // The shaders expect three.
+            layouts.resize(layouts.len().next_multiple_of(3), [0; 4]);
         }
         let layout_buffer = Buffer::reserve(&mut buffers.layouts, &context, layouts.len(), upload)?;
         layout_buffer.write(0, &layouts);
@@ -289,6 +295,9 @@ impl PlanPass {
                 wait();
                 first += len;
             }
+            if input.only_vectors {
+                return barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
+            }
             program.push(commands, 0, &[0]);
             program.bind(commands, 1);
             program.dispatch(commands, (areas.len(), superblocks));
@@ -309,12 +318,12 @@ impl PlanPass {
         })?;
         self.submission.wait()?;
         // Without references, only the intra modes have results.
-        let results = if references == 0 { 0 } else { count };
+        let results = if references == 0 || input.only_vectors { 0 } else { count };
         Ok(PlanOutput {
             found: found.slice(count * references)?.to_vec(),
             pairs: pairs.slice(results)?.to_vec(),
             costs: costs.slice(results)?.to_vec(),
-            intra_costs: modes.slice(count)?.to_vec(),
+            intra_costs: modes.slice(if input.only_vectors { 0 } else { count })?.to_vec(),
             warps: warps.slice(results)?.to_vec(),
         })
     }

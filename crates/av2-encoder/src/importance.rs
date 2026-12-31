@@ -1,9 +1,8 @@
 //! Finds out how much the pictures of a group depend on each area of the others.
-use crate::motion::{Mv, Reference, Search};
+use crate::motion::{Mv, Reference, Scratch, Search};
 use crate::transform::satd;
-use crate::{Error, Step};
+use crate::{Error, Passes, Step, plan};
 use av2_dsp::plane::Plane;
-use av2_gpu::MotionPass;
 use rayon::prelude::*;
 
 /// Size of the blocks that are looked at
@@ -29,13 +28,13 @@ struct Origin {
 
 /// How much more the squared errors of each picture count than those of one that no other picture
 /// needs: the average of the logarithms to base 2 of all blocks. The first picture is the reference
-/// before the group. `pass` searches on the device.
+/// before the group. `device` searches.
 pub fn weights(
     pictures: &[&Plane],
     steps: &[Step],
     bit_depth: u32,
     step: f32,
-    mut pass: Option<&mut MotionPass>,
+    device: Option<&Passes>,
 ) -> Result<Vec<f32>, Error> {
     let lambda = 0.3 * step;
     let floor = AREA as f32 * step * FLOOR;
@@ -45,27 +44,48 @@ pub fn weights(
     let references: Vec<Option<Reference>> = pictures
         .iter()
         .enumerate()
-        .map(|(i, plane)| is_reference(i).then(|| Reference::new(plane, bit_depth)))
+        .map(|(i, plane)| is_reference(i).then(|| Reference::of_few_blocks(plane, bit_depth)))
         .collect();
-    let mut origins = |(i, step): (usize, &Step)| {
+    let origins = |(i, step): (usize, &Step)| {
         // The nearest pictures before and after this one that are coded earlier
         let coded = || steps[..i].iter().filter(|s| s.is_reference).map(|s| s.offset).chain([0]);
         let past = coded().filter(|&offset| offset < step.offset).max();
         let future = coded().filter(|&offset| offset > step.offset).min();
         let near: Vec<usize> = past.into_iter().chain(future).collect();
         let source = pictures[step.offset];
-        let searches = near.iter().filter_map(|&i| Some((i, references[i].as_ref()?)));
+        let searches = near.iter().filter_map(|&i| references[i].as_ref());
         let searches = searches
-            .map(|(i, reference)| {
-                Ok((i, Search::new(reference, source, lambda, 2, pass.as_deref_mut())?))
+            .map(|reference| {
+                Search::new(reference, source, lambda, 2, device.map(|passes| &passes.motion))
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        let block =
-            |i: usize| origin(source, &searches, (i % columns * BLOCK, i / columns * BLOCK), floor);
+        let vectors = match device {
+            Some(device) => {
+                let pictures: Vec<&Plane> = near.iter().map(|&i| pictures[i]).collect();
+                Some(plan::vectors(device, source, &searches, &pictures, bit_depth)?)
+            }
+            None => None,
+        };
+        let block = |i: usize| {
+            let at = (i % columns * BLOCK, i / columns * BLOCK);
+            let vector = |(k, search): (usize, &Search)| match &vectors {
+                Some(vectors) => vectors[k][i],
+                None => {
+                    let starts: Vec<Mv> = [[0; 2]].into_iter().chain(search.starts(at)).collect();
+                    search.block(at, (BLOCK, BLOCK), &starts).1
+                }
+            };
+            let found: Vec<(usize, &Search, Mv)> = near
+                .iter()
+                .zip(searches.iter().enumerate())
+                .map(|(&picture, search)| (picture, search.1, vector(search)))
+                .collect();
+            origin(source, &found, at, floor)
+        };
         Ok((0..rows * columns).into_par_iter().map(block).collect())
     };
     let origins: Vec<Vec<Origin>> =
-        steps.iter().enumerate().map(&mut origins).collect::<Result<_, Error>>()?;
+        steps.par_iter().enumerate().map(origins).collect::<Result<_, Error>>()?;
 
     // What the blocks save for others
     let mut saved = vec![vec![0.0f32; rows * columns]; pictures.len()];
@@ -140,7 +160,12 @@ fn intra_cost(source: &Plane, at @ (x, y): (usize, usize)) -> f32 {
     best
 }
 
-fn origin(source: &Plane, searches: &[(usize, Search)], at: (usize, usize), floor: f32) -> Origin {
+fn origin(
+    source: &Plane,
+    vectors: &[(usize, &Search, Mv)],
+    at: (usize, usize),
+    floor: f32,
+) -> Origin {
     let intra = intra_cost(source, at) + 1.0;
     let mut best = Origin { intra, known: 0.0, from: Vec::new() };
     let mut least = intra;
@@ -152,18 +177,17 @@ fn origin(source: &Plane, searches: &[(usize, Search)], at: (usize, usize), floo
         }
     };
     let mut found = Vec::new();
-    for (picture, search) in searches {
-        let starts: Vec<Mv> = [[0; 2]].into_iter().chain(search.starts(at)).collect();
-        let (_, mv) = search.block(at, (BLOCK, BLOCK), &starts);
-        let (samples, stride) = search.reference.block(at, mv);
+    let mut scratches = vec![Scratch::default(); vectors.len()];
+    for (&(picture, search, mv), scratch) in vectors.iter().zip(&mut scratches) {
+        let (samples, stride) = search.reference.block(at, mv, (BLOCK, BLOCK), scratch);
         let cost = difference(source, at, |row, col| f32::from(samples[row * stride + col]));
-        consider(cost, &[(*picture, mv)]);
-        found.push((*picture, mv, samples, stride));
+        consider(cost, &[(picture, mv)]);
+        found.push((picture, mv, samples, stride));
     }
-    if let [(a, a_mv, first, stride), (b, b_mv, second, _)] = found[..] {
+    if let [(a, a_mv, first, a_stride), (b, b_mv, second, b_stride)] = found[..] {
         let average = |row: usize, col: usize| {
-            let i = row * stride + col;
-            (f32::from(first[i]) + f32::from(second[i])) / 2.0
+            let [a, b] = [first[row * a_stride + col], second[row * b_stride + col]];
+            (f32::from(a) + f32::from(b)) / 2.0
         };
         consider(difference(source, at, average), &[(a, a_mv), (b, b_mv)]);
     }

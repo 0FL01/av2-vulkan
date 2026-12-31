@@ -1,7 +1,7 @@
 //! Motion vectors: the reference frame between its samples, and the search in it. All vectors
 //! are rows and columns in units of 1/8 sample.
 use crate::transform::satd;
-use crate::{Error, SUPERBLOCK};
+use crate::{Error, SUPERBLOCK, lock};
 use av2_bitstream::ref_frame::TIP;
 use av2_bitstream::{Motion, WarpParams};
 use av2_dsp::inter::SUBPEL_FILTERS;
@@ -9,7 +9,7 @@ use av2_dsp::plane::Plane;
 use av2_gpu::{MeBlock, MotionPass, RADIUS};
 use rayon::prelude::*;
 use std::cmp::Ordering;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 pub type Mv = [i32; 2];
 
@@ -146,14 +146,57 @@ fn filter(phase: usize) -> [i32; 8] {
     SUBPEL_FILTERS[0][16 / PHASES * phase].map(i32::from)
 }
 
+/// How many samples are filtered at the same time. Widths are multiples of this.
+const LANES: usize = 8;
+
+/// Filters a row, which has seven samples more than the result. The result has four fractional bits.
+fn filter_row(samples: &[u16], taps: &[i32; 8], out: &mut [i16]) {
+    for (x, out) in out.as_chunks_mut::<LANES>().0.iter_mut().enumerate() {
+        let samples: &[u16; LANES + 7] = samples[x * LANES..].first_chunk().expect("seven more");
+        let mut sums = [4i32; LANES];
+        for (t, tap) in taps.iter().enumerate() {
+            for i in 0..LANES {
+                sums[i] += tap * i32::from(samples[t + i]);
+            }
+        }
+        *out = sums.map(|sum| (sum >> 3) as i16);
+    }
+}
+
+/// Filters the columns of eight filtered rows.
+fn filter_columns(rows: [&[i16]; 8], taps: &[i32; 8], max: i32, out: &mut [u16]) {
+    let rows = rows.map(|row| row.as_chunks::<LANES>().0);
+    for (x, out) in out.as_chunks_mut::<LANES>().0.iter_mut().enumerate() {
+        let mut sums = [1i32 << 10; LANES];
+        for (row, tap) in rows.iter().zip(taps) {
+            let row = &row[x];
+            for i in 0..LANES {
+                sums[i] += tap * i32::from(row[i]);
+            }
+        }
+        *out = sums.map(|sum| (sum >> 11).clamp(0, max) as u16);
+    }
+}
+
+/// Space for a block that is predicted, and for its rows before the columns are filtered
+#[derive(Clone, Default)]
+pub struct Scratch {
+    rows: Vec<i16>,
+    samples: Vec<u16>,
+}
+
 /// A luma plane at all positions that motion vectors can have.
 pub struct Reference {
     size: (usize, usize),
     /// The largest sample
     max: i32,
-    /// The rows between the samples of each, before the columns are filtered
-    rows: Vec<Vec<i16>>,
-    /// By the fraction of the row and of the column in units of 1/8, as far as they were needed
+    /// The samples themselves
+    whole: Extended,
+    /// The rows between the samples of each, before the columns are filtered, by the fraction of the
+    /// column in units of 1/8
+    rows: [OnceLock<Vec<i16>>; PHASES],
+    /// All predictions by the fraction of the row and of the column, as far as they were needed, or
+    /// nothing if each block is predicted on its own
     phases: Vec<OnceLock<Extended>>,
 }
 
@@ -161,64 +204,85 @@ impl Reference {
     /// Block inter prediction of section 7.13.3.18 for every position. Blocks with more than
     /// four rows and columns all have the same filters.
     pub fn new(plane: &Plane, bit_depth: u32) -> Self {
-        let size @ (width, height) = (plane.width, plane.height);
-        let rows: Vec<Vec<i16>> = (0..PHASES)
-            .into_par_iter()
-            .map(|phase| {
-                let taps = filter(phase);
-                let mut rows = Vec::with_capacity((width + 2 * BORDER) * height);
-                let mut line = vec![0; width + 2 * BORDER + 7];
-                for y in 0..height {
-                    let row = plane.row(y);
-                    let (left, rest) = line.split_at_mut(BORDER + 3);
-                    left.fill(row[0]);
-                    rest[..width].copy_from_slice(row);
-                    rest[width..].fill(row[width - 1]);
-                    rows.extend(line.windows(8).map(|v| {
-                        let sum: i32 = v.iter().zip(&taps).map(|(&v, t)| i32::from(v) * t).sum();
-                        ((sum + 4) >> 3) as i16
-                    }));
-                }
-                rows
-            })
-            .collect();
         let phases = (0..PHASES * PHASES).map(|_| OnceLock::new()).collect();
-        Self { size, max: (1 << bit_depth) - 1, rows, phases }
+        Self { phases, ..Self::of_few_blocks(plane, bit_depth) }
+    }
+
+    /// The same with much less memory. This is better if each area is only predicted a few times.
+    pub fn of_few_blocks(plane: &Plane, bit_depth: u32) -> Self {
+        let size = (plane.width, plane.height);
+        let mut whole = Extended::new(size);
+        let last = plane.height - 1;
+        for (y, out) in whole.data.chunks_exact_mut(whole.stride).enumerate() {
+            let row = &plane.row(y.saturating_sub(BORDER).min(last))[..plane.width];
+            out[..BORDER].fill(row[0]);
+            out[BORDER..][..plane.width].copy_from_slice(row);
+            out[BORDER + plane.width..].fill(row[plane.width - 1]);
+        }
+        let max = (1 << bit_depth) - 1;
+        Self { size, max, whole, rows: Default::default(), phases: Vec::new() }
+    }
+
+    fn rows(&self, phase: usize) -> &[i16] {
+        self.rows[phase].get_or_init(|| {
+            let (taps, stride) = (filter(phase), self.whole.stride);
+            let mut rows = vec![0; stride * self.size.1];
+            let mut line = vec![0; stride + 7];
+            let samples = self.whole.data.chunks_exact(stride).skip(BORDER);
+            for (row, out) in samples.zip(rows.chunks_exact_mut(stride)) {
+                line[..3].fill(row[0]);
+                line[3..][..stride].copy_from_slice(row);
+                line[stride + 3..].fill(row[stride - 1]);
+                filter_row(&line, &taps, out);
+            }
+            rows
+        })
     }
 
     fn interpolate(&self, phase: usize) -> Extended {
-        let (taps, rows) = (filter(phase / PHASES), &self.rows[phase % PHASES]);
+        let (taps, rows) = (filter(phase / PHASES), self.rows(phase % PHASES));
         let mut result = Extended::new(self.size);
         let stride = result.stride;
         let last = self.size.1 as i32 - 1;
         let row = |y: i32| &rows[y.clamp(0, last) as usize * stride..][..stride];
-        let mut sums = vec![0i32; stride];
         for (y, out) in result.data.chunks_exact_mut(stride).enumerate() {
-            sums.fill(1 << 10);
-            for (t, tap) in taps.iter().enumerate().filter(|(_, tap)| **tap != 0) {
-                let source = row(y as i32 - BORDER as i32 + t as i32 - 3);
-                for (sum, value) in sums.iter_mut().zip(source) {
-                    *sum += tap * i32::from(*value);
-                }
-            }
-            for (out, sum) in out.iter_mut().zip(&sums) {
-                *out = (sum >> 11).clamp(0, self.max) as u16;
-            }
+            let first = y as i32 - BORDER as i32 - 3;
+            filter_columns(std::array::from_fn(|t| row(first + t as i32)), &taps, self.max, out);
         }
         result
     }
 
-    /// The prediction of a luma block that starts at (`x`, `y`), and its stride.
-    pub fn block(&self, (x, y): (usize, usize), mv: Mv) -> (&[u16], usize) {
+    /// The prediction of a luma block that starts at (`x`, `y`), and its stride. It may be in
+    /// `scratch`.
+    pub fn block<'b>(
+        &'b self,
+        (x, y): (usize, usize),
+        mv: Mv,
+        (w, h): (usize, usize),
+        scratch: &'b mut Scratch,
+    ) -> (&'b [u16], usize) {
         let phase = (PHASES as i32 * (mv[0] & 7) + (mv[1] & 7)) as usize;
-        let plane = self.phases[phase].get_or_init(|| self.interpolate(phase));
-        let start = plane.index(x as i32 + (mv[1] >> 3), y as i32 + (mv[0] >> 3));
-        (&plane.data[start..], plane.stride)
-    }
-
-    /// The samples themselves
-    fn whole(&self) -> &Extended {
-        self.phases[0].get_or_init(|| self.interpolate(0))
+        let start = self.whole.index(x as i32 + (mv[1] >> 3), y as i32 + (mv[0] >> 3));
+        let stride = self.whole.stride;
+        if phase == 0 {
+            return (&self.whole.data[start..], stride);
+        }
+        if let Some(plane) = self.phases.get(phase) {
+            return (&plane.get_or_init(|| self.interpolate(phase)).data[start..], stride);
+        }
+        let Scratch { rows, samples } = scratch;
+        rows.resize((h + 7) * w, 0);
+        let taps = filter(phase % PHASES);
+        for (y, out) in rows.chunks_exact_mut(w).enumerate() {
+            filter_row(&self.whole.data[start + y * stride - 3 * stride - 3..], &taps, out);
+        }
+        let taps = filter(phase / PHASES);
+        samples.resize(w * h, 0);
+        for (y, out) in samples.chunks_exact_mut(w).enumerate() {
+            let rows = std::array::from_fn(|t| &rows[(y + t) * w..][..w]);
+            filter_columns(rows, &taps, self.max, out);
+        }
+        (samples, w)
     }
 
     /// The nearest vector that does not leave the stored samples.
@@ -310,9 +374,9 @@ pub struct Search<'a> {
     starts: Vec<[Mv; 2]>,
     columns: usize,
     /// How many absolute differences a bit is worth
-    lambda: f32,
+    pub lambda: f32,
     /// The vectors that it finds are multiples of this.
-    step: i32,
+    pub step: i32,
 }
 
 impl<'a> Search<'a> {
@@ -322,7 +386,7 @@ impl<'a> Search<'a> {
         source: &'a Plane,
         lambda: f32,
         step: i32,
-        pass: Option<&mut MotionPass>,
+        pass: Option<&Mutex<MotionPass>>,
     ) -> Result<Self, Error> {
         let (columns, rows) = (source.width / SUPERBLOCK, source.height / SUPERBLOCK);
         let count = columns * rows;
@@ -336,7 +400,7 @@ impl<'a> Search<'a> {
                 })
                 .collect(),
         };
-        let far = far(reference.whole(), source);
+        let far = far(&reference.whole, source);
         let starts = near.into_iter().zip(far).map(|(near, far)| [near, far]).collect();
         Ok(Self { reference, source, starts, columns, lambda, step })
     }
@@ -351,14 +415,15 @@ impl<'a> Search<'a> {
     pub fn block(&self, at: (usize, usize), size: (usize, usize), starts: &[Mv]) -> (f32, Mv) {
         let source = &self.source.data[at.1 * self.source.stride + at.0..];
         let predicted = starts[0];
-        let cost = |mv: Mv| {
-            let (reference, stride) = self.reference.block(at, mv);
+        let mut scratch = Scratch::default();
+        let mut cost = |mv: Mv| {
+            let (reference, stride) = self.reference.block(at, mv, size, &mut scratch);
             let difference = [mv[0] - predicted[0], mv[1] - predicted[1]];
             sad(source, self.source.stride, reference, stride, size) as f32
                 + self.lambda * bits(difference, self.step)
         };
         let mut best = (f32::INFINITY, [0; 2]);
-        let consider = |best: &mut (f32, Mv), mv: Mv| {
+        let mut consider = |best: &mut (f32, Mv), mv: Mv| {
             let mv = self.reference.limited(at, size, mv);
             if mv != best.1 || best.0.is_infinite() {
                 let cost = cost(mv);
@@ -403,8 +468,9 @@ impl<'a> Search<'a> {
     ) -> (f32, Mv) {
         let source = &self.source.data[at.1 * self.source.stride + at.0..];
         let mut residual = vec![0.0; size.0 * size.1];
+        let mut scratch = Scratch::default();
         let mut cost = |mv: Mv| {
-            let (reference, stride) = self.reference.block(at, mv);
+            let (reference, stride) = self.reference.block(at, mv, size, &mut scratch);
             let rows = source.chunks(self.source.stride).zip(reference.chunks(stride));
             for (out, (a, b)) in residual.chunks_mut(size.0).zip(rows) {
                 for (out, (a, b)) in out.iter_mut().zip(a.iter().zip(b)) {
@@ -466,8 +532,9 @@ impl Search<'_> {
                 source[..w].iter().zip(other).map(|(&s, &o)| 2 * i32::from(s) - i32::from(o))
             })
             .collect();
-        let cost = |mv: Mv| {
-            let (samples, stride) = self.reference.block(at, mv);
+        let mut scratch = Scratch::default();
+        let mut cost = |mv: Mv| {
+            let (samples, stride) = self.reference.block(at, mv, (w, h), &mut scratch);
             let rows = target.chunks(w).zip(samples.chunks(stride));
             let row = |(a, b): (&[i32], &[u16])| {
                 a.iter().zip(b).map(|(a, &b)| (a - i32::from(b)).unsigned_abs()).sum::<u32>()
@@ -506,7 +573,9 @@ fn near(reference: &Reference, source: &Plane, at: (usize, usize)) -> Mv {
     for row in (-radius..=radius).step_by(2) {
         for col in (-radius..=radius).step_by(2) {
             let mv = [row * 8, col * 8];
-            let (samples, stride) = reference.block(at, mv);
+            let samples = &reference.whole.data
+                [reference.whole.index(at.0 as i32 + col, at.1 as i32 + row)..];
+            let stride = reference.whole.stride;
             let sad = sad(block, source.stride, samples, stride, (SUPERBLOCK, SUPERBLOCK));
             if sad < best.0 {
                 best = (sad, mv);
@@ -518,11 +587,11 @@ fn near(reference: &Reference, source: &Plane, at: (usize, usize)) -> Mv {
 
 /// [`near`] for all superblocks
 fn near_on_device(
-    pass: &mut MotionPass,
+    pass: &Mutex<MotionPass>,
     reference: &Reference,
     source: &Plane,
 ) -> Result<Vec<Mv>, Error> {
-    let samples = reference.whole();
+    let samples = &reference.whole;
     let planes = [&source.data[..], &samples.data[..]].concat();
     let mut blocks = Vec::new();
     for by in (0..source.height).step_by(SUPERBLOCK) {
@@ -539,7 +608,8 @@ fn near_on_device(
         }
     }
     let mut results = vec![0; 3 * blocks.len()];
-    pass.run(&planes, &blocks, &mut results)?;
+    // Nothing else happens while this is locked, so that no thread waits for itself.
+    lock(pass).run(&planes, &blocks, &mut results)?;
     Ok(results.as_chunks::<3>().0.iter().map(|&[row, col, _]| [row * 8, col * 8]).collect())
 }
 
@@ -607,7 +677,7 @@ mod tests {
     #[test]
     fn has_the_predictions_of_the_decoder() {
         let plane = noise(128, 64);
-        let reference = Reference::new(&plane, 8);
+        let references = [Reference::new(&plane, 8), Reference::of_few_blocks(&plane, 8)];
         for (at, mv) in [((0, 0), [0, 0]), ((64, 32), [-30, 14]), ((112, 48), [70, 190])] {
             for fraction in 0..64 {
                 let mv = [mv[0] + fraction / 8, mv[1] + fraction % 8];
@@ -615,10 +685,13 @@ mod tests {
                 let bounds = Bounds::of(&plane);
                 let expected =
                     translate(&plane, &bounds, &position, (16, 16), 0, Precision::Single);
-                let (block, stride) = reference.block(at, mv);
-                for (y, row) in expected.chunks(16).enumerate() {
-                    for (x, value) in row.iter().enumerate() {
-                        assert_eq!(i32::from(block[y * stride + x]), (*value).clamp(0, 255));
+                for reference in &references {
+                    let mut scratch = Scratch::default();
+                    let (block, stride) = reference.block(at, mv, (16, 16), &mut scratch);
+                    for (y, row) in expected.chunks(16).enumerate() {
+                        for (x, value) in row.iter().enumerate() {
+                            assert_eq!(i32::from(block[y * stride + x]), (*value).clamp(0, 255));
+                        }
                     }
                 }
             }
@@ -645,14 +718,14 @@ mod tests {
     #[test]
     fn the_device_finds_the_same_vectors() {
         let context = av2_gpu::Context::new().expect("this test needs a Vulkan device");
-        let mut pass = MotionPass::new(&context).unwrap();
+        let pass = Mutex::new(MotionPass::new(&context).unwrap());
         let [source, mut flat] = [(); 2].map(|_| noise(192, 128));
         flat.data.fill(90);
         for other in [&source, &flat] {
             let reference = Reference::new(other, 8);
             let expected: Vec<Mv> =
                 (0..6).map(|i| near(&reference, &source, (i % 3 * 64, i / 3 * 64))).collect();
-            assert_eq!(near_on_device(&mut pass, &reference, &source).unwrap(), expected);
+            assert_eq!(near_on_device(&pass, &reference, &source).unwrap(), expected);
         }
     }
 }

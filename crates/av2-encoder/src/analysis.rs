@@ -654,7 +654,8 @@ impl Inter<'_> {
         }
         if plane == 0 && second < 0 {
             let reference = self.sources[first as usize].search.reference;
-            let (samples, stride) = reference.block(at, vectors.mvs[0]);
+            let mut scratch = motion::Scratch::default();
+            let (samples, stride) = reference.block(at, vectors.mvs[0], size, &mut scratch);
             return samples
                 .chunks(stride)
                 .take(size.1)

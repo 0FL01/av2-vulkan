@@ -414,25 +414,14 @@ impl Encoder {
         let mut weights = Vec::new();
         if has_filter {
             let pictures: Vec<&Plane> = sources.iter().map(|planes| &planes[0]).collect();
-            let mut motion = self.motion();
-            let pass = motion.as_deref_mut();
-            weights = importance::weights(&pictures, &steps.concat(), bit_depth, step, pass)?;
+            let device = self.device.as_deref();
+            weights = importance::weights(&pictures, &steps.concat(), bit_depth, step, device)?;
         }
         // A picture without noise
         let device = self.device.clone();
         let clean = |picture: usize| {
             let range = if picture == 0 { KEY_FILTER_RANGE } else { FILTER_RANGE };
-            denoise::filter(
-                &sources,
-                picture,
-                range,
-                bit_depth,
-                step,
-                |reference, source, lambda| {
-                    let mut motion = device.as_ref().map(|passes| lock(&passes.motion));
-                    Search::new(reference, source, lambda, 1, motion.as_deref_mut())
-                },
-            )
+            denoise::filter(&sources, picture, range, bit_depth, step, device.as_deref())
         };
         let clean_key = if has_filter && key.is_some() { Some(clean(0)?) } else { None };
         let clean_later = || -> Result<Vec<Option<[Plane; 3]>>> {
@@ -565,10 +554,6 @@ impl Encoder {
         Ok(Some((data, planes, errors)))
     }
 
-    fn motion(&self) -> Option<MutexGuard<'_, MotionPass>> {
-        self.device.as_ref().map(|passes| lock(&passes.motion))
-    }
-
     /// Codes frames at the same time. They do not refer to each other.
     fn encode_frames(&mut self, tasks: &[Task]) -> Result<Vec<Encoded>> {
         // References are shown as soon as all pictures before them are.
@@ -638,8 +623,7 @@ impl Encoder {
                 for (&slot, distance) in inter.ref_frame_idx.iter().zip(inter.frame_distance) {
                     let slot = self.slots[usize::from(slot)].as_ref();
                     let slot = slot.ok_or(Error::Unsupported("a missing reference"))?;
-                    let mut motion = self.motion();
-                    let pass = motion.as_deref_mut();
+                    let pass = self.device.as_ref().map(|passes| &passes.motion);
                     let search = Search::new(&slot.reference, &source[0], lambda, step, pass)?;
                     sources.push(analysis::Source {
                         search,
@@ -667,8 +651,7 @@ impl Encoder {
             if self.device.is_some() {
                 tip_planes = Some([luma, interpolated(1), interpolated(2)]);
             }
-            let mut motion = self.motion();
-            let pass = motion.as_deref_mut();
+            let pass = self.device.as_ref().map(|passes| &passes.motion);
             inter.tip = Some(Search::new(&tip_reference, &source[0], lambda, inter.step, pass)?);
         }
         let analysis = analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref());

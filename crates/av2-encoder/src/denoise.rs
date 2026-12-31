@@ -1,7 +1,7 @@
 //! Averages a picture with the same content in the pictures around it, without noise that these do
 //! not share. References without noise are smaller, and give better predictions.
-use crate::Error;
 use crate::motion::{Mv, Reference, Search};
+use crate::{Error, Passes, plan};
 use av2_bitstream::UNSCALED;
 use av2_dsp::inter::{self, Bounds, Position, Precision};
 use av2_dsp::plane::Plane;
@@ -20,14 +20,14 @@ const TOLERANCE: f32 = 3.0;
 const QUIET: f32 = 0.4;
 
 /// Filters one of `pictures` with those up to `range` before and after it. `step` is the distance
-/// between levels. `pass` searches on the device.
+/// between levels. `device` searches.
 pub fn filter(
     pictures: &[&[Plane; 3]],
     index: usize,
     range: usize,
     bit_depth: u32,
     step: f32,
-    search: impl for<'a> Fn(&'a Reference, &'a Plane, f32) -> Result<Search<'a>, Error>,
+    device: Option<&Passes>,
 ) -> Result<[Plane; 3], Error> {
     let source = pictures[index];
     let columns = source[0].width / BLOCK;
@@ -35,30 +35,38 @@ pub fn filter(
     let around = index.saturating_sub(range)..(index + range + 1).min(pictures.len());
     let mut others: Vec<usize> = around.filter(|&other| other != index).collect();
     others.sort_by_key(|other| other.abs_diff(index));
-    let reference = |&other: &usize| Reference::new(&pictures[other][0], bit_depth);
+    let vector = |search: &Search, i: usize| {
+        let at = (i % columns * BLOCK, i / columns * BLOCK);
+        let starts: Vec<Mv> = [[0; 2]].into_iter().chain(search.starts(at)).collect();
+        search.block(at, (BLOCK, BLOCK), &starts).1
+    };
+    let reference = |&other: &usize| Reference::of_few_blocks(&pictures[other][0], bit_depth);
     let references: Vec<Reference> = others.par_iter().map(reference).collect();
-    let searches = references.iter().map(|reference| search(reference, &source[0], 0.3 * step));
-    let searches: Vec<Search> = searches.collect::<Result<_, Error>>()?;
+    let pass = device.map(|passes| &passes.motion);
+    let search = |reference| Search::new(reference, &source[0], 0.3 * step, 1, pass);
+    let searches: Vec<Search> = references.iter().map(search).collect::<Result<_, Error>>()?;
+    let vectors: Vec<Vec<Mv>> = match device {
+        Some(device) => {
+            let pictures: Vec<&Plane> = others.iter().map(|&other| &pictures[other][0]).collect();
+            plan::vectors(device, &source[0], &searches, &pictures, bit_depth)?
+        }
+        None => {
+            let blocks = |search| (0..blocks).into_par_iter().map(move |i| vector(search, i));
+            searches.iter().map(|search| blocks(search).collect()).collect()
+        }
+    };
 
     // What each picture has for this one, and how much it differs
-    let moved = |(&other, search): (&usize, &Search)| {
-        let vectors: Vec<Mv> = (0..blocks)
-            .into_par_iter()
-            .map(|i| {
-                let at = (i % columns * BLOCK, i / columns * BLOCK);
-                let starts: Vec<Mv> = [[0; 2]].into_iter().chain(search.starts(at)).collect();
-                search.block(at, (BLOCK, BLOCK), &starts).1
-            })
-            .collect();
+    let moved = |(&other, vectors): (&usize, &Vec<Mv>)| {
         let planes = (0..3).into_par_iter().map(|i| {
-            let predicted = moved(&pictures[other][i], i, &vectors, columns, bit_depth);
+            let predicted = moved(&pictures[other][i], i, vectors, columns, bit_depth);
             let differences = around_each(&source[i], &predicted);
             (predicted, differences)
         });
         planes.collect()
     };
     let moved: Vec<Vec<(Vec<f32>, Vec<f32>)>> =
-        others.par_iter().zip(&searches).map(moved).collect();
+        others.par_iter().zip(&vectors).map(moved).collect();
 
     Ok(std::array::from_fn(|i| {
         let mut plane = source[i].clone();

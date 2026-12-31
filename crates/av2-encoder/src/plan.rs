@@ -1,13 +1,15 @@
 //! Lets a device look at all blocks that a frame can have, before it is known what is around them.
 //! What it finds leaves few choices to [`crate::analysis`].
 use crate::analysis::{Area, Inter, Known, PARTITIONS, parts};
-use crate::motion::{Mv, ReferenceBits, Vectors};
+use crate::motion::{Mv, ReferenceBits, Search, Vectors};
 use crate::recon::Quantizers;
 use crate::trial::{Schedule, Shape};
-use crate::{Error, SUPERBLOCK};
+use crate::{Error, Passes, SUPERBLOCK};
 use av2_bitstream::{BlockSize, Partition};
 use av2_dsp::plane::Plane;
-use av2_gpu::{INTRA_MODES, PlanArea, PlanInput, PlanOutput, TrialInput, TrialOutput, UNKNOWN};
+use av2_gpu::{
+    INTRA_MODES, PlanArea, PlanInput, PlanNumbers, PlanOutput, TrialInput, TrialOutput, UNKNOWN,
+};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
@@ -82,6 +84,53 @@ fn list() -> Vec<PlanArea> {
     list.map(area).collect()
 }
 
+/// A vector for each block of 16x16 samples, for each search. `references` are the pictures of these.
+pub fn vectors(
+    device: &Passes,
+    source: &Plane,
+    searches: &[Search],
+    references: &[&Plane],
+    bit_depth: u32,
+) -> Result<Vec<Vec<Mv>>, Error> {
+    const BLOCK: usize = 16;
+    const IN_ROW: usize = SUPERBLOCK / BLOCK;
+    let Some(search) = searches.first() else { return Ok(Vec::new()) };
+    let (columns, rows) = (source.width / SUPERBLOCK, source.height / SUPERBLOCK);
+    let parts = (0..IN_ROW * IN_ROW).map(|i| PlanArea {
+        at: (i % IN_ROW * BLOCK, i / IN_ROW * BLOCK),
+        size: (BLOCK, BLOCK),
+        parent: 0,
+    });
+    let whole = PlanArea { at: (0, 0), size: (SUPERBLOCK, SUPERBLOCK), parent: 0 };
+    let areas: Vec<PlanArea> = std::iter::once(whole).chain(parts).collect();
+    let starts = |i: usize| {
+        let at = (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
+        searches.iter().map(move |search| search.starts(at))
+    };
+    let pictures = [source].into_iter().chain(references.iter().copied());
+    let output = device.plan().run(&PlanInput {
+        pictures: &pictures.map(std::slice::from_ref).collect::<Vec<_>>(),
+        decoded: None,
+        has_tip: false,
+        bit_depth,
+        areas: &areas,
+        starts: &(0..rows * columns).flat_map(starts).collect::<Vec<_>>(),
+        numbers: &PlanNumbers { lambda_root: search.lambda, ..Default::default() },
+        step: search.step,
+        only_vectors: true,
+    })?;
+    let vectors = |reference: usize| {
+        let blocks = (0..rows * IN_ROW).flat_map(|y| (0..columns * IN_ROW).map(move |x| (x, y)));
+        let vector = |(x, y): (usize, usize)| {
+            let superblock = y / IN_ROW * columns + x / IN_ROW;
+            let area = 1 + y % IN_ROW * IN_ROW + x % IN_ROW;
+            output.found[(superblock * areas.len() + area) * searches.len() + reference].mv()
+        };
+        blocks.map(vector).collect()
+    };
+    Ok((0..searches.len()).map(vectors).collect())
+}
+
 /// The least cost of an area with intra modes
 fn intra_cost(costs: &[[f32; 2]; INTRA_MODES], lambda: f32) -> f32 {
     let least = |i: usize| costs.iter().map(|cost| cost[i]).fold(f32::INFINITY, f32::min);
@@ -119,6 +168,7 @@ pub fn key_superblocks(
             starts: &[],
             numbers: &numbers,
             step: 1,
+            only_vectors: false,
         })?;
         let ways = if decoded.is_some() { WAYS } else { [1; 3] };
         let shape = |costs: &[[[f32; 2]; INTRA_MODES]]| {
@@ -271,6 +321,7 @@ pub fn superblocks(
         starts: &starts,
         numbers: &numbers,
         step: inter.step,
+        only_vectors: false,
     })?;
     let single_costs: Vec<f32> = (0..count).map(|i| numbers.lambda_root * bits.single(i)).collect();
     let known = |i| known(areas, &output, i, position(i), &single_costs, quant.lambda);
