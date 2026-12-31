@@ -13,6 +13,7 @@ const uint VECTORS = 0, PAIRS = 1, WARPS = 2, COSTS = 3, COSTS_CHROMA = 4,
            INTRA = 5, INTRA_CHROMA = 6;
 const uint KINDS = 6, MODES = 13;
 const uint INTRA_LIST = 1u << 0 | 1u << 1 | 1u << 2 | 1u << 9 | 1u << 12; // DC, V, H, SMOOTH, PAETH
+const uint INTRA_LIST_CHROMA = 1u << 0 | 1u << 9; // DC, SMOOTH
 
 // By how much a reference can cost more than the best one in an area, to be tried in its parts
 const float WORST = 2.0;
@@ -97,7 +98,8 @@ void main() {
             if (STEP == INTRA) {
                 if (most >= 0.0 && (reference_count == 0 || (INTRA_LIST >> i & 1) == 1)) wanted |= 1u << i;
                 else intra_costs[at * MODES + i] = vec2(1e30);
-            } else if (intra_costs[at * MODES + i].x <= most && intra_costs[at * MODES + i].x < 1e30) {
+            } else if ((reference_count == 0 || (INTRA_LIST_CHROMA >> i & 1) == 1)
+                       && intra_costs[at * MODES + i].x <= most && intra_costs[at * MODES + i].x < 1e30) {
                 wanted |= 1u << i;
             }
         }

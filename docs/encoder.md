@@ -33,7 +33,7 @@ still run on the CPU.
    10% of the data. A frame that no other needs is replaced by
    the interpolation of its neighbors (a TIP frame of about 5 bytes) if that costs less.
 1. `motion.rs` interpolates each reference between its samples, and finds two
-   vectors for each superblock: the best of a dense search within 16 samples, and that of a
+   vectors for each superblock: the best of a dense search within 8 samples, and that of a
    wider search in pictures with a quarter of the width and height. With `AV2_ENC_GPU=1` the
    dense search runs on the GPU (`MotionPass`). The interpolation of the
    whole frame (TIP) is searched like another reference. Vectors have 1/8 sample up to a
@@ -179,6 +179,9 @@ data. That is 7.1 billion
 since searches for the state of a superblock only look at its neighbours, the device searches all references of
 a picture at once, and the CPU tries fewer angles after a plan (0.4% more data). Count instructions (`perf stat -e instructions:u`) to compare such changes: times of the CPU vary
 by 10% and more with its clock. The streams are the same each time, also when several encoders run.
+
+The device then took 231 ms for an inter frame. A smaller dense search, every other row in the wider one, and only
+DC and smooth prediction of chroma in the plans of inter frames make that 215 ms, for 0.2% more data.
 
 `av2enc` encodes several files at the same time if they have commas between them, with one device
 for all. Use that instead of several processes. `AV2_ENC_TRACE=1` prints how long each stage takes.

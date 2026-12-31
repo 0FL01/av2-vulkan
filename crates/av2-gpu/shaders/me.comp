@@ -15,7 +15,7 @@ layout(constant_id = 2) const uint STEP = 2;   // distance between the MVs in sa
 layout(constant_id = 3) const bool PREFERS_SMALL = false;
 
 const uint GROUP = 256;
-const uint ROW_STEP = BS / 16; // Only 16 rows of a block are compared.
+const uint ROW_STEP = BS == 16 ? 2 : BS / 16; // Only 8 or 16 rows of a block are compared.
 const uint STEPS = 2 * R / STEP + 1;            // MV components in [-R, R]
 const uint CANDS = STEPS * STEPS;
 

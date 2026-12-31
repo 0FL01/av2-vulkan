@@ -738,9 +738,10 @@ fn far(reference: &Reference, source: &Plane) -> Vec<Mv> {
                     let at =
                         |at: usize, v: i32| (at + SMALL_BORDER).wrapping_add_signed(v as isize);
                     let samples = &reference[at(y, row) * stride + at(x, col)..];
-                    let size = (COARSE_BLOCK, COARSE_BLOCK);
+                    // Every other row
+                    let size = (COARSE_BLOCK, COARSE_BLOCK / 2);
                     // Small movements are better if nothing else differs.
-                    let sad = 16 * sad(block, width, samples, stride, size)
+                    let sad = 16 * sad(block, 2 * width, samples, 2 * stride, size)
                         + (row.abs() + col.abs()) as u32;
                     if sad < best.0 {
                         best = (sad, [row * 32, col * 32]);

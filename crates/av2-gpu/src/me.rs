@@ -9,7 +9,7 @@ use crate::{
 use std::sync::Arc;
 
 /// The search radius in samples.
-pub const RADIUS: u32 = 16;
+pub const RADIUS: u32 = 8;
 
 /// The same for small pictures, where all vectors are tried
 pub const SMALL_RADIUS: u32 = 16;
