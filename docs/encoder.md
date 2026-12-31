@@ -19,7 +19,9 @@ still run on the CPU.
    it is their turn (`implicit_output_frame`). A frame has up to 5 references.
    Up to four frames without others that refer to them are coded at the same time, and so are the two
    references before these. The header of the second one lists its references, because a decoder
-   would else also use the first one.
+   would else also use the first one. The first references of a group are coded together with the
+   last pictures of the group before, and the next group is prepared in the meantime. So
+   an encoder with groups returns pictures up to two groups later.
    For groups, `importance.rs` first searches where each 16x16 block comes from, and adds up
    how much later pictures save because of it. The quantizer of each frame follows from the
    average: if errors count twice as much, its index is 13 lower. Doing the same for each
