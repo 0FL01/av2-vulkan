@@ -110,7 +110,7 @@ impl Quantizers {
         }
         let mut residual = Residual::new(size, residual);
         let coefs = residual.forward((Tx1d::Dct, Tx1d::Dct));
-        let (cost, levels) = self.levels(plane, size, &coefs, residual.lost);
+        let (cost, levels) = self.levels(plane, size, &coefs, residual.lost, empty);
         let levels =
             levels.map(|values| Levels { values, tx_type: DCT, secondary: None, luma: None });
         if cost < empty { (cost, levels) } else { (empty, None) }
@@ -142,9 +142,10 @@ impl Quantizers {
             let type_bits = if tx_type == DCT { 1.0 } else { 4.0 };
             let mut consider =
                 |coefs: &[f32], lost: f32, secondary: Option<Secondary>, has: Option<usize>| {
-                    let (cost, levels) = self.levels(0, size, coefs, lost);
                     let bits = type_bits + if secondary.is_some() { 4.0 } else { 0.5 };
-                    let cost = cost + self.lambda * bits;
+                    let bits = self.lambda * bits;
+                    let (cost, levels) = self.levels(0, size, coefs, lost, best.0 - bits);
+                    let cost = cost + bits;
                     let Some(values) = levels.filter(|_| cost < best.0) else { return };
                     // Intra blocks with only the first coefficient always have the DCT.
                     let is_simple = tx_type == DCT && secondary.is_none();
@@ -190,27 +191,54 @@ impl Quantizers {
     }
 
     /// Chooses the levels of coefficients. Also returns the cost, which includes the squared errors
-    /// `lost`.
+    /// `lost`. There are none if the cost is above `limit`.
     fn levels(
         &self,
         plane: usize,
         size: TxSize,
         coefs: &[f32],
         lost: f32,
+        limit: f32,
     ) -> (f32, Option<Vec<i32>>) {
         let steps = self.orthonormal_steps(plane, size);
-        if coefs[0].abs() < 0.5 * steps[0] && !coefs.iter().any(|v| v.abs() >= 0.5 * steps[1]) {
+        // Each coefficient costs at least its square or the bits of a level.
+        let weight = self.weights[plane];
+        let most = LEAST_LEVEL_BITS * self.lambda;
+        let mut sums = [0.0f32; 8];
+        let (parts, rest) = coefs.as_chunks::<8>();
+        for part in parts {
+            for (sum, v) in sums.iter_mut().zip(part) {
+                *sum += (weight * v * v).min(most);
+            }
+        }
+        debug_assert!(rest.is_empty());
+        let least = sums.iter().sum::<f32>() + weight * lost + self.lambda * EMPTY_BITS;
+        if 0.9999 * least >= limit {
             return (f32::INFINITY, None);
         }
+        // The last diagonal with a level
         let (w, h) = size.coded_dims();
+        let mut last = (coefs[0].abs() >= 0.5 * steps[0]).then_some(0);
+        for (y, row) in coefs.chunks_exact(w).enumerate() {
+            for (part, coefs) in row.chunks_exact(4).enumerate().rev() {
+                let is_level = [0, 1, 2, 3].map(|i| coefs[i].abs() >= 0.5 * steps[1]);
+                if is_level != [false; 4] {
+                    let x = 4 * part + is_level.iter().rposition(|&v| v).unwrap_or(0);
+                    if x + y > 0 {
+                        last = last.max(Some(x + y));
+                    }
+                    break;
+                }
+            }
+        }
+        let Some(last) = last else { return (f32::INFINITY, None) };
         // Two more columns and rows make sure that there are neighbours.
         let stride = w + 2;
         let mut levels = vec![0i32; stride * (h + 2)];
-        let weight = self.weights[plane];
         // Relative to a residual without coefficients
         let mut cost = 0.0f32;
         let mut has_levels = false;
-        for diagonal in (0..w + h - 1).rev() {
+        for diagonal in (0..=last).rev() {
             for y in (diagonal + 1).saturating_sub(w)..h.min(diagonal + 1) {
                 let x = diagonal - y;
                 let coef = coefs[y * w + x].abs();
@@ -225,6 +253,11 @@ impl Quantizers {
                     + levels[at + 2]
                     + levels[at + 2 * stride];
                 let costs = LevelCosts::new(diagonal, near);
+                // One is farther away, and takes more bits.
+                if scaled < 0.5 {
+                    cost += self.lambda * costs.bits(0.0);
+                    continue;
+                }
                 let price = |level: f32, bits: f32| {
                     let error = (scaled - level) * step;
                     weight * (error * error - coef * coef) + self.lambda * bits
@@ -315,6 +348,9 @@ impl Quantizers {
         levels.iter().enumerate().map(dequantize).collect()
     }
 }
+
+/// The fewest bits of a level other than 0 in [`LEVEL_BITS`]
+const LEAST_LEVEL_BITS: f32 = 2.44;
 
 /// About how many bits the levels 0, 1 and 2 take, and each more, measured with streams of this
 /// encoder. By the sum of the levels around with twice the weight for the nearest two: 0, 1,
