@@ -16,7 +16,9 @@ use av2_dsp::inter::{self, Bounds, Position, Precision, Warp};
 use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
 use av2_dsp::plane::Plane;
 use av2_dsp::transform::TxSize;
-use rayon::prelude::*;
+use rayon::Scope;
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -100,9 +102,6 @@ const INTRA_TRIALS: usize = 3;
 
 /// The same for ways to predict a block from other pictures
 const MOTION_TRIALS: usize = 4;
-
-/// About how many ways to divide a superblock are tried at the same time
-const WAYS_AT_ONCE: usize = 3;
 
 pub fn tx_size(site: &Site) -> TxSize {
     TxSize::all().find(|tx| tx.dims() == (site.w, site.h)).expect("4 to 64")
@@ -769,6 +768,61 @@ impl State {
     }
 }
 
+/// A coded superblock
+struct Done {
+    at: (usize, usize),
+    tree: Tree,
+    samples: [Vec<u16>; 3],
+}
+
+/// The best way to code a superblock so far
+#[derive(Clone)]
+struct BestWay {
+    cost: f32,
+    way: usize,
+    done: Arc<Done>,
+}
+
+/// The position of a superblock, and the number and the plan of a way to code it
+type Way = ((usize, usize), usize, Known);
+
+/// How far the superblocks of a frame are
+struct Progress {
+    /// What is known about those that have not started
+    waiting: Vec<Option<Known>>,
+    /// By their order: those that most others wait for come first
+    ready: BTreeMap<(usize, usize, usize), Way>,
+    /// How many ways of each superblock are not tried yet, and the best one
+    tried: Vec<(usize, Option<BestWay>)>,
+    is_done: Vec<bool>,
+    done: Vec<Arc<Done>>,
+    /// States that no task uses, with how many of `done` they contain
+    states: Vec<(State, usize)>,
+}
+
+impl Progress {
+    /// Lets a superblock start if it exists, has not started, and those that it needs are done: the
+    /// ones on the left, and above on the right. Returns how many ways to code it there are.
+    fn start(&mut self, (column, row): (usize, usize), (columns, rows): (usize, usize)) -> usize {
+        if column >= columns || row >= rows {
+            return 0;
+        }
+        let index = row * columns + column;
+        let above = || self.is_done[(row - 1) * columns + (column + 1).min(columns - 1)];
+        if column > 0 && !self.is_done[index - 1] || row > 0 && !above() {
+            return 0;
+        }
+        let Some(known) = self.waiting[index].take() else { return 0 };
+        let at = (column * SUPERBLOCK, row * SUPERBLOCK);
+        let ways = known.ways(at);
+        self.tried[index].0 = ways.len();
+        for (way, known) in ways.into_iter().enumerate() {
+            self.ready.insert((column + 2 * row, row, way), (at, way, known));
+        }
+        self.tried[index].0
+    }
+}
+
 /// The samples of a block in all planes
 fn copy(planes: &[Plane; 3], (x, y): (usize, usize), size: BlockSize) -> [Vec<u16>; 3] {
     std::array::from_fn(|i| {
@@ -812,74 +866,99 @@ impl<'a> Analysis<'a> {
         Self { source, bit_depth, quant, inter }
     }
 
-    /// Finds the best way to code all superblocks. Those on a diagonal do not need each other, so
-    /// they are done at the same time. Also returns the decoded samples without filters.
-    /// `known` is what is known about each superblock before, if anything is.
+    /// Finds the best way to code all superblocks. Each starts as soon as those are done that it
+    /// needs. Also returns the decoded samples without filters. `known` is what is known about
+    /// each superblock before, if anything is.
     pub fn frame(&self, known: Option<Vec<Known>>) -> (Vec<Tree>, [Plane; 3]) {
         let (columns, rows) =
             (self.source[0].width / SUPERBLOCK, self.source[0].height / SUPERBLOCK);
-        let state = State {
+        let first = State {
             planes: self.source.clone(),
             field: Field::new(&self.source[0]),
             candidates: self.inter.map(|inter| inter.candidates.clone()),
         };
-        // Threads would spend most of their time on copies of the state if each superblock had its
-        // own. These all get the results of all superblocks.
-        let most = rows.min(columns.div_ceil(2)) * WAYS_AT_ONCE;
-        let most = most.min(rayon::current_num_threads());
-        let mut states = vec![state; most];
-        let mut trees = vec![None; rows * columns];
         let mut known = known.unwrap_or_default();
         known.resize_with(rows * columns, Known::default);
-        // A superblock needs the one above and to the right.
-        for diagonal in 0..columns + 2 * (rows - 1) {
-            let on_diagonal = (0..rows).filter_map(|row| {
-                let column = diagonal.checked_sub(2 * row).filter(|column| *column < columns)?;
-                let known = std::mem::take(&mut known[row * columns + column]);
-                let at = (column * SUPERBLOCK, row * SUPERBLOCK);
-                Some(
-                    known
-                        .ways(at)
-                        .into_iter()
-                        .enumerate()
-                        .map(move |(way, known)| (at, way, known)),
-                )
-            });
-            let left = Mutex::new(on_diagonal.flatten());
-            let next = || left.lock().unwrap_or_else(|e| e.into_inner()).next();
-            let work = |state: &mut State| {
-                let mut done = Vec::new();
-                while let Some((at, way, mut known)) = next() {
-                    let count = state.count();
-                    state.start_superblock(at);
-                    let (cost, tree) = self.superblock(state, &mut known, at);
-                    done.push((at, (cost, way), tree, copy(&state.planes, at, BlockSize::B64X64)));
-                    state.forget(count, at, BlockSize::B64X64);
-                }
-                done
-            };
-            let mut done: Vec<_> = states.par_iter_mut().flat_map_iter(work).collect();
-            // The candidates depend on the order. Only the best way counts.
-            done.sort_by(|((ax, ay), a, ..), ((bx, by), b, ..)| {
-                (ay, ax).cmp(&(by, bx)).then(a.0.total_cmp(&b.0)).then(a.1.cmp(&b.1))
-            });
-            done.dedup_by_key(|(at, ..)| *at);
-            states.par_iter_mut().for_each(|state| {
-                for (at, _, tree, samples) in &done {
-                    paste(&mut state.planes, *at, BlockSize::B64X64, samples);
-                    state.start_superblock(*at);
-                    state.store(tree);
-                    if let Some(candidates) = &mut state.candidates {
-                        candidates.finish_superblock((at.1 / 4, at.0 / 4));
-                    }
-                }
-            });
-            for ((x, y), _, tree, _) in done {
-                trees[y / SUPERBLOCK * columns + x / SUPERBLOCK] = Some(tree);
+        let mut progress = Progress {
+            waiting: known.into_iter().map(Some).collect(),
+            ready: BTreeMap::new(),
+            tried: vec![(0, None); rows * columns],
+            is_done: vec![false; rows * columns],
+            done: Vec::with_capacity(rows * columns),
+            states: Vec::new(),
+        };
+        let count = progress.start((0, 0), (columns, rows));
+        let progress = Mutex::new(progress);
+        rayon::scope(|scope| {
+            (0..count).for_each(|_| scope.spawn(|scope| self.next(scope, &progress, &first)));
+        });
+        let mut progress = progress.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut planes = first.planes;
+        progress.done.sort_by_key(|done| (done.at.1, done.at.0));
+        for done in &progress.done {
+            paste(&mut planes, done.at, BlockSize::B64X64, &done.samples);
+        }
+        (progress.done.iter().map(|done| done.tree.clone()).collect(), planes)
+    }
+
+    /// Tries a way to code a superblock. The last one of a superblock starts others.
+    fn next<'s>(&'s self, scope: &Scope<'s>, progress: &'s Mutex<Progress>, first: &'s State) {
+        let lock = || progress.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, way, mut known, state, news) = {
+            let mut progress = lock();
+            let (_, (at, way, known)) = progress.ready.pop_first().expect("one for each task");
+            // The state that was used last lacks the fewest superblocks.
+            let state = progress.states.pop();
+            let position = state.as_ref().map_or(0, |(_, position)| *position);
+            (at, way, known, state, progress.done[position..].to_vec())
+        };
+        let (mut state, position) = state.unwrap_or_else(|| (first.clone(), 0));
+        for done in &news {
+            paste(&mut state.planes, done.at, BlockSize::B64X64, &done.samples);
+            state.start_superblock(done.at);
+            state.store(&done.tree);
+            if let Some(candidates) = &mut state.candidates {
+                candidates.finish_superblock((done.at.1 / 4, done.at.0 / 4));
             }
         }
-        let planes = states.swap_remove(0).planes;
-        (trees.into_iter().flatten().collect(), planes)
+        let count = state.count();
+        state.start_superblock(at);
+        let (cost, tree) = self.superblock(&mut state, &mut known, at);
+        let samples = copy(&state.planes, at, BlockSize::B64X64);
+        state.forget(count, at, BlockSize::B64X64);
+
+        let (columns, rows) =
+            (self.source[0].width / SUPERBLOCK, self.source[0].height / SUPERBLOCK);
+        let count = {
+            let mut progress = lock();
+            progress.states.push((state, position + news.len()));
+            let (column, row) = (at.0 / SUPERBLOCK, at.1 / SUPERBLOCK);
+            let (left, best) = &mut progress.tried[row * columns + column];
+            let is_better = |best: &BestWay| {
+                cost.total_cmp(&best.cost).then(way.cmp(&best.way)) == Ordering::Less
+            };
+            if best.as_ref().is_none_or(is_better) {
+                *best = Some(BestWay { cost, way, done: Arc::new(Done { at, tree, samples }) });
+            }
+            *left -= 1;
+            match best.take_if(|_| *left == 0) {
+                Some(best) => {
+                    progress.done.push(best.done);
+                    progress.is_done[row * columns + column] = true;
+                    // These may have waited only for this one: on the right, and below on the left.
+                    let mut count = progress.start((column + 1, row), (columns, rows));
+                    if column > 0 {
+                        count += progress.start((column - 1, row + 1), (columns, rows));
+                    }
+                    if column + 1 == columns {
+                        count += progress.start((column, row + 1), (columns, rows));
+                    }
+                    count
+                }
+                None => 0,
+            }
+        };
+        (0..count).for_each(|_| scope.spawn(move |scope| self.next(scope, progress, first)));
     }
 
     fn superblock(&self, state: &mut State, known: &mut Known, at: (usize, usize)) -> (f32, Tree) {
