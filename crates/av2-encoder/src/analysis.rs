@@ -6,7 +6,7 @@ use crate::transform::satd;
 use crate::warp;
 use av2_bitstream::ref_frame::TIP;
 use av2_bitstream::{
-    BlockPartition, BlockSize, Cfl, DEFAULT_WARP_PARAMS, Motion, MotionCandidates, Moved, UNSCALED,
+    BlockSize, Cfl, DEFAULT_WARP_PARAMS, Motion, MotionCandidates, Moved, Partition, UNSCALED,
     WarpChoice, WarpParams, interp_filter, likely_y_modes, tip_part,
 };
 use av2_decoder::warp_limits;
@@ -54,7 +54,7 @@ pub enum Tree {
         levels: Arc<[Option<Levels>; 3]>,
     },
     /// An upper and a lower half, or a left and a right half
-    Halves { size: BlockSize, partition: BlockPartition, parts: Box<[Tree; 2]> },
+    Parts { size: BlockSize, partition: Partition, parts: Vec<Tree> },
 }
 
 pub fn is_smooth(mode: u8) -> bool {
@@ -249,19 +249,29 @@ pub fn residual(source: &Plane, plane: &Plane, site: &Site) -> Vec<f32> {
     residual
 }
 
-/// The size of each half, and the position of the second one
-fn halves(size: BlockSize, partition: BlockPartition) -> Option<(BlockSize, (usize, usize))> {
+/// The ways to divide a block, and about how many bits each takes
+const PARTITIONS: [(Partition, f32); 8] = [
+    (Partition::Horz, 2.0),
+    (Partition::Vert, 2.0),
+    (Partition::Horz3, 3.0),
+    (Partition::Vert3, 3.0),
+    (Partition::Horz4A, 5.0),
+    (Partition::Horz4B, 5.0),
+    (Partition::Vert4A, 5.0),
+    (Partition::Vert4B, 5.0),
+];
+
+/// The parts of a block with their positions in it, if none is too small
+fn parts(size: BlockSize, partition: Partition) -> Option<Vec<((usize, usize), BlockSize)>> {
     let (w, h) = (size.width(), size.height());
     if (w / h).max(h / w) == 8 {
         return None;
     }
-    let (half, offset) = match partition {
-        BlockPartition::None => return None,
-        BlockPartition::Horz => ((w, h / 2), (0, h / 2)),
-        BlockPartition::Vert => ((w / 2, h), (w / 2, 0)),
+    let is_allowed = |size: &BlockSize| {
+        let (w, h) = (size.width(), size.height());
+        w.min(h) >= MIN_BLOCK && (w / h).max(h / w) <= 8
     };
-    let half = BlockSize::from_dims(half).filter(|_| half.0.min(half.1) >= MIN_BLOCK)?;
-    Some((half, offset))
+    partition.parts(size).filter(|parts| parts.iter().all(|(_, size)| is_allowed(size)))
 }
 
 /// How many bits more an intra block takes in an inter frame
@@ -298,7 +308,7 @@ struct Known {
     /// The best trees, with the blocks of the superblock before them, their cost and samples
     trees: HashMap<(Area, Vec<Option<Cell>>), Best>,
     /// How areas were divided when they were reached first
-    plans: HashMap<Area, BlockPartition>,
+    plans: HashMap<Area, (Partition, f32)>,
     /// The best vector for each reference, with its cost
     searches: HashMap<Area, Vec<(f32, Mv)>>,
     pairs: HashMap<(Area, [i8; 2]), Vectors>,
@@ -627,7 +637,7 @@ impl State {
     /// Adds the blocks of a tree without their samples.
     fn store(&mut self, tree: &Tree) {
         match tree {
-            Tree::Halves { parts, .. } => parts.iter().for_each(|part| self.store(part)),
+            Tree::Parts { parts, .. } => parts.iter().for_each(|part| self.store(part)),
             &Tree::Block { at, size, choice, .. } => {
                 self.field.fill(at, size, Some(choice));
                 if let Some(candidates) = &mut self.candidates {
@@ -770,15 +780,16 @@ impl<'a> Analysis<'a> {
         let count = state.candidates.as_ref().map_or(0, |candidates| candidates.count());
         // Other blocks around it seldom change how an area is best divided.
         let plan = known.plans.get(&((x, y), size)).copied();
-        if let Some(plan) = plan.filter(|plan| *plan != BlockPartition::None) {
-            let starts = self.starts_of_halves(known, ((x, y), size), starts);
-            let (half, offset) = halves(size, plan).expect("was possible before");
-            let (cost, first) = self.tree(state, known, (x, y), half, &starts);
-            let second = (x + offset.0, y + offset.1);
-            let (more, second) = self.tree(state, known, second, half, &starts);
-            let parts = Box::new([first, second]);
-            let cost = cost + more + 2.0 * self.quant.lambda;
-            return (cost, Tree::Halves { size, partition: plan, parts });
+        if let Some((plan, bits)) = plan.filter(|(plan, _)| *plan != Partition::None) {
+            let starts = self.starts_of_parts(known, ((x, y), size), starts);
+            let (mut cost, mut trees) = (bits * self.quant.lambda, Vec::new());
+            for (offset, part) in parts(size, plan).expect("was possible before") {
+                let at = (x + offset.0, y + offset.1);
+                let (more, tree) = self.tree(state, known, at, part, &starts);
+                cost += more;
+                trees.push(tree);
+            }
+            return (cost, Tree::Parts { size, partition: plan, parts: trees });
         }
         let lambda = self.quant.lambda;
         let inter =
@@ -811,23 +822,36 @@ impl<'a> Analysis<'a> {
         if is_done || plan.is_some() {
             return best;
         }
-        let starts = self.starts_of_halves(known, ((x, y), size), starts);
+        let starts = self.starts_of_parts(known, ((x, y), size), starts);
         let mut best_samples = copy(&state.planes, (x, y), size);
         let mut is_best = true;
-        for partition in [BlockPartition::Horz, BlockPartition::Vert] {
-            let Some((half, offset)) = halves(size, partition) else { continue };
-            is_best = false;
-            state.forget(count, (x, y), size);
-            let (cost, first) = self.tree(state, known, (x, y), half, &starts);
-            let cost = cost + 2.0 * lambda;
-            if cost >= best.0 {
+        let mut best_bits = 0.0;
+        for (partition, bits) in PARTITIONS {
+            // More than two parts seldom help where halves in the same direction do not.
+            let is_half = matches!(partition, Partition::Horz | Partition::Vert);
+            let helps = |tree: &Tree| match tree {
+                Tree::Parts { partition: other, .. } => other.is_vert() == partition.is_vert(),
+                Tree::Block { .. } => false,
+            };
+            if !is_half && !helps(&best.1) {
                 continue;
             }
-            let second = (x + offset.0, y + offset.1);
-            let (more, second) = self.tree(state, known, second, half, &starts);
-            if cost + more < best.0 {
-                let parts = Box::new([first, second]);
-                best = (cost + more, Tree::Halves { size, partition, parts });
+            let Some(divided) = parts(size, partition) else { continue };
+            is_best = false;
+            state.forget(count, (x, y), size);
+            let (mut cost, mut trees) = (bits * lambda, Vec::new());
+            for (offset, part) in divided {
+                let at = (x + offset.0, y + offset.1);
+                let (more, tree) = self.tree(state, known, at, part, &starts);
+                cost += more;
+                trees.push(tree);
+                if cost >= best.0 {
+                    break;
+                }
+            }
+            if cost < best.0 {
+                best = (cost, Tree::Parts { size, partition, parts: trees });
+                best_bits = bits;
                 best_samples = copy(&state.planes, (x, y), size);
                 is_best = true;
             }
@@ -838,15 +862,15 @@ impl<'a> Analysis<'a> {
             state.store(&best.1);
         }
         let plan = match best.1 {
-            Tree::Block { .. } => BlockPartition::None,
-            Tree::Halves { partition, .. } => partition,
+            Tree::Block { .. } => Partition::None,
+            Tree::Parts { partition, .. } => partition,
         };
-        known.plans.insert(((x, y), size), plan);
+        known.plans.insert(((x, y), size), (plan, best_bits));
         best
     }
 
-    /// The halves of an area begin with the vectors that were found for the whole.
-    fn starts_of_halves(&self, known: &Known, area: Area, starts: &[Vec<Mv>]) -> Vec<Vec<Mv>> {
+    /// The parts of an area begin with the vectors that were found for the whole.
+    fn starts_of_parts(&self, known: &Known, area: Area, starts: &[Vec<Mv>]) -> Vec<Vec<Mv>> {
         let with_found = |((_, mv), starts): (&(f32, Mv), &Vec<Mv>)| {
             [mv].into_iter().chain(starts).copied().take(3).collect()
         };

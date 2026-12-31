@@ -14,7 +14,8 @@ pub use coefs::transform_types;
 pub(crate) use coefs::{LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS, max_level};
 pub(crate) use inter::MV_PRECISION_EIGHTH_PEL;
 pub(crate) use modes::{DEFAULT_MODE_LIST_UV, intra_y_mode};
-pub(crate) use partition::allowed_halves;
+pub use partition::Partition;
+pub(crate) use partition::allowed_parts;
 
 use crate::block::*;
 use crate::frame::{WIENER_NS_TAPS_K, WIENER_NS_TAPS_MIN, WienerNs};

@@ -35,7 +35,8 @@ still run on the CPU.
    source, it solves for the movement and either zoom and rotation, or four free parameters. It
    starts from the vector and from the warp of a neighbor. A difference of brightness is left out
    of the model, since it takes few bits as a coefficient.
-2. `analysis.rs` divides each superblock into blocks of 64x64 to 8x8 samples, by halves in
+2. `analysis.rs` divides each superblock into blocks of 64x64 to 8x8 samples, by halves (and where these
+   help, by three or four parts) in
    both directions, and chooses intra modes, one motion vector, the average of two
    references, or the interpolation along the motion field (TIP). Costs are squared errors plus an estimate of the bits. All decisions use decoded
    neighbors and the candidate vectors that the decoder will have, so a superblock needs those to
@@ -78,10 +79,11 @@ range that both reach. The clips are small and short, because this build of AVM 
 With `--cpu-used=5` AVM itself needs about 1% less luma data than with 9, and with 2 about 12%
 less for luma and 14% less for chroma.
 
-With pictures ahead of time AVM is still better: with `--lag-in-frames=19` against groups of 16,
-25 frames of the parts b and c of the film take 5% more luma data, part d 4% less, and
-all of them on average 3% less chroma data than AVM with `--cpu-used=9`. Single key frames (5 pictures of the film) take 4% more for luma and 22% less for
-chroma.
+With pictures ahead of time both are about the same: with `--lag-in-frames=19` against groups of 16,
+25 frames of the parts b and c of the film take 3% more luma data, part d 4% less (0.3% more on
+average), and all of them on average 5% less chroma data than AVM with `--cpu-used=9`. Before
+the blocks with more than two parts, single key frames (5 pictures of the film) took 4% more for
+luma and 22% less for chroma.
 
 Earlier versions of this encoder had a wrong scale of the forward transform, which limited
 luma to about 34 dB on key frames of the same film.
@@ -89,7 +91,7 @@ luma to about 34 dB on key frames of the same film.
 ## What is missing
 
 - transforms with an identity, and transform partitions
-- blocks with three or four parts, or with sides of 4 samples
+- blocks with sides of 4 samples, and separate blocks for chroma
 - warps that are fitted to neighbors or continue them, and compound types other than averages
 - no gain in the comparison with AVM: brightness of blocks from their neighbors (BAWP), and data
   driven transforms (DDT)

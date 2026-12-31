@@ -1,7 +1,7 @@
 //! Turns the blocks of a frame into symbols.
 use crate::analysis::{Choice, Chroma, Tree, joint_mode, tx_of};
 use crate::recon::Levels;
-use av2_bitstream::{BlockPartition, InterHeader, TileSymbols};
+use av2_bitstream::{InterHeader, Partition, TileSymbols};
 use av2_dsp::transform::TxSize;
 
 /// Codes the superblocks of a tile in order.
@@ -33,13 +33,13 @@ impl<'a> Coder<'a> {
 
     fn tree(&mut self, tree: &Tree) {
         let (&at, &size, choice, levels) = match tree {
-            Tree::Halves { size, partition, parts } => {
+            Tree::Parts { size, partition, parts } => {
                 self.symbols.partition(*size, *partition);
                 return parts.iter().for_each(|part| self.tree(part));
             }
             Tree::Block { at, size, choice, levels } => (at, size, choice, levels),
         };
-        self.symbols.partition(size, BlockPartition::None);
+        self.symbols.partition(size, Partition::None);
         let dims = (size.width(), size.height());
         let mut own = 0;
         let mut is_skipped = false;

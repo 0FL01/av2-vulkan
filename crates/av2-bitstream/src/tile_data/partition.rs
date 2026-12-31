@@ -3,9 +3,12 @@ use super::*;
 use crate::tables::lookup::{H_PARTITION_MIDSIZE, PARTITION_SUBSIZE};
 use BlockSize as B;
 
-/// Partition types, in the order of the specification.
+/// How a block is divided, in the order of the specification: not, in halves, in one quarter, two
+/// quarters side by side and another quarter, or in 1/8, 1/4, 1/2 (A) or 1/2, 1/4 (B), and 1/8 of
+/// it. All parts have the full width with `Horz`, and the full height with `Vert`. `Split` leads
+/// to four squares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Partition {
+pub enum Partition {
     None,
     Horz,
     Vert,
@@ -23,12 +26,47 @@ const PARTITIONS: [Partition; 10] =
     [None, Horz, Vert, Horz3, Vert3, Horz4A, Horz4B, Vert4A, Vert4B, Split];
 
 impl Partition {
-    fn is_horz(self) -> bool {
+    pub fn is_horz(self) -> bool {
         matches!(self, Horz | Horz3 | Horz4A | Horz4B)
     }
 
-    fn is_vert(self) -> bool {
+    pub fn is_vert(self) -> bool {
         matches!(self, Vert | Vert3 | Vert4A | Vert4B)
+    }
+
+    /// The positions of the parts of a block in luma samples, and their sizes, if the size can be
+    /// divided like this
+    pub fn parts(self, size: B) -> Option<Vec<((usize, usize), B)>> {
+        let sub = self.subsize(size)?;
+        let (w, h) = (size.width(), size.height());
+        let half = if self.is_horz() { Horz } else { Vert };
+        Some(match self {
+            None => return Option::None,
+            Horz => vec![((0, 0), sub), ((0, h / 2), sub)],
+            Vert => vec![((0, 0), sub), ((w / 2, 0), sub)],
+            Horz3 | Vert3 => {
+                let middle = midsize(size).ok()?;
+                let [second, third, last] = if self == Horz3 {
+                    [(0, h / 4), (w / 2, h / 4), (0, h / 4 * 3)]
+                } else {
+                    [(w / 4, 0), (w / 4, h / 2), (w / 4 * 3, 0)]
+                };
+                vec![((0, 0), sub), (second, middle), (third, middle), (last, sub)]
+            }
+            Horz4A | Horz4B | Vert4A | Vert4B => {
+                let big = half.subsize(size)?;
+                let medium = half.subsize(big)?;
+                let parts = uneven_parts(self, [sub, medium, big]);
+                let at = |eighths| {
+                    if half == Horz { (0, h / 8 * eighths) } else { (w / 8 * eighths, 0) }
+                };
+                parts.map(|(start, part)| (at(start), part)).to_vec()
+            }
+            Split => {
+                let at = [(0, 0), (w / 2, 0), (0, h / 2), (w / 2, h / 2)];
+                at.map(|at| (at, sub)).to_vec()
+            }
+        })
     }
 
     fn subsize(self, size: B) -> Option<B> {
@@ -36,18 +74,31 @@ impl Partition {
     }
 }
 
-/// Whether a block of at least 8x8 samples inside the frame can be divided by a horizontal and
-/// by a vertical line, in the shared tree of a sequence that allows blocks 8 times as long as
-/// wide.
-pub(crate) fn allowed_halves(size: B) -> [bool; 2] {
-    [Horz, Vert].map(|partition| {
-        // The longest blocks are never divided.
-        size < B::B4X32
-            && partition.subsize(size).is_some_and(|sub| {
-                let (w, h) = (sub.width(), sub.height());
-                (w / h).max(h / w) <= 8
-            })
+/// Whether a block of at least 8x8 samples inside the frame can be divided into halves, with two
+/// quarters, and into uneven parts, first all from top to bottom and then all from left to right.
+/// This is for the shared tree of a sequence that allows all of these, and blocks 8 times as long
+/// as wide.
+pub(crate) fn allowed_parts(size: B) -> [[bool; 3]; 2] {
+    [[Horz, Horz3, Horz4A], [Vert, Vert3, Vert4A]].map(|kinds| {
+        kinds.map(|partition| {
+            // The longest blocks are never divided.
+            size < B::B4X32
+                && partition.subsize(size).is_some_and(|sub| {
+                    let (w, h) = (sub.width(), sub.height());
+                    (w / h).max(h / w) <= 8
+                })
+        })
     })
+}
+
+/// Where the blocks of an uneven partition start, in eighths of the whole, and their sizes, which
+/// are given from the smallest
+fn uneven_parts(partition: Partition, [small, medium, big]: [B; 3]) -> [(usize, B); 4] {
+    if matches!(partition, Horz4A | Vert4A) {
+        [(0, small), (1, medium), (3, big), (7, small)]
+    } else {
+        [(0, small), (1, big), (5, medium), (7, small)]
+    }
 }
 
 /// What the luma tree of a 64x64 block tells its chroma tree.
@@ -234,13 +285,7 @@ impl<S: Symbols> TileParser<'_, S> {
                 let half = if partition.is_horz() { Horz } else { Vert };
                 let big = half.subsize(size).ok_or(Error::Invalid("partition"))?;
                 let medium = half.subsize(big).ok_or(Error::Invalid("partition"))?;
-                // Sizes and offsets are in eighths of the block.
-                let parts = if matches!(partition, Horz4A | Vert4A) {
-                    [(0, sub), (1, medium), (3, big), (7, sub)]
-                } else {
-                    [(0, sub), (1, big), (5, medium), (7, sub)]
-                };
-                for (start, part) in parts {
+                for (start, part) in uneven_parts(partition, [sub, medium, big]) {
                     let (r, c) = if partition.is_horz() {
                         (r + start * (h4 / 8), c)
                     } else {

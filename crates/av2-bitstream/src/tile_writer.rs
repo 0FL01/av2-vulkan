@@ -5,8 +5,8 @@ use crate::block::{
 };
 use crate::symbol_writer::Replay;
 use crate::tile_data::{
-    DEFAULT_MODE_LIST_UV, LF_NUM_BASE_LEVELS, MV_PRECISION_EIGHTH_PEL, NUM_BASE_LEVELS,
-    TileContext, allowed_halves, intra_y_mode, max_level, parse_tile,
+    DEFAULT_MODE_LIST_UV, LF_NUM_BASE_LEVELS, MV_PRECISION_EIGHTH_PEL, NUM_BASE_LEVELS, Partition,
+    TileContext, allowed_parts, intra_y_mode, max_level, parse_tile,
 };
 use crate::{
     Cdfs, FrameHeader, InterHeader, ParsedFrame, RefSlots, Result, SequenceHeader, TipFrameMode,
@@ -23,16 +23,6 @@ use std::sync::Arc;
 /// of symbols differ.
 #[derive(Clone, Debug, Default)]
 pub struct TileSymbols(Vec<u8>);
-
-/// How a block is divided.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BlockPartition {
-    None,
-    /// An upper and a lower half
-    Horz,
-    /// A left and a right half
-    Vert,
-}
 
 /// The transform of a luma block without identities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,16 +84,38 @@ impl TileSymbols {
         self.0.extend((0..bits).rev().map(|bit| (value >> bit & 1) as u8));
     }
 
-    /// Needs a block inside the frame with 8x8 to 64x64 samples, and a sequence without
-    /// separate trees and extended partitions. Blocks 8 times as long as wide cannot be divided.
-    pub fn partition(&mut self, size: BlockSize, partition: BlockPartition) {
-        let allowed = allowed_halves(size);
-        if allowed == [false; 2] {
-            return debug_assert_eq!(partition, BlockPartition::None);
+    /// Needs a block inside the frame with 8x8 to 64x64 samples, and a sequence without separate
+    /// trees, but with extended and uneven partitions. Blocks 8 times as long as wide cannot be
+    /// divided.
+    pub fn partition(&mut self, size: BlockSize, partition: Partition) {
+        use Partition::*;
+        let allowed = allowed_parts(size);
+        let [horz, vert] = allowed.map(|kinds| kinds.contains(&true));
+        if !horz && !vert {
+            return debug_assert_eq!(partition, None);
         }
-        self.push(usize::from(partition != BlockPartition::None));
-        if partition != BlockPartition::None && allowed == [true; 2] {
-            self.push(usize::from(partition == BlockPartition::Vert));
+        self.push(usize::from(partition != None));
+        if partition == None {
+            return;
+        }
+        let is_vert = partition.is_vert();
+        if horz && vert {
+            self.push(is_vert.into());
+        }
+        let [plain, three, four] = allowed[usize::from(is_vert)];
+        let is_plain = matches!(partition, Horz | Vert);
+        if plain && (three || four) {
+            self.push((!is_plain).into());
+        }
+        if is_plain {
+            return;
+        }
+        let is_uneven = !matches!(partition, Horz3 | Vert3);
+        if three && four {
+            self.push(is_uneven.into());
+        }
+        if is_uneven {
+            self.push(matches!(partition, Horz4B | Vert4B).into());
         }
     }
 

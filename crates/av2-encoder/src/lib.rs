@@ -250,6 +250,8 @@ impl Encoder {
         let mut sequence = SequenceHeader::simple(size, bit_depth, ChromaFormat::Yuv420);
         let crop = |size: usize| coded(size) - size as u32;
         sequence.cropping_window = [0, crop(width), 0, crop(height)];
+        sequence.enable_ext_partitions = true;
+        sequence.enable_uneven_4way_partitions = true;
         sequence.enable_intra_edge_filter = true;
         sequence.enable_ibp = true;
         sequence.enable_intra_ist = true;
