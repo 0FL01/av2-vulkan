@@ -98,6 +98,9 @@ const OPTIONS: usize = 4;
 /// The number of intra modes whose residual is coded to find the best one.
 const INTRA_TRIALS: usize = 3;
 
+/// The same for ways to predict a block from other pictures
+const MOTION_TRIALS: usize = 4;
+
 /// About how many ways to divide a superblock are tried at the same time
 const WAYS_AT_ONCE: usize = 3;
 
@@ -399,6 +402,8 @@ pub struct Known {
     /// The best vector in the interpolation
     pub tips: HashMap<Area, Mv>,
     trials: HashMap<(Area, Vectors), Trial>,
+    /// Sums of transformed luma differences
+    rough: HashMap<(Area, Vectors), f32>,
     /// The warps that were fitted for a reference, by what they started from
     fits: HashMap<FitKey, Vec<Fitted>>,
 }
@@ -536,27 +541,26 @@ pub struct Inter<'a> {
 }
 
 impl Inter<'_> {
-    /// The difference between the source and the prediction of each plane.
-    pub fn residuals(
+    /// The difference between the source and the prediction of a plane.
+    pub fn residual(
         &self,
         source: &[Plane; 3],
         bit_depth: u32,
         (at, size): ((usize, usize), (usize, usize)),
         vectors: &Vectors,
-    ) -> [Vec<f32>; 3] {
-        std::array::from_fn(|plane| {
-            let ss = usize::from(plane > 0);
-            let ((x, y), (w, h)) = ((at.0 >> ss, at.1 >> ss), (size.0 >> ss, size.1 >> ss));
-            let source = &source[plane];
-            let rows = source.data[y * source.stride + x..].chunks(source.stride).take(h);
-            let samples = self.prediction(plane, bit_depth, ((x, y), (w, h)), vectors);
-            let mut residual = Vec::with_capacity(w * h);
-            for (a, b) in rows.zip(samples.chunks(w)) {
-                let pairs = a[..w].iter().zip(b);
-                residual.extend(pairs.map(|(&a, &b)| f32::from(a) - f32::from(b)));
-            }
-            residual
-        })
+        plane: usize,
+    ) -> Vec<f32> {
+        let ss = usize::from(plane > 0);
+        let ((x, y), (w, h)) = ((at.0 >> ss, at.1 >> ss), (size.0 >> ss, size.1 >> ss));
+        let source = &source[plane];
+        let rows = source.data[y * source.stride + x..].chunks(source.stride).take(h);
+        let samples = self.prediction(plane, bit_depth, ((x, y), (w, h)), vectors);
+        let mut residual = Vec::with_capacity(w * h);
+        for (a, b) in rows.zip(samples.chunks(w)) {
+            let pairs = a[..w].iter().zip(b);
+            residual.extend(pairs.map(|(&a, &b)| f32::from(a) - f32::from(b)));
+        }
+        residual
     }
 
     /// The interpolation between the nearest references, for a block with the vector `mv`
@@ -1268,7 +1272,7 @@ impl<'a> Analysis<'a> {
         let has_both = (1..count).any(|reference| is_past(reference) != is_past(0));
         let reference_bits = ReferenceBits::new(around, count, has_both, inter.has_tip);
         let find = |refs: [i8; 2]| candidates.find((at.1 / 4, at.0 / 4), size, refs);
-        let Known { searches, pairs, tips, trials, fits, kinds, warps: models, .. } = known;
+        let Known { searches, pairs, tips, trials, rough, fits, kinds, warps: models, .. } = known;
         let kinds = kinds.get(&(at, size)).copied().unwrap_or([true; 6]);
         let coarse = |mv: Mv| mv.map(|v| v / inter.step * inter.step);
         let near: Vec<[Mv; 2]> = (0..count as i8)
@@ -1289,21 +1293,14 @@ impl<'a> Analysis<'a> {
         let mut order: Vec<usize> = (0..count).collect();
         order.sort_by(|&a, &b| searches[a].0.total_cmp(&searches[b].0));
 
-        let mut best: Option<Block> = None;
+        // Ways to code it, with their bits
+        let mut found: Vec<(Vectors, Motion, f32)> = Vec::new();
         let mut consider = |wanted: Vectors, base: f32, limit: usize| {
             let mut options = motion::options(&wanted, inter.step, find);
             options.sort_by(|a, b| a.2.total_cmp(&b.2));
-            let is_wanted = |vectors: &Vectors| *vectors == wanted;
             for (i, (motion, vectors, bits)) in options.into_iter().enumerate() {
-                if i >= limit && !is_wanted(&vectors) {
-                    continue;
-                }
-                let trial = trials
-                    .entry(((at, size), vectors))
-                    .or_insert_with(|| self.with_vectors(inter, at, size, &vectors));
-                let cost = trial.cost + self.quant.lambda * (base + bits);
-                if best.as_ref().is_none_or(|best| cost < best.cost) {
-                    best = Some(Block { cost, vectors, motion, trial: trial.clone() });
+                if i < limit || vectors == wanted {
+                    found.push((vectors, motion, base + bits));
                 }
             }
         };
@@ -1337,11 +1334,7 @@ impl<'a> Analysis<'a> {
             });
             consider(vectors, reference_bits.pair(pair), OPTIONS);
         }
-        let mut trial = |vectors: Vectors| {
-            let new = || self.with_vectors(inter, at, size, &vectors);
-            trials.entry(((at, size), vectors)).or_insert_with(new).clone()
-        };
-        let mut warped: Vec<Block> = Vec::new();
+        let first_warp = found.len();
         for (&reference, _) in order.iter().zip(&kinds[4..]).filter(|(_, kind)| **kind) {
             let base = reference_bits.single(reference);
             let warps = candidates.warps((at.1 / 4, at.0 / 4), size, reference as i8);
@@ -1366,36 +1359,46 @@ impl<'a> Analysis<'a> {
             });
             for fitted in fitted {
                 let vectors = fitted.vectors;
-                let trial = trial(vectors);
                 let bits = base + motion::NEW_WARP_BITS + fitted.bits;
-                let cost = trial.cost + self.quant.lambda * bits;
                 let motion = Motion {
                     refs,
                     candidates: [fitted.candidate, 0],
                     differences: [Some(fitted.difference), None],
                     warp: Some(WarpChoice::Difference(fitted.delta)),
                 };
-                warped.push(Block { cost, vectors, motion, trial });
+                found.push((vectors, motion, bits));
             }
             for (i, (mv, params)) in warps.into_iter().enumerate() {
                 // The others are no better than vectors.
                 let is_warp = params[2..] != DEFAULT_WARP_PARAMS[2..];
                 let vectors = Vectors { refs, mvs: [mv, [0; 2]], warp: Some(params) };
-                if !is_warp || warped.iter().any(|known| known.vectors == vectors) {
+                if !is_warp || found[first_warp..].iter().any(|known| known.0 == vectors) {
                     continue;
                 }
-                let trial = trial(vectors);
-                let cost = trial.cost + self.quant.lambda * (base + motion::WARP_BITS[i]);
                 let motion = Motion {
                     refs,
                     candidates: [0; 2],
                     differences: [None; 2],
                     warp: Some(WarpChoice::Inherited(i as u8)),
                 };
-                warped.push(Block { cost, vectors, motion, trial });
+                found.push((vectors, motion, base + motion::WARP_BITS[i]));
             }
         }
-        let blocks = warped.into_iter().chain(best);
+        // Only the best by a rough estimate are worth a trial.
+        let mut order: Vec<(f32, usize)> = Vec::with_capacity(found.len());
+        for (i, (vectors, _, bits)) in found.iter().enumerate() {
+            let estimate = *rough.entry(((at, size), *vectors)).or_insert_with(|| {
+                satd(&inter.residual(self.source, self.bit_depth, (at, dims), vectors, 0), dims.0)
+            });
+            order.push((estimate + lambda * bits, i));
+        }
+        order.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let blocks = order.into_iter().take(MOTION_TRIALS).map(|(_, i)| {
+            let (vectors, motion, bits) = found[i];
+            let new = || self.with_vectors(inter, at, size, &vectors);
+            let trial = trials.entry(((at, size), vectors)).or_insert_with(new).clone();
+            Block { cost: trial.cost + self.quant.lambda * bits, vectors, motion, trial }
+        });
         blocks.min_by(|a, b| a.cost.total_cmp(&b.cost)).expect("there is a reference")
     }
 
@@ -1407,7 +1410,10 @@ impl<'a> Analysis<'a> {
         vectors: &Vectors,
     ) -> Trial {
         let dims = (size.width(), size.height());
-        let residuals = inter.residuals(self.source, self.bit_depth, (at, dims), vectors);
+        let area = (at, dims);
+        let residuals: [Vec<f32>; 3] = std::array::from_fn(|plane| {
+            inter.residual(self.source, self.bit_depth, area, vectors, plane)
+        });
         let (mut cost, mut skip) = (0.0, true);
         let levels = std::array::from_fn(|plane| {
             let residual = &residuals[plane];

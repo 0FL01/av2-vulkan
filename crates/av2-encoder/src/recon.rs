@@ -82,6 +82,8 @@ impl Quantizers {
             tip_bits: 0.0,
             pair_bits: [[0.0; 8]; 8],
             past: [0.0; 8],
+            intra_bits: 0.0,
+            intra_most: 0.0,
         }
     }
 

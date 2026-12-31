@@ -1,4 +1,5 @@
 //! Fits affine models to blocks: movement, zoom, rotation and shear.
+use crate::SUPERBLOCK;
 use crate::analysis::Inter;
 use crate::motion::{self, Mv, Vectors};
 use crate::transform::satd;
@@ -194,6 +195,20 @@ fn nearest(near: &[[Mv; 2]], moved: [f32; 2], step: i32) -> Option<(usize, Mv, f
     ways.min_by(|a, b| a.2.total_cmp(&b.2))
 }
 
+/// How many products are added at the same time
+const LANES: usize = 8;
+
+/// The sum of the products of two rows with a multiple of [`LANES`] numbers
+fn product(a: &[f32], b: &[f32]) -> f32 {
+    let mut sums = [0.0f32; LANES];
+    for (a, b) in a.as_chunks::<LANES>().0.iter().zip(b.as_chunks::<LANES>().0) {
+        for i in 0..LANES {
+            sums[i] += a[i] * b[i];
+        }
+    }
+    sums.iter().sum()
+}
+
 /// The change of the parameters that would remove most of the residual, if the samples were a
 /// plane around each position. `terms` has how much each parameter changes a sample with a
 /// gradient and a distance from the center. The first two are the movement.
@@ -207,26 +222,34 @@ fn improvement<const N: usize>(
     let mut right_side = [0.0f32; N];
     for Part { predicted, residual, width, scale } in parts {
         let (w, h) = (*width, predicted.len() / width);
-        let value = |x: usize, y: usize| f32::from(predicted[y * w + x]);
         let mut sums = [0.0f32; N];
         let mut sum_of_differences = 0.0f32;
+        // The terms and differences of a row of samples, with zeros behind them
+        let mut of_row = [[0.0f32; SUPERBLOCK]; N];
+        let mut differences = [0.0f32; SUPERBLOCK];
+        let len = w.next_multiple_of(LANES);
+        let row = |y: usize| &predicted[y * w..][..w];
         for y in 0..h {
             let (up, down) = (y.saturating_sub(1), (y + 1).min(h - 1));
+            let (above, own, below) = (row(up), row(y), row(down));
+            let vertical = 1.0 / ((down - up) as f32 * scale);
+            let from = |v: usize, center: f32| (v as f32 + 0.5) * scale - center;
             for x in 0..w {
                 let (left, right) = (x.saturating_sub(1), (x + 1).min(w - 1));
-                let gx = (value(right, y) - value(left, y)) / ((right - left) as f32 * scale);
-                let gy = (value(x, down) - value(x, up)) / ((down - up) as f32 * scale);
-                let from = |v: usize, center: f32| (v as f32 + 0.5) * scale - center;
+                let gx = f32::from(own[right]) - f32::from(own[left]);
+                let gx = gx / ((right - left) as f32 * scale);
+                let gy = (f32::from(below[x]) - f32::from(above[x])) * vertical;
                 let terms = terms([gx, gy], [from(x, center[0]), from(y, center[1])]);
-                let difference = residual[y * w + x];
-                sums.iter_mut().zip(terms).for_each(|(sum, term)| *sum += term);
-                sum_of_differences += difference;
-                for ((row, sum), a) in matrix.iter_mut().zip(&mut right_side).zip(terms) {
-                    for (sum, b) in row.iter_mut().zip(terms) {
-                        *sum += a * b;
-                    }
-                    *sum += a * difference;
+                of_row.iter_mut().zip(terms).for_each(|(row, term)| row[x] = term);
+            }
+            differences[..w].copy_from_slice(&residual[y * w..][..w]);
+            sum_of_differences += differences[..w].iter().sum::<f32>();
+            for i in 0..N {
+                sums[i] += of_row[i][..w].iter().sum::<f32>();
+                for j in i..N {
+                    matrix[i][j] += product(&of_row[i][..len], &of_row[j][..len]);
                 }
+                right_side[i] += product(&of_row[i][..len], &differences[..len]);
             }
         }
         // The best difference of brightness is no part of the model.
@@ -236,6 +259,11 @@ fn improvement<const N: usize>(
                 *sum -= a * b / count;
             }
             *sum -= a * sum_of_differences / count;
+        }
+    }
+    for i in 0..N {
+        for j in 0..i {
+            matrix[i][j] = matrix[j][i];
         }
     }
     // A little of the diagonal keeps flat blocks from large changes.

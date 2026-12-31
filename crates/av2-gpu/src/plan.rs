@@ -96,6 +96,10 @@ pub struct PlanNumbers {
     pub pair_bits: [[f32; 8]; 8],
     /// 1 for references that are shown before the picture
     pub past: [f32; 8],
+    /// How many bits intra modes take besides their coefficients, and the most that they may cost
+    /// compared to motion. The costs of others are not found.
+    pub intra_bits: f32,
+    pub intra_most: f32,
 }
 
 pub struct PlanInput<'a> {
@@ -261,11 +265,13 @@ impl PlanPass {
             ];
             let wait = || barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
             program.push(commands, 0, &push);
-            program.bind(commands, 4);
-            program.dispatch(commands, (areas.len() * INTRA_MODES, superblocks));
-            if references == 0 {
+            let intra = || {
+                program.bind(commands, 4);
+                program.dispatch(commands, (areas.len() * INTRA_MODES, superblocks));
                 barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
-                return;
+            };
+            if references == 0 {
+                return intra();
             }
             program.bind(commands, 0);
             let mut first = 0;
@@ -290,7 +296,8 @@ impl PlanPass {
             program.push(commands, 0, &[0]);
             program.bind(commands, 3);
             program.dispatch(commands, (areas.len() * KINDS, superblocks));
-            barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
+            wait();
+            intra();
         })?;
         self.submission.wait()?;
         // Without references, only the intra modes have results.

@@ -257,6 +257,7 @@ pub fn superblocks(
         }
     }
     numbers.tip_bits = bits.tip();
+    (numbers.intra_bits, numbers.intra_most) = (INTRA_BITS, 1.0 + INTRA_MARGIN);
     let output = run(&PlanInput {
         pictures: &pictures,
         decoded: None,

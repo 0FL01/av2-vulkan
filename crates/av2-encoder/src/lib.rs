@@ -128,9 +128,10 @@ impl Default for Settings {
 /// The largest group of pictures
 pub const MAX_GROUP: usize = 16;
 
-/// Added to the number of slots for the pictures before and after a group: its hidden frames that
-/// can be in use at the same time.
-const SLOTS: usize = 5;
+/// The pictures before and after a group, and its hidden frames that can be in use at the same time
+const SLOTS: usize = 6;
+/// How many references a frame has at most
+const REFERENCES: usize = 5;
 
 /// By how much twice the weight lowers the quantizer index. The best quantizer is inverse to the
 /// square root of the weight, and 24 more double it.
@@ -152,6 +153,7 @@ const QUARTER_SAMPLE: u8 = 5;
 const CHROMA_DELTA_Q: i32 = -4;
 
 /// A picture of a group in the order of coding
+#[derive(Clone)]
 struct Step {
     /// Position in the group, from 1
     offset: usize,
@@ -161,21 +163,40 @@ struct Step {
     is_reference: bool,
 }
 
-/// The order in which a group of pictures is coded: the last one, and then the middle of each
-/// part.
-fn coding_order(count: usize) -> Vec<Step> {
-    fn between(first: usize, last: usize, level: usize, steps: &mut Vec<Step>) {
-        if last - first < 2 {
+/// The order in which a group of pictures is coded: the last one, and then the middle of each part.
+/// Those in an inner list do not refer to each other.
+fn coding_order(count: usize) -> Vec<Vec<Step>> {
+    fn between(parts: &[(usize, usize)], level: usize, order: &mut Vec<Vec<Step>>) {
+        let parts: Vec<_> = parts.iter().filter(|(first, last)| last - first > 1).collect();
+        if parts.is_empty() {
             return;
         }
-        let offset = (first + last) / 2;
-        steps.push(Step { offset, level, is_reference: last - first > 2 });
-        between(first, offset, level + 1, steps);
-        between(offset, last, level + 1, steps);
+        let middle = |&&(first, last): &&(usize, usize)| Step {
+            offset: (first + last) / 2,
+            level,
+            is_reference: last - first > 2,
+        };
+        order.push(parts.iter().map(middle).collect());
+        let halves = parts.iter().flat_map(|(first, last)| {
+            let middle = (first + last) / 2;
+            [(*first, middle), (middle, *last)]
+        });
+        let halves: Vec<_> = halves.collect();
+        // No others refer to frames in parts of two. Those in long parts are too good references for
+        // each other.
+        let longest = halves.iter().map(|(first, last)| last - first).max();
+        let at_once = match longest {
+            Some(..=2) => 4,
+            Some(..=4) => 2,
+            _ => 1,
+        };
+        for parts in halves.chunks(at_once) {
+            between(parts, level + 1, order);
+        }
     }
-    let mut steps = vec![Step { offset: count, level: 0, is_reference: true }];
-    between(0, count, 1, &mut steps);
-    steps
+    let mut order = vec![vec![Step { offset: count, level: 0, is_reference: true }]];
+    between(&[(0, count)], 1, &mut order);
+    order
 }
 
 /// A picture that others can refer to
@@ -192,6 +213,16 @@ struct Task<'a> {
     /// Pictures since the last key frame, or 0 for a key frame
     order_hint: i32,
     is_reference: bool,
+}
+
+/// What the frames before a frame in the stream mean for it
+struct Place {
+    /// The first picture that is not shown before it
+    next_shown: i32,
+    /// Where it goes, if it is a reference
+    slot: usize,
+    /// Which slots have frames that are coded at the same time: a bit for each
+    unknown_slots: u32,
 }
 
 /// Key frames get a finer quantizer if other frames follow, because these copy from them.
@@ -294,7 +325,9 @@ impl Encoder {
         sequence.enable_mv_traj = true;
         sequence.enable_imp_msk_bld = true;
         sequence.df_par_bits = 3;
-        sequence.num_ref_frames = SLOTS as u8;
+        // Without groups all slots are references.
+        sequence.num_ref_frames = if settings.group > 1 { SLOTS } else { REFERENCES } as u8;
+        sequence.explicit_ref_frame_map = settings.group > 1;
         sequence.monotonic_output_order = settings.group == 1;
         Ok(Self {
             sequence: Arc::new(sequence),
@@ -374,7 +407,7 @@ impl Encoder {
             let pictures: Vec<&Plane> = sources.iter().map(|planes| &planes[0]).collect();
             let mut device = self.device();
             let motion = device.as_mut().map(|passes| &mut passes.motion);
-            weights = importance::weights(&pictures, &steps, bit_depth, step, motion)?;
+            weights = importance::weights(&pictures, &steps.concat(), bit_depth, step, motion)?;
         }
         // A picture without noise
         let device = self.device.clone();
@@ -398,7 +431,7 @@ impl Encoder {
             // Those that many others need
             let needs_it = |step: &&Step| has_filter && step.level < FILTERED_LEVELS;
             let mut cleaned = vec![None; sources.len()];
-            for step in steps.iter().filter(needs_it) {
+            for step in steps.iter().flatten().filter(needs_it) {
                 cleaned[step.offset] = Some(clean(step.offset)?);
             }
             Ok(cleaned)
@@ -421,39 +454,28 @@ impl Encoder {
             later.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         })?;
         let first = self.next_shown;
-        let tasks: Vec<Task> = steps
-            .iter()
-            .map(|&Step { offset, is_reference, .. }| {
+        for steps in &steps {
+            let task = |&Step { offset, is_reference, .. }: &Step| {
                 let order_hint = first + offset as i32 - 1;
                 let source = cleaned.get(offset).and_then(|clean| clean.as_ref());
                 let source = source.unwrap_or(&group[offset - 1]);
                 task(offset, source, order_hint, is_reference, 0)
-            })
-            .collect();
-        // Those after a frame that is no reference do not need it.
-        for tasks in tasks.chunk_by(|before, _| !before.is_reference) {
-            encoded.extend(self.encode_frames(tasks)?);
+            };
+            encoded.extend(self.encode_frames(&steps.iter().map(task).collect::<Vec<_>>())?);
         }
         self.before = group.pop().or(key).or(before);
         Ok(encoded)
     }
 
-    /// The slot that a new reference replaces: an empty one, or that of the first picture
-    fn oldest_slot(&self) -> usize {
-        let hint = |i: &usize| self.slots[*i].as_ref().map_or(-1, |slot| slot.order_hint);
-        (0..SLOTS).min_by_key(hint).unwrap_or(0)
-    }
-
-    /// The header of a frame, without in-loop filters. `next_shown` is the first picture that is
-    /// not shown before it.
-    fn header(&self, task: &Task, next_shown: i32) -> Result<FrameHeader> {
+    /// The header of a frame, without in-loop filters.
+    fn header(&self, task: &Task, place: &Place) -> Result<FrameHeader> {
         let seq = &self.sequence;
         if task.order_hint == 0 {
             return Ok(FrameHeader::simple_key_frame(seq, task.q_index)?);
         }
         let mut header = FrameHeader::simple_inter_frame(seq, task.q_index, task.order_hint)?;
-        header.refresh_frame_flags = if task.is_reference { 1 << self.oldest_slot() } else { 0 };
-        header.immediate_output = task.order_hint == next_shown;
+        header.refresh_frame_flags = if task.is_reference { 1 << place.slot } else { 0 };
+        header.immediate_output = task.order_hint == place.next_shown;
         header.implicit_output = !header.immediate_output;
         if let Some(inter) = &mut header.inter {
             inter.motion_modes = seq.enabled_motion_modes;
@@ -468,7 +490,18 @@ impl Encoder {
             let obu = ObuIter::new(&obu).next().ok_or(Error::Unsupported("an empty header"))??;
             Ok::<_, Error>(self.decoder.peek_header(&obu)?)
         };
-        let first = parsed(&header.write_inter_frame(seq)?)?;
+        let mut first = parsed(&header.write_inter_frame(seq)?)?;
+        if let (Some(inter), Some(found)) = (&mut header.inter, &first.inter) {
+            let mut slots = found.ref_frame_idx.clone();
+            slots.retain(|slot| place.unknown_slots >> slot & 1 == 0);
+            slots.truncate(REFERENCES);
+            // The decoder would also use the frames that are not known here.
+            if place.unknown_slots != 0 || slots.len() < found.num_refs() {
+                inter.has_explicit_refs = true;
+                inter.ref_frame_idx = slots;
+                first = parsed(&header.write_inter_frame(seq)?)?;
+            }
+        }
         if let (Some(inter), Some(first)) = (&mut header.inter, &first.inter) {
             // The symbol statistics go on from the frame with the nearest quantizer.
             let difference = |i: &usize| {
@@ -528,17 +561,26 @@ impl Encoder {
         self.device.as_deref().map(lock)
     }
 
-    /// Codes frames at the same time. All but the last are no references.
+    /// Codes frames at the same time. They do not refer to each other.
     fn encode_frames(&mut self, tasks: &[Task]) -> Result<Vec<Encoded>> {
         // References are shown as soon as all pictures before them are.
         let mut next_shown = self.next_shown;
-        let mut with_next = Vec::new();
+        let hint = |slot: &Option<Slot>| slot.as_ref().map_or(-1, |slot| slot.order_hint);
+        let mut hints = self.slots.each_ref().map(hint);
+        let mut unknown_slots = 0;
+        let mut with_place = Vec::new();
         for task in tasks {
-            with_next.push((task, next_shown));
-            let is_known = |hint: i32| self.slots.iter().flatten().any(|s| s.order_hint == hint);
+            // A new reference replaces an empty slot, or that of the first picture.
+            let slots = 0..self.sequence.num_ref_frames.into();
+            let slot = slots.min_by_key(|&i: &usize| hints[i]).unwrap_or(0);
+            with_place.push((task, Place { next_shown, slot, unknown_slots }));
+            if task.is_reference {
+                hints[slot] = task.order_hint;
+                unknown_slots |= 1 << slot;
+            }
             if task.order_hint == next_shown {
                 next_shown += 1;
-                while is_known(next_shown) {
+                while hints.contains(&next_shown) {
                     next_shown += 1;
                 }
             }
@@ -546,27 +588,29 @@ impl Encoder {
         let this = &*self;
         // These threads are not those of rayon: one of them could wait for the device in the middle
         // of the work of another that has it.
-        let coded: Vec<Result<Coded>> = match &with_next[..] {
-            [(task, next_shown)] => vec![this.code(task, *next_shown)],
+        let coded: Vec<Result<Coded>> = match &with_place[..] {
+            [(task, place)] => vec![this.code(task, place)],
             _ => std::thread::scope(|scope| {
-                let start = |&(task, next)| scope.spawn(move || this.code(task, next));
-                let threads: Vec<_> = with_next.iter().map(start).collect();
+                let start = |(task, place)| scope.spawn(move || this.code(task, place));
+                let threads: Vec<_> =
+                    with_place.iter().map(|(task, place)| (*task, place)).map(start).collect();
                 let join = |thread: std::thread::ScopedJoinHandle<_>| {
                     thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
                 };
                 threads.into_iter().map(join).collect()
             }),
         };
-        tasks.iter().zip(coded).map(|(task, coded)| self.finish_frame(task, coded?)).collect()
+        let done = with_place.iter().zip(coded);
+        done.map(|((task, place), coded)| self.finish_frame(task, place, coded?)).collect()
     }
 
     /// Finds the best way to code a frame.
-    fn code(&self, task: &Task, next_shown: i32) -> Result<Coded> {
+    fn code(&self, task: &Task, place: &Place) -> Result<Coded> {
         let seq = self.sequence.clone();
         let bit_depth = seq.bit_depth.into();
         let source = task.source;
         let is_key = task.order_hint == 0;
-        let mut header = self.header(task, next_shown)?;
+        let mut header = self.header(task, place)?;
         // The parser prepares for the filter. The strengths do not change the symbols.
         header.cdef = Some(CdefParams {
             damping: 3,
@@ -673,10 +717,10 @@ impl Encoder {
     }
 
     /// Lets the decoder follow, and remembers a reference.
-    fn finish_frame(&mut self, task: &Task, coded: Coded) -> Result<Encoded> {
+    fn finish_frame(&mut self, task: &Task, place: &Place, coded: Coded) -> Result<Encoded> {
         let Coded { data, planes, mut filtered } = coded;
         let is_key = task.order_hint == 0;
-        let slot = if is_key { 0 } else { self.oldest_slot() };
+        let slot = if is_key { 0 } else { place.slot };
         let mut shown = Vec::new();
         for obu in ObuIter::new(&data) {
             let planes = || std::mem::take(&mut filtered).into();

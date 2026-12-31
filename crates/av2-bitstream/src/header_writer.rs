@@ -1,6 +1,6 @@
 //! Writes the headers that [`SequenceHeader::parse`] and
 //! [`StreamParser`](crate::StreamParser) read, for the syntax that the encoder uses.
-use crate::sequence::{DELTA_DCQUANT_MIN, SELECT};
+use crate::sequence::{DELTA_DCQUANT_MIN, SELECT, ceil_log2};
 use crate::{
     ChromaFormat, DrlReorder, Error, FrameHeader, FrameType, InterHeader, ObuType, Result,
     SequenceHeader, SuperblockSize, TIP_WEIGHTS, TipFrameMode, interp_filter,
@@ -475,6 +475,20 @@ impl SequenceHeader {
     }
 }
 
+/// The slots of the references, if the header has them
+fn write_references(w: &mut BitWriter, seq: &SequenceHeader, inter: &InterHeader) -> Result<()> {
+    if !seq.explicit_ref_frame_map {
+        return require(!inter.has_explicit_refs, "a list of references");
+    }
+    w.flag(inter.has_explicit_refs);
+    if inter.has_explicit_refs {
+        w.f(3, inter.ref_frame_idx.len() as u32);
+        let bits = ceil_log2(seq.num_ref_frames.into());
+        inter.ref_frame_idx.iter().for_each(|&slot| w.f(bits, slot.into()));
+    }
+    Ok(())
+}
+
 impl FrameHeader {
     /// The start of a tile group OBU that contains all tiles of a closed loop key frame, up to
     /// the first tile. Fails for syntax that the encoder does not use.
@@ -623,6 +637,11 @@ impl FrameHeader {
         require(self.segmentation.is_none(), "segmentation")?;
         // refresh_frame_flags (no short refresh flags in this sequence).
         w.f(u32::from(seq.num_ref_frames), self.refresh_frame_flags);
+        require(
+            !(has_size && inter.has_explicit_refs),
+            "a size of a frame with a list of references",
+        )?;
+        write_references(w, seq, inter)?;
         if seq.enable_ref_frame_mvs {
             w.flag(inter.use_ref_frame_mvs);
         }
@@ -630,7 +649,7 @@ impl FrameHeader {
         self.write_tip(w, seq, inter);
         require(self.superblock_size == SuperblockSize::Sb64, "superblock size")?;
         // The rest of the inter header is derived or disabled in this sequence: no
-        // explicit ref map, no size override, no BRU, no OPFL.
+        // size override, no BRU, no OPFL.
         // screen_content_params(): no screen content tools; intrabc_params(): off.
         w.flag(false);
         // No force_integer_mv: the mv_precision flags, then the interpolation filter.
@@ -717,6 +736,7 @@ impl FrameHeader {
         w.f(seq.order_hint_bits, self.order_hint as u32 & ((1 << seq.order_hint_bits) - 1));
         w.flag(false); // the parser derives the primary reference
         w.f(u32::from(seq.num_ref_frames), self.refresh_frame_flags);
+        write_references(&mut w, seq, inter)?;
         w.flag(true);
         self.write_tip(&mut w, seq, inter);
         Ok(w.trailing_bits())

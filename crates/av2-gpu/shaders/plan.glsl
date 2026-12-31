@@ -40,6 +40,8 @@ layout(std430, binding = 4) readonly buffer Numbers {
     float tip_bits;
     float pair_bits[8 * 8];
     float past[8]; // whether the reference is shown before the picture
+    float intra_bits; // besides the coefficients
+    float intra_most; // compared to the cost of motion
 };
 // For each superblock, area and reference
 layout(std430, binding = 5) buffer Vectors { Found found[]; };

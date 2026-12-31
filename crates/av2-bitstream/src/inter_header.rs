@@ -287,6 +287,8 @@ pub struct InterHeader {
     pub copied_ref: Option<u8>,
     /// Whether the whole frame is a copy without tile data: a bridge frame or bru_inactive.
     pub is_copy: bool,
+    /// Whether the header has the slots of the references. Else they follow from the order hints.
+    pub has_explicit_refs: bool,
     /// Slot of each reference; the length is NumTotalRefs.
     pub ref_frame_idx: Vec<u8>,
     /// OrderHints; zero for unused entries.
@@ -450,6 +452,7 @@ impl FrameHeader {
         let num_refs = slots.len();
         let mut inter = InterHeader {
             is_switch,
+            has_explicit_refs: explicit,
             copied_ref,
             is_copy,
             num_same_ref_compound: seq.num_same_ref_compound.min(num_refs as u8),

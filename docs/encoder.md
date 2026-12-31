@@ -16,8 +16,10 @@ still run on the CPU.
 
 0. `lib.rs` orders the pictures. In a group, the last picture is coded first, then the middle of
    each part. Pictures that others refer to have a lower quantizer index, and are hidden until
-   it is their turn (`implicit_output_frame`). Up to 5 frames are kept as references.
-   Frames that no other needs are coded at the same time as those up to the next reference.
+   it is their turn (`implicit_output_frame`). A frame has up to 5 references.
+   Up to four frames without others that refer to them are coded at the same time, and so are the two
+   references before these. The header of the second one lists its references, because a decoder
+   would else also use the first one.
    For groups, `importance.rs` first searches where each 16x16 block comes from, and adds up
    how much later pictures save because of it. The quantizer of each frame follows from the
    average: if errors count twice as much, its index is 13 lower. Doing the same for each
@@ -47,13 +49,26 @@ still run on the CPU.
    (`PlanPass` in `crates/av2-gpu`): each of the 434 areas that a superblock can be divided into
    gets the best vector in each reference and in the interpolation, the best pair of vectors, warps
    in the two best references, and an estimate of what each of these costs, from the number and size
-   of the coefficients. It also estimates 13 intra modes from the source samples around each area. The estimate is within 5% of the exact cost of the same prediction. No area waits for
+   of the coefficients. It also estimates 13 intra modes from the samples around each area. The estimate is within 5% of the exact cost of the same prediction. No area waits for
    its neighbors, only parts for the vector of the whole. The CPU then adds up the best way to divide
-   each area, and the analysis only tries the ways within 5% of the best (15% in key frames), up to two
-   divisions, and the kinds of motion within 30% of the best. This takes about 4 to 6% more data in
+   each area, and the analysis only tries the ways within 5% of the best, up to two
+   divisions, and the kinds of motion within 30% of the best. Of all vectors
+   and warps that these lead to for a block, only the four with the least transformed luma differences
+   are coded to compare them. This takes about 4 to 6% more data in
    groups of 16 pictures. The ways to divide a whole superblock are
    tried at the same time. Trying only the best way takes about 10% more, for a small part of
    the work. The streams therefore differ from those without a GPU.
+
+   Key frames depend on decoded neighbors more than inter frames do, so the GPU also decodes them
+   (`TrialPass`, planned by `trial.rs`). In each step it takes the blocks that have all their
+   neighbors, compares all 61 luma modes and 10 ways to predict chroma for each, and
+   decodes the block with the best. Squares of 16, 32 and 64 samples can be divided in up to 9, 16
+   and 8 ways at the same time, each in memory of its own, and the best one is copied to the
+   picture. A first round with one way for each superblock gives an approximate decoded picture.
+   `PlanPass` then estimates the modes again next to these samples, which decides what ways the
+   second round tries. The CPU gets the best four modes and ways and compares only these, with the
+   exact costs. Without that last comparison key frames take 10% more luma data than those of the
+   CPU, and with it about 2%.
 3. `recon.rs` transforms and quantizes. Each level is the one with the least cost, by a table of
    bits that was measured with streams of this encoder. The squared errors of chroma count more,
    because its quantizer is finer.
@@ -108,7 +123,9 @@ luma to about 34 dB on key frames of the same film.
 - warps that are fitted to neighbors or continue them, and compound types other than averages
 - no gain in the comparison with AVM: brightness of blocks from their neighbors (BAWP), and data
   driven transforms (DDT)
-- on the GPU: the reconstruction, and the averages of the noise filter
+- on the GPU: the reconstruction of inter frames, and the averages of the noise filter
+- not tried here yet: superblocks of 128x128 samples (with AVM at 320x192 they made one of three
+  clips better, one worse, and one the same), and palettes for screen recordings
 - speed: the analysis of a 320x192 picture takes about a second of CPU time
 
 ## Tests
