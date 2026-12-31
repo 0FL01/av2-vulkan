@@ -9,13 +9,38 @@ fn matrix(kind: Tx1d, n: usize) -> &'static [f32] {
     &matrices(kind, n)[0]
 }
 
-/// The columns of the matrix
-fn transposed(kind: Tx1d, n: usize) -> impl Iterator<Item = &'static [f32]> {
-    matrices(kind, n)[1].chunks_exact(n)
+/// `a * b + c`, in one step where processors are known to have it
+#[inline(always)]
+fn add_product(a: f32, b: f32, c: f32) -> f32 {
+    if cfg!(target_feature = "fma") { a.mul_add(b, c) } else { a * b + c }
 }
 
-fn add_scaled(out: &mut [f32], values: &[f32], factor: f32) {
-    out.iter_mut().zip(values).for_each(|(out, value)| *out += value * factor);
+/// Writes to `out` the sum of `rows`, each scaled with one of `factors`. They have as many columns
+/// as `out`, which is 4 or a multiple of 8.
+#[inline]
+fn combine(out: &mut [f32], factors: &[f32], rows: &[f32]) {
+    #[inline(always)]
+    fn part<const N: usize>(
+        out: &mut [f32],
+        factors: &[f32],
+        rows: &[f32],
+        (x, w): (usize, usize),
+    ) {
+        let mut sums = [0.0; N];
+        for (row, &factor) in rows.chunks_exact(w).zip(factors) {
+            let row: &[f32; N] = row[x..x + N].try_into().expect("N columns");
+            for i in 0..N {
+                sums[i] = add_product(row[i], factor, sums[i]);
+            }
+        }
+        out[x..x + N].copy_from_slice(&sums);
+    }
+    let w = out.len();
+    match w {
+        4 => part::<4>(out, factors, rows, (0, w)),
+        8 => part::<8>(out, factors, rows, (0, w)),
+        _ => (0..w).step_by(16).for_each(|x| part::<16>(out, factors, rows, (x, w))),
+    }
 }
 
 /// The matrix and the same one with rows and columns exchanged
@@ -87,20 +112,34 @@ impl Residual {
         let known = self.rows.iter().position(|(kind, _)| *kind == row_kind);
         let known = known.unwrap_or_else(|| {
             let mut rows = vec![0.0; w * h];
+            let transposed = &matrices(row_kind, w)[1];
             for (row, out) in self.input.chunks_exact(w).zip(rows.chunks_exact_mut(w)) {
-                for (value, factors) in row.iter().zip(transposed(row_kind, w)) {
-                    add_scaled(out, factors, *value);
-                }
+                combine(out, row, transposed);
             }
             self.rows.push((row_kind, rows));
             self.rows.len() - 1
         });
         let rows = &self.rows[known].1;
         let mut result = vec![0.0; w * h];
-        for (out, basis) in result.chunks_exact_mut(w).zip(self::matrix(col, h).chunks_exact(h)) {
-            for (row, factor) in rows.chunks_exact(w).zip(basis) {
-                add_scaled(out, row, *factor);
+        let outputs = result.chunks_exact_mut(w).zip(matrix(col, h).chunks_exact(h));
+        if col != Tx1d::Dct {
+            outputs.for_each(|(out, basis)| combine(out, basis, rows));
+            return result;
+        }
+        // Even frequencies are symmetric, and odd ones change the sign.
+        let half = w * h / 2;
+        let mut folded = vec![0.0; w * h];
+        let (sums, differences) = folded.split_at_mut(half);
+        for (y, row) in rows[..half].chunks_exact(w).enumerate() {
+            let other = &rows[(h - 1 - y) * w..][..w];
+            let (sums, differences) = (&mut sums[y * w..][..w], &mut differences[y * w..][..w]);
+            for x in 0..w {
+                sums[x] = row[x] + other[x];
+                differences[x] = row[x] - other[x];
             }
+        }
+        for (i, (out, basis)) in outputs.enumerate() {
+            combine(out, &basis[..h / 2], if i % 2 == 0 { sums } else { differences });
         }
         result
     }
