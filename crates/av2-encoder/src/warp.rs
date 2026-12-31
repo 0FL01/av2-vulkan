@@ -44,6 +44,8 @@ pub struct Fitted {
     pub difference: Mv,
     pub vectors: Vectors,
     pub bits: f32,
+    /// The sum of transformed differences of luma
+    pub satd: f32,
 }
 
 /// About how many bits the differences of the parameters take
@@ -124,11 +126,12 @@ impl Target<'_> {
             let vectors = Vectors { refs, mvs: [mv, [0; 2]], warp: Some(params) };
             let parts: Vec<Part> = (0..3).map(|plane| self.part(plane, &vectors)).collect();
             let bits = bits + delta_bits;
-            let errors = parts.iter().map(|part| satd(&part.residual, part.width));
-            let cost = errors.sum::<f32>() + self.lambda * bits;
+            let satd: Vec<f32> =
+                parts.iter().map(|part| satd(&part.residual, part.width)).collect();
+            let cost = satd.iter().sum::<f32>() + self.lambda * bits;
             let is_better = best.as_ref().is_none_or(|(known, _)| cost < *known);
             if is_better {
-                best = Some((cost, Fitted { delta, candidate, difference, vectors, bits }));
+                best = Some((cost, Fitted { delta, candidate, difference, vectors, bits, satd: satd[0] }));
             } else if round > 1 {
                 break;
             }

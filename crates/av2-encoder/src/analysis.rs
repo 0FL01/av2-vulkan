@@ -326,6 +326,8 @@ pub struct Trial {
     skip: bool,
     /// Of the luma residual
     satd: f32,
+    /// Whether it includes chroma
+    is_whole: bool,
 }
 
 pub type Area = ((usize, usize), BlockSize);
@@ -1438,6 +1440,7 @@ impl<'a> Analysis<'a> {
             });
             for fitted in fitted {
                 let vectors = fitted.vectors;
+                rough.insert(((at, size), vectors), fitted.satd);
                 let bits = base + motion::NEW_WARP_BITS + fitted.bits;
                 let motion = Motion {
                     refs,
@@ -1465,47 +1468,66 @@ impl<'a> Analysis<'a> {
         }
         // Only the best by a rough estimate are worth a trial.
         let mut order: Vec<(f32, usize)> = Vec::with_capacity(found.len());
+        let mut residuals = vec![None; found.len()];
         for (i, (vectors, _, bits)) in found.iter().enumerate() {
             let estimate = *rough.entry(((at, size), *vectors)).or_insert_with(|| {
-                satd(&inter.residual(self.source, self.bit_depth, (at, dims), vectors, 0), dims.0)
+                let residual =
+                    inter.residual(self.source, self.bit_depth, (at, dims), vectors, 0);
+                satd(residuals[i].insert(residual), dims.0)
             });
             order.push((estimate + lambda * bits, i));
         }
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let blocks = order.into_iter().take(MOTION_TRIALS).map(|(_, i)| {
+        let mut best: Option<Block> = None;
+        for (_, i) in order.into_iter().take(MOTION_TRIALS) {
             let (vectors, motion, bits) = found[i];
-            let new = || self.with_vectors(inter, at, size, &vectors);
-            let trial = trials.entry(((at, size), vectors)).or_insert_with(new).clone();
-            Block { cost: trial.cost + self.quant.lambda * bits, vectors, motion, trial }
-        });
-        blocks.min_by(|a, b| a.cost.total_cmp(&b.cost)).expect("there is a reference")
+            let bits = self.quant.lambda * bits;
+            let limit = best.as_ref().map_or(f32::INFINITY, |best| best.cost - bits);
+            let key = ((at, size), vectors);
+            let mut trial = trials.get(&key).cloned();
+            if trial.as_ref().is_none_or(|trial| !trial.is_whole && trial.cost < limit) {
+                let residual = residuals[i].take();
+                let new = self.with_vectors(inter, (at, size), &vectors, residual, limit);
+                trials.insert(key, new.clone());
+                trial = Some(new);
+            }
+            let trial = trial.expect("just made");
+            if trial.cost < limit {
+                best = Some(Block { cost: trial.cost + bits, vectors, motion, trial });
+            }
+        }
+        best.expect("there is a reference")
     }
 
+    /// Codes a block with inter prediction. `luma` is the residual if it is known. There is no
+    /// chroma if luma alone costs as much as `limit`.
     fn with_vectors(
         &self,
         inter: &Inter,
-        at: (usize, usize),
-        size: BlockSize,
+        (at, size): Area,
         vectors: &Vectors,
+        luma: Option<Vec<f32>>,
+        limit: f32,
     ) -> Trial {
         let dims = (size.width(), size.height());
-        let area = (at, dims);
-        let residuals: [Vec<f32>; 3] = std::array::from_fn(|plane| {
-            inter.residual(self.source, self.bit_depth, area, vectors, plane)
-        });
-        let (mut cost, mut skip) = (0.0, true);
-        let levels = std::array::from_fn(|plane| {
-            let residual = &residuals[plane];
-            let tx = tx_of(dims, plane > 0);
-            let (plane_cost, levels) = match plane {
-                0 => self.quant.code_luma(tx, None, residual),
-                _ => self.quant.code(plane, tx, residual),
-            };
-            cost += plane_cost;
-            skip &= levels.is_none();
-            levels
-        });
-        Trial { levels: Arc::new(levels), cost, skip, satd: satd(&residuals[0], dims.0) }
+        let residual = |plane: usize| {
+            inter.residual(self.source, self.bit_depth, (at, dims), vectors, plane)
+        };
+        let luma = luma.unwrap_or_else(|| residual(0));
+        let satd = satd(&luma, dims.0);
+        let (mut cost, levels) = self.quant.code_luma(tx_of(dims, false), None, &luma);
+        let mut levels = [levels, None, None];
+        let is_whole = cost < limit;
+        if is_whole {
+            for plane in 1..3 {
+                let (more, of_plane) =
+                    self.quant.code(plane, tx_of(dims, true), &residual(plane));
+                cost += more;
+                levels[plane] = of_plane;
+            }
+        }
+        let skip = levels.iter().all(|levels| levels.is_none());
+        Trial { levels: Arc::new(levels), cost, skip, satd, is_whole }
     }
 
     /// Calls `f` with the residual of a mode.
