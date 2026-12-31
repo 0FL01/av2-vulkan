@@ -3,6 +3,7 @@ use crate::SUPERBLOCK;
 use crate::motion::{self, Mv, ReferenceBits, Search, Vectors};
 use crate::recon::{Levels, Quantizers};
 use crate::transform::satd;
+use crate::trial::Planned;
 use crate::warp::{self, Fitted};
 use av2_bitstream::ref_frame::TIP;
 use av2_bitstream::{
@@ -75,7 +76,7 @@ pub fn joint_mode(y_mode: u8, angle_delta: i8) -> u8 {
 }
 
 /// The counterpart of [`joint_mode`]
-fn mode_and_angle(joint_mode: u8) -> (u8, i8) {
+pub fn mode_and_angle(joint_mode: u8) -> (u8, i8) {
     match joint_mode.checked_sub(5) {
         Some(i) => (DIRECTIONS[usize::from(i / 7)], (i % 7) as i8 - 3),
         None => (BASIC_MODES[usize::from(joint_mode)], 0),
@@ -363,6 +364,8 @@ pub type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<Mixer>>;
 /// What is known about the areas of a superblock, which are reached in many ways
 #[derive(Clone, Default)]
 pub struct Known {
+    /// The whole superblock, if only its coefficients are left to find
+    planned: Option<Planned>,
     /// The best trees, with the blocks of the superblock before them, their cost and samples
     trees: HashMap<(Area, Vec<Option<Cell>>), Best>,
     /// How areas were divided when they were reached first
@@ -387,6 +390,10 @@ pub struct Known {
 }
 
 impl Known {
+    pub fn planned(planned: Planned) -> Self {
+        Self { planned: Some(planned), ..Self::default() }
+    }
+
     /// The same for each way to divide a superblock that is worth a trial, so that these can be
     /// tried at the same time
     fn ways(mut self, at: (usize, usize)) -> Vec<Self> {
@@ -858,6 +865,9 @@ impl<'a> Analysis<'a> {
     }
 
     fn superblock(&self, state: &mut State, known: &mut Known, at: (usize, usize)) -> (f32, Tree) {
+        if let Some(planned) = &known.planned {
+            return (0.0, self.planned(state, planned));
+        }
         let starts: Vec<_> = self.inter.map_or(Vec::new(), |inter| {
             inter.sources.iter().map(|source| source.search.starts(at).to_vec()).collect()
         });
@@ -865,6 +875,34 @@ impl<'a> Analysis<'a> {
     }
 
     /// [`Self::search`], unless the result is known.
+    /// Codes a part of a superblock whose division and modes are known.
+    fn planned(&self, state: &mut State, planned: &Planned) -> Tree {
+        let (((x, y), size), mut modes) = match planned {
+            Planned::Block(area, modes) => (*area, *modes),
+            Planned::Parts(size, partition, parts) => {
+                let parts = parts.iter().map(|part| self.planned(state, part)).collect();
+                return Tree::Parts { size: *size, partition: *partition, parts };
+            }
+        };
+        let decode = |state: &mut State, modes, planes: Range<usize>| {
+            let choice = Choice::Intra(modes);
+            self.decode_planes(state, (x, y), size, choice, Tried::default(), planes)
+        };
+        let [luma, ..] = decode(state, modes, 0..1);
+        if matches!(modes.chroma, Chroma::FromLuma(_)) {
+            let is_coded = state.field.is_coded(true);
+            let half = (size.width() / 2, size.height() / 2);
+            let site = site(&self.source[1], true, (x / 2, y / 2), half, self.bit_depth, is_coded);
+            let best = best_from_luma(self.source, &mut state.planes, self.quant, size, &site);
+            modes.chroma = Chroma::FromLuma(best.1);
+        }
+        let [_, u, v] = decode(state, modes, 1..3);
+        let levels = Arc::new([luma, u, v]);
+        let tree = Tree::Block { at: (x, y), size, choice: Choice::Intra(modes), levels };
+        state.store(&tree);
+        tree
+    }
+
     fn tree(
         &self,
         state: &mut State,
@@ -1007,14 +1045,30 @@ impl<'a> Analysis<'a> {
     /// Those in `tried` are not searched again.
     fn decode(
         &self,
+        state: &mut State,
+        at: (usize, usize),
+        size: BlockSize,
+        choice: Choice,
+        tried: Tried,
+    ) -> [Option<Levels>; 3] {
+        self.decode_planes(state, at, size, choice, tried, 0..3)
+    }
+
+    /// [`Self::decode`] for some of the planes
+    fn decode_planes(
+        &self,
         State { planes, field, .. }: &mut State,
         (x, y): (usize, usize),
         size: BlockSize,
         choice: Choice,
         mut tried: Tried,
+        which: Range<usize>,
     ) -> [Option<Levels>; 3] {
         let (w, h) = (size.width(), size.height());
         [0, 1, 2].map(|plane| {
+            if !which.contains(&plane) {
+                return None;
+            }
             let smooth = field.smooth((x, y), plane > 0);
             let ss = usize::from(plane > 0);
             let ((x, y), (w, h)) = ((x >> ss, y >> ss), (w >> ss, h >> ss));

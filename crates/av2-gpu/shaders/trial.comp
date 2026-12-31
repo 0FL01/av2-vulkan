@@ -1,0 +1,395 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// Tries intra blocks in the order in which they need each other. The areas of a superblock can be
+// divided in several ways at the same time: each way decodes into samples of its own, and then the
+// best one is kept. Transforms are DCTs in floating point, so the samples are only close to those
+// of a decoder. Mirrors src/trial.rs.
+#include "atomics.glsl"
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint STAGE = 0;
+layout(constant_id = 1) const int bitDepth = 8;
+
+// What a dispatch does: find the costs of modes, decode the best one, or choose a way to divide
+const uint COMPARE_LUMA = 0, COMPARE_CHROMA = 1, DECODE_LUMA = 2, DECODE_CHROMA = 3, CHOOSE = 4;
+const int LUMA_MODES = 61, CHROMA_MODES = 10;
+
+struct Plane {
+    int width, height, stride, offset;
+};
+struct Trial {
+    uint position; // of the luma block: x | y << 16
+    uint size;     // log2 of width | log2 of height << 8
+    // Decoded samples above right | below left << 16, for luma and for chroma
+    uint beyond[2];
+    // Where the samples of the squares of 16, 32 and 64 around the block are, if they have a place
+    // of their own. Else NONE.
+    uint places[3];
+};
+struct Chosen {
+    uint luma;   // IntraJointMode
+    uint chroma; // index of the candidate
+};
+struct Node {
+    uint position, log2_size; // of the square
+    uint places[3];           // where the best way goes, or NONE for the picture
+    uint first_way, way_count;
+};
+struct Way {
+    uint place, first_item, item_count;
+    float bits;
+};
+
+// Two 16-bit samples per word
+layout(std430, binding = 0) readonly buffer Source { uint source[]; };
+layout(std430, binding = 1) buffer Decoded { uint decoded[]; };
+// The places: 64x64 samples of luma, then 32x32 of each chroma plane
+layout(std430, binding = 2) buffer Scratch { uint scratch[]; };
+// For each 8x8 luma samples of the picture, and then of each place: IntraJointMode | whether the
+// chroma mode is smooth << 8
+layout(std430, binding = 3) buffer Cells { uint cells[]; };
+layout(std430, binding = 4) readonly buffer Trials { Trial trials[]; };
+layout(std430, binding = 5) writeonly buffer Choices { Chosen chosen[]; };
+// For the blocks of a dispatch
+layout(std430, binding = 6) buffer Costs { float mode_costs[]; };
+// Of each block, then of each node
+layout(std430, binding = 7) buffer Totals { float totals[]; };
+layout(std430, binding = 8) readonly buffer Nodes { Node nodes[]; };
+layout(std430, binding = 9) readonly buffer Ways { Way ways[]; };
+layout(std430, binding = 10) readonly buffer Items { uint items[]; };
+layout(std430, binding = 11) writeonly buffer BestWays { uint best_ways[]; };
+layout(std430, binding = 12) readonly buffer Tables { int tables[]; };
+layout(std430, binding = 13) readonly buffer Numbers {
+    float steps[5 * 5 * 3 * 2]; // by log2 of width and height minus 2, plane, and DC or AC
+    float weights[3];
+    float lambda; // squared errors for a bit
+};
+
+layout(push_constant) uniform Push {
+    int first;       // block or node of the dispatch
+    int node_totals; // where those of nodes start
+    int cell_columns;
+    int place_cells; // where those of places start
+    int cost_start;  // in mode_costs[]
+    Plane planes[3];
+};
+
+const int ssX = 1, ssY = 1, lumaFilter = 0;
+
+#include "intra.glsl"
+#define KEEP_COEFFICIENTS
+#include "plan_transform.glsl"
+
+const uint NONE = 0xffffffff;
+const int PLACE = 64 * 64 * 3 / 2;
+
+Trial trial;
+ivec2 luma_at, luma_size;
+
+// The place with the samples at a luma position, for a block at `luma_at`
+uint place_of(ivec2 at) {
+    [[unroll]] for (int i = 0; i < 3; i++) {
+        if (trial.places[i] != NONE && at >> (4 + i) == luma_at >> (4 + i)) return trial.places[i];
+    }
+    return NONE;
+}
+
+int place_index(uint place, int index, int x, int y) {
+    int start = int(place) * PLACE;
+    return index == 0 ? start + (y & 63) * 64 + (x & 63)
+                      : start + 3072 + 1024 * index + (y & 31) * 32 + (x & 31);
+}
+
+int sampleAt(int index, int x, int y) {
+    uint place = place_of(index == 0 ? ivec2(x, y) : ivec2(x, y) * 2);
+    if (place == NONE) {
+        int at = planes[index].offset + y * planes[index].stride + x;
+        return int(decoded[at >> 1] >> ((at & 1) * 16) & 0xffffu);
+    }
+    int at = place_index(place, index, x, y);
+    return int(scratch[at >> 1] >> ((at & 1) * 16) & 0xffffu);
+}
+
+void store_pair(uint place, int index, ivec2 at, uint value) {
+    if (place == NONE) {
+        decoded[planes[index].offset + at.y * planes[index].stride + at.x >> 1] = value;
+    } else {
+        scratch[place_index(place, index, at.x, at.y) >> 1] = value;
+    }
+}
+
+int cell_index(uint place, ivec2 at) {
+    at >>= 3;
+    return place == NONE ? at.y * cell_columns + at.x
+                         : place_cells + int(place) * 64 + (at.y & 7) * 8 + (at.x & 7);
+}
+
+// What is known about the block at a luma position, or 0 outside of the picture
+uint cell_at(ivec2 at) {
+    if (at.x < 0 || at.y < 0) return 0;
+    return cells[cell_index(place_of(at), at)];
+}
+
+bool is_smooth(ivec2 at, bool chroma) {
+    uint cell = cell_at(at);
+    return chroma ? cell >> 8 != 0 : (cell & 255) - 1 < 3;
+}
+
+// ----- Modes. They have the numbers of IntraJointMode. -----
+
+const int ANGLES[8] = {45, 67, 90, 113, 135, 157, 180, 203};
+const uint BASIC[5] = {DC, SMOOTH, SMOOTH_V, SMOOTH_H, PAETH};
+const int JOINT_V = 5 + 7 * 2 + 3, JOINT_H = 5 + 7 * 6 + 3;
+
+int edge_strength(int size, bool smooth_, int angle) {
+    ivec3 limits = ivec3(0);
+    if (size <= 8) limits = smooth_ ? ivec3(40, 64, 999) : ivec3(56, 999, 999);
+    else if (size <= 16) limits = smooth_ ? ivec3(20, 48, 999) : ivec3(40, 999, 999);
+    else if (size <= 24) limits = smooth_ ? ivec3(4) : ivec3(8, 16, 32);
+    else if (size <= 32) limits = smooth_ ? ivec3(0) : ivec3(0, 4, 32);
+    ivec3 reached = ivec3(greaterThanEqual(ivec3(angle), limits));
+    return reached.x + reached.y + reached.z;
+}
+
+// Sets up `block` for a plane and a mode.
+void set_mode(int index, int joint) {
+    ivec2 at = luma_at >> min(index, 1), size = luma_size >> min(index, 1);
+    ivec2 log2_size = findMSB(size);
+    block.position = at.x | at.y << 16;
+    block.beyond = trial.beyond[min(index, 1)];
+    block.direction = 0;
+    block.edgeFilter = 0;
+    uint flags = log2_size.x | log2_size.y << 3 | index << 6;
+    if (at.y > 0) flags |= HAVE_ABOVE;
+    if (at.x > 0) flags |= HAVE_LEFT;
+    bool is_small = size == ivec2(4);
+    if (joint < 5) {
+        block.info = flags | BASIC[joint] << 8 | (joint == 0 && !is_small ? IBP : 0);
+        return;
+    }
+    int angle = ANGLES[(joint - 5) / 7], delta = (joint - 5) % 7 - 3;
+    angle += 3 * delta;
+    int ratio = findMSB(max(size.x, size.y) / min(size.x, size.y));
+    int limit = ratio == 1 ? 61 : ratio == 2 ? 73 : ratio == 3 ? 82 : 86;
+    if (ratio > 0) {
+        if (size.y > size.x && angle < limit) angle += 180;
+        else if (size.x > size.y && angle > 270 - limit) angle -= 180;
+    }
+    flags |= DIRECTIONAL << 8;
+    if (angle != 90 && angle != 180) {
+        ivec2 angles = angle - ivec2(90, 180);
+        bvec2 smooth_ = bvec2(is_smooth(luma_at + ivec2(0, -1), index > 0),
+                              is_smooth(luma_at + ivec2(-1, 0), index > 0));
+        bool outside = angle < 90 || angle > 180;
+        bvec2 longer = bvec2(angle < 90, angle > 180);
+        if (is_small) {
+            smooth_ = bvec2(any(smooth_));
+        } else {
+            longer = bvec2(outside);
+            if (angles.x > 90) angles.x -= 180;
+            if (angles.y < -90) angles.y += 180;
+        }
+        int sum = size.x + size.y;
+        if ((!is_small || !outside) && sum >= 24) flags |= CORNER;
+        ivec2 end = ivec2(planes[index].width, planes[index].height) - at;
+        ivec2 count_ = min(size, end) + ivec2(longer) * size.yx + 1;
+        if (at.y > 0) block.edgeFilter = count_.x | edge_strength(sum, smooth_.x, abs(angles.x)) << 8;
+        if (at.x > 0) {
+            block.edgeFilter |= (count_.y | edge_strength(sum, smooth_.y, abs(angles.y)) << 8) << 16;
+        }
+        if (!is_small && (delta & 1) == 0 && index == 0 && outside) flags |= IBP;
+    }
+    block.info = flags;
+    block.direction = angle;
+}
+
+// About how many bits a luma mode takes
+float mode_bits(int joint) {
+    if (joint == 0) return 2.5;
+    if (joint < 5) return 3.8;
+    ivec2 near_ = ivec2(cell_at(luma_at + ivec2(-1, luma_size.y - 1)),
+                        cell_at(luma_at + ivec2(luma_size.x - 1, -1))) & 255;
+    bvec2 has_direction = greaterThanEqual(near_, ivec2(5));
+    if (luma_size == ivec2(8) || !any(has_direction)) {
+        // The list begins with the main directions.
+        if (joint == JOINT_V || joint == JOINT_H) return 3.8;
+        return (joint - 5) % 7 == 3 ? 6.0 : 7.0;
+    }
+    // The nearest directions to those of both blocks are likely.
+    ivec2 distance_ = abs(near_ - joint);
+    distance_ = min(distance_, 56 - distance_);
+    distance_ = mix(ivec2(99), distance_, has_direction);
+    int least = min(distance_.x, distance_.y);
+    if (least == 0) return 3.8;
+    return least <= (all(has_direction) ? 2 : 3) ? 6.0 : 7.0;
+}
+
+// Sets up `block` for a chroma candidate. Returns its bits.
+float set_chroma(int index, int candidate, int luma_mode) {
+    if (candidate < 6) {
+        int joint = candidate == 0 ? 0 : candidate == 1 ? 1 : candidate == 2 ? 4
+            : candidate == 3 ? JOINT_V : candidate == 4 ? JOINT_H : luma_mode;
+        set_mode(index, joint);
+        return joint == luma_mode ? 2.5 : 5.4;
+    }
+    set_mode(index, 1);
+    block.info &= ~(15u << 8);
+    block.superblockTop = luma_at.y & ~63;
+    block.tileRight = planes[0].width;
+    block.tileBottom = planes[0].height;
+    block.alpha = candidate - 7;
+    block.info |= (candidate == 6 ? CFL_DERIVED : CFL_MULTI) << 8;
+    return candidate == 6 ? 1.5 : 2.5;
+}
+
+vec4 source_row(int index, ivec2 at) {
+    int word = planes[index].offset + at.y * planes[index].stride + at.x >> 1;
+    uvec2 v = uvec2(source[word], source[word + 1]);
+    return vec4(v.x & 0xffff, v.x >> 16, v.y & 0xffff, v.y >> 16);
+}
+
+// Predicts `block`. Returns the cost of its residual, which is in `values` then.
+float predicted_cost() {
+    uint id = gl_LocalInvocationIndex;
+    loadBlock();
+    prepare(id);
+    ivec2 size = ivec2(w, h), units = size / 4;
+    own_energy = 0.0;
+    for (int i = int(id); i < units.x * units.y; i += 64) {
+        ivec2 offset = 4 * ivec2(i % units.x, i / units.x);
+        vec4 residual[4];
+        [[dont_unroll]] for (int k = 0; k < 16; k++) {
+            residual[k >> 2][k & 3] = float(intraSample(offset.x + (k & 3), offset.y + (k >> 2)));
+        }
+        [[unroll]] for (int y = 0; y < 4; y++) {
+            residual[y] = source_row(planeIndex, ivec2(x0, y0) + offset + ivec2(0, y)) - residual[y];
+        }
+        store_unit(size, offset, residual);
+    }
+    return coded_cost(planeIndex, size);
+}
+
+// Stores the prediction of `block` with the residual in `values`.
+void decode_block(bool has_residual) {
+    ivec2 size = ivec2(w, h);
+    if (has_residual) inverse_transform(size);
+    uint place = place_of(luma_at);
+    [[dont_unroll]] for (int i = int(gl_LocalInvocationIndex); i < w * h / 2; i += 64) {
+        ivec2 at = ivec2(i % (w / 2) * 2, i / (w / 2)), pair;
+        [[dont_unroll]] for (int k = 0; k < 2; k++) {
+            ivec2 own = at + ivec2(k, 0);
+            float more = has_residual ? residual_at(size, own) : 0.0;
+            pair[k] = clamp(intraSample(own.x, own.y) + int(floor(more + 0.5)), 0, maxSample());
+        }
+        store_pair(place, planeIndex, ivec2(x0, y0) + at, pair.x | pair.y << 16);
+    }
+    // The next plane needs the shared variables.
+    barrier();
+}
+
+// ----- Stages -----
+
+void try_block() {
+    bool is_chroma = STAGE == COMPARE_CHROMA || STAGE == DECODE_CHROMA;
+    bool decodes = STAGE == DECODE_LUMA || STAGE == DECODE_CHROMA;
+    int modes = is_chroma ? CHROMA_MODES : LUMA_MODES;
+    int own = decodes ? int(gl_WorkGroupID.x) : int(gl_WorkGroupID.y);
+    int index = first + own, costs = cost_start + own * modes;
+    trial = trials[index];
+    luma_at = ivec2(trial.position & 0xffff, trial.position >> 16);
+    luma_size = ivec2(1) << ivec2(trial.size & 255, trial.size >> 8);
+
+    int mode = int(gl_WorkGroupID.x);
+    if (decodes) {
+        mode = 0;
+        for (int i = 1; i < modes; i++) {
+            if (mode_costs[costs + i] < mode_costs[costs + mode]) mode = i;
+        }
+    }
+    int luma_mode = is_chroma ? int(cell_at(luma_at) & 255) : 0;
+    // Small blocks have no filters from luma.
+    if (!decodes && is_chroma && mode > 6 && luma_size == ivec2(8)) {
+        if (gl_LocalInvocationIndex == 0) mode_costs[costs + mode] = 1e30;
+        return;
+    }
+    float cost = 0.0;
+    [[dont_unroll]] for (int plane_ = is_chroma ? 1 : 0; plane_ < (is_chroma ? 3 : 1); plane_++) {
+        float bits;
+        if (is_chroma) {
+            bits = plane_ == 1 ? 0.0 : lambda;
+            bits *= set_chroma(plane_, mode, luma_mode);
+        } else {
+            set_mode(0, mode);
+            bits = lambda * mode_bits(mode);
+        }
+        cost += predicted_cost() + bits;
+        if (decodes) decode_block(has_coefficients);
+    }
+    uint id = gl_LocalInvocationIndex;
+    if (!decodes) {
+        if (id == 0) mode_costs[costs + mode] = cost;
+        return;
+    }
+    if (is_chroma) {
+        if (id == 0) {
+            totals[index] += cost;
+            chosen[index].chroma = mode;
+        }
+        int joint = mode == 5 ? luma_mode : mode == 1 ? 1 : 0;
+        if (joint < 1 || joint > 3) return;
+    } else if (id == 0) {
+        totals[index] = cost + lambda;
+        chosen[index].luma = mode;
+    }
+    ivec2 size = luma_size / 8, at = ivec2(id % 8, id / 8);
+    if (all(lessThan(at, size))) {
+        int cell = cell_index(place_of(luma_at), luma_at + 8 * at);
+        cells[cell] = is_chroma ? luma_mode | 256 : mode;
+    }
+}
+
+shared uint best_way;
+
+void choose() {
+    uint id = gl_LocalInvocationIndex, index = first + gl_WorkGroupID.x;
+    Node node = nodes[index];
+    if (id == 0) {
+        float least = 1e30;
+        for (uint i = 0; i < node.way_count; i++) {
+            Way way = ways[node.first_way + i];
+            float cost = lambda * way.bits;
+            for (uint j = 0; j < way.item_count; j++) cost += totals[items[way.first_item + j]];
+            if (cost < least) {
+                least = cost;
+                best_way = i;
+            }
+        }
+        totals[node_totals + index] = least;
+        best_ways[index] = best_way;
+    }
+    barrier();
+    uint from = ways[node.first_way + best_way].place;
+    luma_at = ivec2(node.position & 0xffff, node.position >> 16);
+    trial.places = node.places;
+    uint to = place_of(luma_at);
+    int size = 1 << node.log2_size;
+    [[dont_unroll]] for (int index = 0; index < 3; index++) {
+        int side = index == 0 ? size : size / 2;
+        ivec2 start = index == 0 ? luma_at : luma_at / 2;
+        for (int i = int(id); i < side * side / 2; i += 64) {
+            ivec2 at = start + ivec2(i % (side / 2) * 2, i / (side / 2));
+            store_pair(to, index, at, scratch[place_index(from, index, at.x, at.y) >> 1]);
+        }
+    }
+    ivec2 at = ivec2(id % 8, id / 8);
+    if (all(lessThan(at, ivec2(size / 8)))) {
+        at = luma_at + 8 * at;
+        cells[cell_index(to, at)] = cells[cell_index(from, at)];
+    }
+}
+
+void main() {
+    if (STAGE == CHOOSE) choose();
+    else try_block();
+}

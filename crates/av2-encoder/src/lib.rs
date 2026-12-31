@@ -22,6 +22,7 @@ mod motion;
 mod plan;
 mod recon;
 mod transform;
+mod trial;
 mod warp;
 
 use av2_bitstream::{
@@ -31,7 +32,7 @@ use av2_bitstream::{
 };
 use av2_decoder::{Decoder, Frame};
 use av2_dsp::plane::Plane;
-use av2_gpu::{Context, FilterPass, MotionPass, PlanPass};
+use av2_gpu::{Context, FilterPass, MotionPass, PlanPass, TrialPass};
 use motion::{Reference, Search};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -200,6 +201,7 @@ const KEY_FRAME_BOOST: i32 = 18;
 struct Passes {
     motion: MotionPass,
     plan: PlanPass,
+    trial: TrialPass,
     filter: FilterPass,
 }
 
@@ -313,6 +315,7 @@ impl Encoder {
         self.device = Some(Arc::new(Mutex::new(Passes {
             motion: MotionPass::new(context)?,
             plan: PlanPass::new(context)?,
+            trial: TrialPass::new(context)?,
             filter: FilterPass::new(context)?,
         })));
         Ok(())
@@ -628,13 +631,16 @@ impl Encoder {
             )?),
             (Some(device), None) => Some(plan::key_superblocks(
                 |input| Ok(lock(device).plan.run(input)?),
+                |input| Ok(lock(device).trial.run(input)?),
                 source,
                 bit_depth,
                 &quant,
             )?),
             _ => None,
         };
+        let clock = std::time::Instant::now();
         let (trees, planes) = analysis.frame(known);
+        eprintln!("frame {} {:?}", task.order_hint, clock.elapsed());
         let size = (source[0].width, source[0].height);
         let mut coder = coder::Coder::new(size, header.inter.as_ref());
         trees.iter().for_each(|tree| coder.superblock(tree));

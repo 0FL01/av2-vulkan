@@ -21,6 +21,7 @@ mod program;
 mod team;
 mod trace;
 mod transform;
+mod trial;
 
 pub use block_cache::BlockCache;
 pub use context::{Buffer, Context, Error, MemoryUse};
@@ -35,6 +36,9 @@ pub use plan::{
     Found, INTRA_MODES, KINDS, Pair, PlanArea, PlanInput, PlanNumbers, PlanOutput, PlanPass,
 };
 pub use transform::{RunTimes, TransformBatch, TransformPass};
+pub use trial::{
+    NO_PLACE, TrialBlock, TrialInput, TrialNode, TrialOutput, TrialPass, TrialStep, TrialWay,
+};
 
 use av2_dsp::plane::Plane;
 

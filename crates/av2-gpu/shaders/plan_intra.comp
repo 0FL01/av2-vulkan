@@ -2,8 +2,9 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 // What it costs about to code each area of each superblock with each intra mode, if the source
-// was what is decoded around it. A workgroup looks at one area and mode, and finds the costs of luma
+// or another picture was what is decoded around it. A workgroup looks at one area and mode, and finds the costs of luma
 // and of chroma. Edges are not filtered, and chroma is not predicted from luma.
+#include "atomics.glsl"
 #include "plan.glsl"
 #include "plan_transform.glsl"
 
@@ -75,7 +76,7 @@ float predicted(uint mode, vec2 slope, float average, ivec2 at, ivec2 size) {
 float plane_cost(uint plane, uint mode, ivec2 at, ivec2 size, ivec2 inner) {
     uint id = gl_LocalInvocationIndex;
     PlaneLayout source = layouts[plane];
-    load_edges(source, at, size, inner, plane > 0 ? 1 : 0);
+    load_edges(layouts[intra_layout + plane], at, size, inner, plane > 0 ? 1 : 0);
     barrier();
     averages[id] = vec2(id < size.x ? above[id + 1] : 0.0, id < size.y ? left[id + 1] : 0.0);
     barrier();

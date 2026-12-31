@@ -3,6 +3,7 @@
 #extension GL_EXT_control_flow_attributes : require
 // What it costs about to code each area of each superblock with each kind of prediction: the
 // squared errors that quantization leaves and the bits. A workgroup looks at one area and kind.
+#include "atomics.glsl"
 #include "plan.glsl"
 #include "plan_transform.glsl"
 

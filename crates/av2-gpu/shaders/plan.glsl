@@ -60,6 +60,7 @@ layout(push_constant) uniform Push {
     int has_tip;
     int columns;         // of superblocks
     int mv_step;
+    int intra_layout;    // the first of what intra modes predict from
 };
 
 const int MARGIN = 8;

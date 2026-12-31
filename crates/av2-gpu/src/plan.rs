@@ -102,6 +102,9 @@ pub struct PlanInput<'a> {
     /// The source, the references, and the interpolation between them if there is one. There are
     /// none for a key frame.
     pub pictures: &'a [&'a [Plane]],
+    /// About the decoded picture, if it is known. Intra modes predict from this instead of the
+    /// source.
+    pub decoded: Option<&'a [Plane]>,
     pub has_tip: bool,
     pub bit_depth: u32,
     /// Parents come first, and areas with fewer areas around them.
@@ -180,7 +183,7 @@ impl PlanPass {
                 (shader!("plan_cost"), &[KINDS as u32, depth]),
                 (shader!("plan_intra"), &[INTRA_MODES as u32, depth]),
             ];
-            self.program = Some((depth, Program::new(&context, 10, 24, &shaders)?));
+            self.program = Some((depth, Program::new(&context, 10, 28, &shaders)?));
         }
         let program = &self.program.as_ref().expect("just made").1;
 
@@ -189,7 +192,7 @@ impl PlanPass {
         let superblocks = columns * rows;
         let references = input.pictures.len() - 1;
         let count = superblocks * input.areas.len();
-        let planes = || input.pictures.iter().flat_map(|planes| planes.iter());
+        let planes = || input.pictures.iter().copied().chain(input.decoded).flatten();
         let len = |plane: &Plane| (plane.width + 2 * BORDER) * (plane.height + 2 * BORDER);
 
         let upload = MemoryUse::Upload;
@@ -254,6 +257,7 @@ impl PlanPass {
                 input.has_tip.into(),
                 columns as i32,
                 input.step,
+                if input.decoded.is_some() { 3 * input.pictures.len() as i32 } else { 0 },
             ];
             let wait = || barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
             program.push(commands, 0, &push);

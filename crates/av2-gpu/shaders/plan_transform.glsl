@@ -1,8 +1,7 @@
 // What it costs about to code a residual: the squared errors that quantization leaves and the bits.
-// Included after plan.glsl. The number and the size of the coefficients give the bits.
+// Included after atomics.glsl and the buffers of plan.glsl.
 
 shared float values[1024];
-shared vec4 sums[64];
 shared float energy[64];
 
 // Orthonormal DCTs. Those of N samples consist of one for the sums of the outer pairs of samples,
@@ -153,6 +152,10 @@ void dct(int count, inout vec4 v[8]) {
 
 // The energy of the residual that this invocation stored
 float own_energy;
+#ifdef KEEP_COEFFICIENTS
+// Whether they are worth their bits, after coded_cost()
+bool has_coefficients;
+#endif
 
 // Stores a unit of the residual at a position in the block. Transforms of 64 samples have the
 // averages of pairs of samples as their input.
@@ -183,25 +186,17 @@ void store_unit(ivec2 size, ivec2 offset, vec4 residual[4]) {
     }
 }
 
-// The cost of the residual that all invocations stored
-float coded_cost(uint plane, ivec2 size) {
+// The transform of the residual that all invocations stored
+void forward_transform(ivec2 size) {
     uint id = gl_LocalInvocationIndex;
     ivec2 coded = min(size, ivec2(32));
-    energy[id] = own_energy;
-
-    // The rows, then the columns with their costs
-    ivec2 full = findMSB(size) - 2;
-    int step_at = ((full.x * 5 + full.y) * 3 + int(plane)) * 2;
-    float threshold = plane == 0 ? 0.7 : 0.6;
-    // Levels, their logarithms, errors less energy, and the last diagonal
-    vec4 sum = vec4(0.0);
+    // The rows, then the columns
     [[dont_unroll]] for (int pass = 0; pass < 2; pass++) {
         barrier();
         int lines = pass == 0 ? coded.y : coded.x, count = pass == 0 ? coded.x : coded.y;
-        int step = pass == 0 ? 1 : coded.x, line_step = pass == 0 ? coded.x : 1;
+        int step = pass == 0 ? 1 : coded.x, first_value = int(id) * (pass == 0 ? coded.x : 1);
         if (id >= lines) continue;
         vec4 v[8];
-        int first_value = int(id) * line_step;
         [[unroll]] for (int i = 0; i < 8; i++) {
             if (4 * i < count) {
                 int from = first_value + 4 * i * step;
@@ -212,42 +207,214 @@ float coded_cost(uint plane, ivec2 size) {
         dct(count, v);
         [[unroll]] for (int i = 0; i < 8; i++) {
             if (4 * i >= count) break;
-            if (pass == 0) {
-                int to = first_value + 4 * i;
-                values[to] = v[i].x;
-                values[to + 1] = v[i].y;
-                values[to + 2] = v[i].z;
-                values[to + 3] = v[i].w;
-                continue;
-            }
-            vec4 quantizer = vec4(steps[step_at + 1]);
-            if (i == 0 && id == 0) quantizer.x = steps[step_at];
-            vec4 scaled = abs(v[i]) / quantizer;
-            bvec4 is_coded = greaterThanEqual(scaled, vec4(threshold));
-            if (!any(is_coded)) continue;
-            vec4 mask = vec4(is_coded);
-            vec4 level = max(ceil(scaled - threshold), 1.0);
-            vec4 error = (scaled - level) * quantizer;
-            sum.x += dot(mask, vec4(1.0));
-            sum.y += dot(mask, log2(level));
-            sum.z += dot(mask, error * error - v[i] * v[i]);
-            vec4 diagonals = mask * (vec4(0, 1, 2, 3) + float(4 * i + int(id)));
-            sum.w = max(sum.w, max(max(diagonals.x, diagonals.y), max(diagonals.z, diagonals.w)));
+            int to = first_value + 4 * i * step;
+            values[to] = v[i].x;
+            values[to + step] = v[i].y;
+            values[to + 2 * step] = v[i].z;
+            values[to + 3 * step] = v[i].w;
         }
     }
-    sums[id] = sum;
     barrier();
-    float total = 0.0;
-    sum = vec4(0.0);
+}
+
+// About how many bits the levels 0, 1 and 2 take, and each more, as in recon.rs: for the first four
+// diagonals, then for the others, by the class of the sum of the levels around
+const vec4 LEVEL_BITS[16] = {
+    vec4(0.4, 3.2, 7.0, 2.7), vec4(1.0, 2.5, 4.5, 2.3), vec4(1.0, 2.45, 4.4, 2.3),
+    vec4(1.1, 2.47, 4.1, 1.8), vec4(1.65, 2.56, 3.55, 1.15), vec4(2.95, 3.1, 3.55, 0.6),
+    vec4(3.9, 3.9, 4.1, 0.2), vec4(4.4, 4.6, 4.5, 0.3),
+    vec4(0.16, 4.3, 9.0, 2.5), vec4(0.65, 2.73, 5.4, 2.5), vec4(0.66, 2.7, 5.2, 2.5),
+    vec4(0.82, 2.6, 4.8, 2.2), vec4(1.43, 2.44, 3.7, 1.4), vec4(2.6, 3.08, 3.5, 0.6),
+    vec4(3.0, 3.4, 3.6, 0.4), vec4(3.5, 4.0, 4.0, 0.3)
+};
+
+// Two guesses at the level of each coefficient, in 16 bits each
+shared uint levels[1024];
+// The costs of the coefficients on each diagonal, in units of 1/16 bit
+shared int diagonal_costs[64];
+
+int level_at(ivec2 coded, ivec2 at, int guess) {
+    if (at.x >= coded.x || at.y >= coded.y) return 0;
+    return int(levels[at.y * coded.x + at.x] >> (16 * guess) & 0xffff);
+}
+
+vec4 level_costs(ivec2 coded, ivec2 at, int guess) {
+    int near_sum = 2 * (level_at(coded, at + ivec2(1, 0), guess) + level_at(coded, at + ivec2(0, 1), guess))
+        + level_at(coded, at + 1, guess) + level_at(coded, at + ivec2(2, 0), guess)
+        + level_at(coded, at + ivec2(0, 2), guess);
+    int kind_ = near_sum <= 2 ? near_sum : min(findMSB(near_sum - 1) + 2, 7);
+    return LEVEL_BITS[(at.x + at.y < 4 ? 0 : 8) + kind_];
+}
+
+float level_bits(vec4 costs, float level) {
+    if (level < 2.0) return level < 1.0 ? costs.x : costs.y;
+    return costs.z + costs.w * min(level - 2.0, 4.0) + 1.5 * log2(max(level - 5.0, 1.0));
+}
+
+// The cost of the residual that all invocations stored. With KEEP_COEFFICIENTS, `values` then has
+// the coefficients after quantization.
+float coded_cost(uint plane, ivec2 size) {
+    uint id = gl_LocalInvocationIndex;
+    ivec2 coded = min(size, ivec2(32));
+    energy[id] = own_energy;
+    forward_transform(size);
+    ivec2 full = findMSB(size) - 2;
+    int step_at = ((full.x * 5 + full.y) * 3 + int(plane)) * 2, count = coded.x * coded.y;
+    vec2 quantizers = vec2(steps[step_at], steps[step_at + 1]);
+    float unit = weights[plane] / lambda; // bits for a squared error
+
+    // Levels by rounding, then the best ones next to those, then what these cost
+    [[dont_unroll]] for (int pass = 0; pass < 3; pass++) {
+        if (pass == 0) diagonal_costs[id] = 0;
+        if (pass == 2) barrier();
+        for (int i = int(id); i < count; i += 64) {
+            ivec2 at = ivec2(i % coded.x, i / coded.x);
+            float quantizer = i == 0 ? quantizers.x : quantizers.y;
+            float scaled = abs(values[i]) / quantizer;
+            if (pass == 0) {
+                levels[i] = uint(scaled + 0.4);
+                continue;
+            }
+            float error = unit * quantizer * quantizer;
+            if (pass == 1) {
+                if (scaled < 0.5) continue;
+                vec4 costs = level_costs(coded, at, 0);
+                float least = error * scaled * scaled + costs.x, best = 0.0;
+                float level = floor(scaled);
+                [[unroll]] for (int k = 0; k < 2; k++, level++) {
+                    if (level == 0.0 || level > scaled + 0.7) continue;
+                    float cost = error * (scaled - level) * (scaled - level) + level_bits(costs, level);
+                    if (cost < least) {
+                        least = cost;
+                        best = level;
+                    }
+                }
+                ADD(levels[i], uint(best) << 16);
+                continue;
+            }
+            float level = float(levels[i] >> 16);
+            float cost = level_bits(level_costs(coded, at, 1), level)
+                + error * ((scaled - level) * (scaled - level) - scaled * scaled);
+            ADD(diagonal_costs[at.x + at.y], int(round(16.0 * cost)));
+        }
+        barrier();
+    }
+
+    // The best last diagonal
+    float total = 0.0, sum = 0.0, least = 1e30;
+    int last = 0;
+    vec2 position_bits = plane == 0 ? vec2(3.1, 1.25) : vec2(1.2, 2.0);
     for (int i = 0; i < 64; i++) {
         total += energy[i];
-        sum.xyz += sums[i].xyz;
-        sum.w = max(sum.w, sums[i].w);
+        if (i >= coded.x + coded.y - 1) continue;
+        sum += float(diagonal_costs[i]) / 16.0;
+        // The last coefficient has other bits for its level.
+        float cost = sum + position_bits.x + position_bits.y * log2(float(i + 1)) - 1.5;
+        if (cost < least) {
+            least = cost;
+            last = i;
+        }
     }
     barrier();
     float empty = weights[plane] * total + 0.5 * lambda;
-    if (sum.x == 0.0) return empty;
-    vec4 factors = plane == 0 ? vec4(3.3, 1.23, 2.42, 1.8) : vec4(2.9, 2.0, 2.1, 0.0);
-    float bits = dot(factors, vec4(sum.xy, log2(sum.w + 1.0), 1.0));
-    return min(empty, weights[plane] * (total + sum.z) + lambda * bits);
+#ifdef KEEP_COEFFICIENTS
+    has_coefficients = least < 0.0;
+    for (int i = int(id); i < count; i += 64) {
+        float level = i % coded.x + i / coded.x <= last ? float(levels[i] >> 16) : 0.0;
+        values[i] = level * (i == 0 ? quantizers.x : quantizers.y) * sign(values[i]);
+    }
+    barrier();
+#endif
+    return empty + lambda * min(least, 0.0);
 }
+
+#ifdef KEEP_COEFFICIENTS
+// The inverses of the transforms above
+vec4 inverse4(vec4 v) {
+    float a = 0.5 * (v.x + v.z), b = 0.5 * (v.x - v.z);
+    float c = 0.65328148 * v.y + 0.27059805 * v.w, d = 0.27059805 * v.y - 0.65328148 * v.w;
+    return vec4(a + c, b + d, b - d, a - c);
+}
+
+void inverse8(inout vec4 a, inout vec4 b) {
+    vec4 even = HALF_ROOT * inverse4(vec4(a.xz, b.xz)), odd = vec4(a.yw, b.yw) * ODD_8;
+    a = even + odd;
+    b = (even - odd).wzyx;
+}
+
+void inverse16(inout vec4 v[4]) {
+    vec4 a = vec4(v[0].xz, v[1].xz), b = vec4(v[2].xz, v[3].xz);
+    vec4 e = vec4(v[0].yw, v[1].yw), f = vec4(v[2].yw, v[3].yw);
+    inverse8(a, b);
+    a *= HALF_ROOT;
+    b *= HALF_ROOT;
+    vec4 c = e * ODD_16[0] + f * ODD_16[2], d = e * ODD_16[1] + f * ODD_16[3];
+    v = vec4[4](a + c, b + d, (b - d).wzyx, (a - c).wzyx);
+}
+
+void inverse_dct(int count, inout vec4 v[8]) {
+    if (count == 4) {
+        v[0] = inverse4(v[0]);
+    } else if (count == 8) {
+        inverse8(v[0], v[1]);
+    } else {
+        vec4 even[4] = {v[0], v[1], v[2], v[3]}, odd[4];
+        if (count == 32) {
+            [[unroll]] for (int i = 0; i < 4; i++) {
+                even[i] = vec4(v[2 * i].xz, v[2 * i + 1].xz);
+                odd[i] = vec4(v[2 * i].yw, v[2 * i + 1].yw);
+            }
+        }
+        inverse16(even);
+        if (count == 16) {
+            [[unroll]] for (int i = 0; i < 4; i++) v[i] = even[i];
+            return;
+        }
+        [[unroll]] for (int j = 0; j < 4; j++) {
+            vec4 difference = vec4(0.0);
+            [[unroll]] for (int i = 0; i < 4; i++) difference += odd[i] * ODD_32[4 * i + j];
+            vec4 half_even = HALF_ROOT * even[j];
+            v[j] = half_even + difference;
+            v[7 - j] = (half_even - difference).wzyx;
+        }
+    }
+}
+
+// Turns the coefficients in `values` into a residual.
+void inverse_transform(ivec2 size) {
+    uint id = gl_LocalInvocationIndex;
+    ivec2 coded = min(size, ivec2(32));
+    [[dont_unroll]] for (int pass = 0; pass < 2; pass++) {
+        int lines = pass == 0 ? coded.x : coded.y, count = pass == 0 ? coded.y : coded.x;
+        int step = pass == 0 ? coded.x : 1, first_value = int(id) * (pass == 0 ? 1 : coded.x);
+        if (id < lines) {
+            vec4 v[8];
+            [[unroll]] for (int i = 0; i < 8; i++) {
+                if (4 * i < count) {
+                    int from = first_value + 4 * i * step;
+                    v[i] = vec4(values[from], values[from + step], values[from + 2 * step],
+                                values[from + 3 * step]);
+                }
+            }
+            inverse_dct(count, v);
+            [[unroll]] for (int i = 0; i < 8; i++) {
+                if (4 * i >= count) break;
+                int to = first_value + 4 * i * step;
+                values[to] = v[i].x;
+                values[to + step] = v[i].y;
+                values[to + 2 * step] = v[i].z;
+                values[to + 3 * step] = v[i].w;
+            }
+        }
+        barrier();
+    }
+}
+
+// The residual at a position after inverse_transform()
+float residual_at(ivec2 size, ivec2 at) {
+    ivec2 coded = min(size, ivec2(32)), averaged = size / coded;
+    float scale = averaged == ivec2(1) ? 1.0 : averaged == ivec2(2) ? 0.5 : HALF_ROOT;
+    at /= averaged;
+    return scale * values[at.y * coded.x + at.x];
+}
+#endif

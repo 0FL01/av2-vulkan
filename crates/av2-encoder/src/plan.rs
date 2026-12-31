@@ -3,18 +3,17 @@
 use crate::analysis::{Area, Inter, Known, PARTITIONS, parts};
 use crate::motion::{Mv, ReferenceBits, Vectors};
 use crate::recon::Quantizers;
+use crate::trial::{Schedule, Shape};
 use crate::{Error, SUPERBLOCK};
 use av2_bitstream::{BlockSize, Partition};
 use av2_dsp::plane::Plane;
-use av2_gpu::{INTRA_MODES, PlanArea, PlanInput, PlanOutput};
+use av2_gpu::{INTRA_MODES, PlanArea, PlanInput, PlanOutput, TrialInput, TrialOutput};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
 /// Ways to divide an area whose costs exceed the least by up to this part of it are tried, because
 /// the costs are only estimates.
 const MARGIN: f32 = 0.05;
-/// The same for key frames, where the estimates are worse
-const KEY_MARGIN: f32 = 0.15;
 /// How many ways to divide an area are tried at most
 const DIVISIONS: usize = 2;
 /// Kinds of motion whose costs exceed the least by up to this part of it are tried.
@@ -86,33 +85,135 @@ fn intra_cost(costs: &[[f32; 2]; INTRA_MODES], lambda: f32) -> f32 {
     least(0) + least(1) + INTRA_BITS * lambda
 }
 
-/// What a device finds out about each superblock of a key frame
+/// How many ways to divide a square are tried on the device for key frames, by its size: 16, 32 and
+/// 64 samples
+const WAYS: [usize; 3] = [4, 4, 4];
+
+/// Chooses the modes and the division of all superblocks of a key frame on a device.
 pub fn key_superblocks(
-    run: impl FnOnce(&PlanInput) -> Result<PlanOutput, Error>,
+    mut run: impl FnMut(&PlanInput) -> Result<PlanOutput, Error>,
+    mut try_blocks: impl FnMut(&TrialInput) -> Result<TrialOutput, Error>,
     source: &[Plane; 3],
     bit_depth: u32,
     quant: &Quantizers,
 ) -> Result<Vec<Known>, Error> {
     let areas = Areas::get();
-    let output = run(&PlanInput {
-        pictures: &[source],
-        has_tip: false,
-        bit_depth,
-        areas: &list(),
-        starts: &[],
-        numbers: &quant.numbers(),
-        step: 1,
-    })?;
-    let columns = source[0].width / SUPERBLOCK;
-    let known = |(i, costs): (usize, &[[[f32; 2]; INTRA_MODES]])| {
-        let costs = costs.iter().map(|costs| intra_cost(costs, quant.lambda));
-        let mut known = Known::default();
-        let at = (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
-        let limits = (KEY_MARGIN, DIVISIONS);
-        divide(areas, &mut known, at, costs.collect(), quant.lambda, limits);
-        known
+    let list = list();
+    let numbers = quant.numbers();
+    let mut decoded: Option<[Plane; 3]> = None;
+    // The estimates are much better with decoded samples around the areas. The first ones find an
+    // approximation of these.
+    loop {
+        let output = run(&PlanInput {
+            pictures: &[source],
+            decoded: decoded.as_ref().map(|planes| &planes[..]),
+            has_tip: false,
+            bit_depth,
+            areas: &list,
+            starts: &[],
+            numbers: &numbers,
+            step: 1,
+        })?;
+        let ways = if decoded.is_some() { WAYS } else { [1; 3] };
+        let shape = |costs: &[[[f32; 2]; INTRA_MODES]]| {
+            let costs = costs.iter().map(|costs| intra_cost(costs, quant.lambda)).collect();
+            shape(areas, costs, quant.lambda, ways)
+        };
+        let shapes: Vec<Shape> =
+            output.intra_costs.par_chunks(areas.list.len()).map(shape).collect();
+        let schedule = Schedule::new(source, &shapes);
+        let output = try_blocks(&TrialInput {
+            source,
+            bit_depth,
+            numbers: &numbers,
+            blocks: &schedule.blocks,
+            nodes: &schedule.nodes,
+            ways: &schedule.ways,
+            items: &schedule.items,
+            steps: &schedule.steps,
+            places: schedule.places,
+        })?;
+        if decoded.is_some() {
+            return Ok(schedule.planned(&output).into_iter().map(Known::planned).collect());
+        }
+        decoded = Some(output.decoded);
+    }
+}
+
+/// A way to divide an area by its estimated cost, with the number of the way for each part
+struct Division {
+    cost: f32,
+    partition: Partition,
+    bits: f32,
+    parts: Vec<(usize, usize)>,
+}
+
+/// The best ways to divide a superblock by the estimated costs of its areas. Squares of 16, 32 and
+/// 64 samples have as many as `ways` says.
+fn shape(areas: &Areas, costs: Vec<f32>, lambda: f32, ways: [usize; 3]) -> Shape {
+    let ways_of = |i: usize| match areas.list[i].1 {
+        BlockSize::B16X16 => Some(ways[0]),
+        BlockSize::B32X32 => Some(ways[1]),
+        BlockSize::B64X64 => Some(ways[2]),
+        _ => None,
     };
-    Ok(output.intra_costs.par_chunks(areas.list.len()).enumerate().map(known).collect())
+    let most = ways.into_iter().max().unwrap_or(1);
+    let mut lists: Vec<Vec<Division>> = costs.iter().map(|_| Vec::new()).collect();
+    for &i in &areas.order {
+        let whole =
+            Division { cost: costs[i], partition: Partition::None, bits: 0.0, parts: Vec::new() };
+        let mut list = vec![whole];
+        for (partition, bits, parts) in &areas.ways[i] {
+            // The best combinations of the ways of its parts
+            let mut sums = vec![(lambda * bits, Vec::new())];
+            for &part in parts {
+                // Those of squares are compared for each square.
+                let count = if ways_of(part).is_some() { 1 } else { most };
+                let choices = || lists[part].iter().take(count).enumerate();
+                let with_part = |(cost, chosen): &(f32, Vec<(usize, usize)>)| {
+                    let (cost, chosen) = (*cost, chosen.clone());
+                    choices().map(move |(way, division)| {
+                        let mut chosen = chosen.clone();
+                        chosen.push((part, way));
+                        (cost + division.cost, chosen)
+                    })
+                };
+                let mut next: Vec<_> = sums.iter().flat_map(with_part).collect();
+                next.sort_by(|a, b| a.0.total_cmp(&b.0));
+                next.truncate(most);
+                sums = next;
+            }
+            let division =
+                |(cost, parts)| Division { cost, partition: *partition, bits: *bits, parts };
+            list.extend(sums.into_iter().map(division));
+        }
+        list.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+        list.truncate(ways_of(i).unwrap_or(most));
+        lists[i] = list;
+    }
+    fn best(lists: &[Vec<Division>], is_square: &impl Fn(usize) -> bool, i: usize) -> Shape {
+        Shape::Best((0..lists[i].len()).map(|way| one(lists, is_square, i, way)).collect())
+    }
+    fn one(
+        lists: &[Vec<Division>],
+        is_square: &impl Fn(usize) -> bool,
+        i: usize,
+        way: usize,
+    ) -> Shape {
+        let Division { partition, bits, parts, .. } = &lists[i][way];
+        let part = |&(part, way): &(usize, usize)| {
+            if is_square(part) {
+                best(lists, is_square, part)
+            } else {
+                one(lists, is_square, part, way)
+            }
+        };
+        match partition {
+            Partition::None => Shape::Block,
+            partition => Shape::Parts(*partition, *bits, parts.iter().map(part).collect()),
+        }
+    }
+    best(&lists, &|i| ways_of(i).is_some(), 0)
 }
 
 /// What a device finds out about each superblock. `tip` is the interpolation of the frame.
@@ -149,6 +250,7 @@ pub fn superblocks(
     numbers.tip_bits = bits.tip();
     let output = run(&PlanInput {
         pictures: &pictures,
+        decoded: None,
         has_tip: tip.is_some(),
         bit_depth,
         areas: &list(),

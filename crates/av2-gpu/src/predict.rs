@@ -22,7 +22,7 @@ use av2_dsp::{
 };
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// Mirrors `Block` in shaders/predict.comp.
+/// Mirrors `Block` in shaders/intra.glsl.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct Block {
@@ -109,8 +109,8 @@ const INTERINTRA: u32 = 1 << 20;
 /// In `Waits`: other runs wait for the block.
 const AWAITED: u32 = 1 << 31;
 
-/// The tables of the shader, in the order of its constants.
-fn table_data() -> Vec<i32> {
+/// The tables of shaders/intra.glsl, in the order of its constants.
+pub(crate) fn table_data() -> Vec<i32> {
     let mut data: Vec<i32> = DR_INTRA_DERIVATIVE.iter().map(|&v| v.into()).collect();
     data.extend(DR_INTERP_FILTER.as_flattened());
     data.extend(DIP_WEIGHTS.as_flattened().as_flattened().iter().map(|&v| i32::from(v)));
