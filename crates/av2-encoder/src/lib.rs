@@ -33,7 +33,7 @@ use av2_decoder::{Decoder, Frame};
 use av2_dsp::plane::Plane;
 use av2_gpu::{Context, FilterPass, MotionPass, PlanPass};
 use motion::{Reference, Search};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Width and height of a superblock in luma samples
 const SUPERBLOCK: usize = 64;
@@ -196,13 +196,26 @@ struct Task<'a> {
 /// Key frames get a finer quantizer if other frames follow, because these copy from them.
 const KEY_FRAME_BOOST: i32 = 18;
 
+/// What runs on a device. Frames that are coded at the same time take turns.
+struct Passes {
+    motion: MotionPass,
+    plan: PlanPass,
+    filter: FilterPass,
+}
+
+/// A frame that is coded, but not in the decoder yet
+struct Coded {
+    data: Vec<u8>,
+    /// Decoded samples without filters, and with them
+    planes: [Plane; 3],
+    filtered: [Plane; 3],
+}
+
 /// Encodes pictures of the same size.
 pub struct Encoder {
     sequence: Arc<SequenceHeader>,
     settings: Settings,
-    motion_pass: Option<MotionPass>,
-    plan_pass: Option<PlanPass>,
-    filter_pass: Option<FilterPass>,
+    device: Option<Mutex<Passes>>,
     /// How many pictures came since the last key frame, with it. 0 if the next one is a key frame.
     position: u32,
     /// The last pictures, which are not coded yet
@@ -280,9 +293,7 @@ impl Encoder {
         Ok(Self {
             sequence: Arc::new(sequence),
             settings,
-            motion_pass: None,
-            plan_pass: None,
-            filter_pass: None,
+            device: None,
             position: 0,
             waiting: Vec::new(),
             key: None,
@@ -295,9 +306,11 @@ impl Encoder {
 
     /// Plans how to code pictures on a device. This is much faster, but takes a few percent more data.
     pub fn use_device(&mut self, context: &Arc<Context>) -> Result<()> {
-        self.motion_pass = Some(MotionPass::new(context)?);
-        self.plan_pass = Some(PlanPass::new(context)?);
-        self.filter_pass = Some(FilterPass::new(context)?);
+        self.device = Some(Mutex::new(Passes {
+            motion: MotionPass::new(context)?,
+            plan: PlanPass::new(context)?,
+            filter: FilterPass::new(context)?,
+        }));
         Ok(())
     }
 
@@ -350,8 +363,10 @@ impl Encoder {
             let header = FrameHeader::simple_key_frame(&self.sequence, q_index)?;
             let step = recon::Quantizers::new(&header, q_index, recon::LAMBDA).step();
             let bit_depth = self.sequence.bit_depth.into();
+            let mut device = self.device();
+            let mut motion = device.as_mut().map(|passes| &mut passes.motion);
             weights =
-                importance::weights(&pictures, &steps, bit_depth, step, self.motion_pass.as_mut())?;
+                importance::weights(&pictures, &steps, bit_depth, step, motion.as_deref_mut())?;
             clean.resize_with(sources.len(), || None);
             let levels = steps.iter().map(|step| (step.offset, step.level));
             let first = key.is_some().then_some((0, 0));
@@ -364,7 +379,7 @@ impl Encoder {
                         range,
                         bit_depth,
                         step,
-                        self.motion_pass.as_mut(),
+                        motion.as_deref_mut(),
                     )?;
                     clean[picture] = Some(filtered);
                 }
@@ -381,15 +396,21 @@ impl Encoder {
             let is_copied = size == 1 && key_interval != 1;
             let boost = if is_copied { KEY_FRAME_BOOST } else { 0 };
             let key = clean.first().and_then(|clean| clean.as_ref()).unwrap_or(key);
-            encoded.push(self.encode_frame(&task(0, key, 0, true, boost))?);
+            encoded.extend(self.encode_frames(&[task(0, key, 0, true, boost)])?);
         }
         let first = self.next_shown;
-        for &Step { offset, is_reference, .. } in &steps {
-            let order_hint = first + offset as i32 - 1;
-            let source = clean.get(offset).and_then(|clean| clean.as_ref());
-            let source = source.unwrap_or(&group[offset - 1]);
-            let task = task(offset, source, order_hint, is_reference, 0);
-            encoded.push(self.encode_frame(&task)?);
+        let tasks: Vec<Task> = steps
+            .iter()
+            .map(|&Step { offset, is_reference, .. }| {
+                let order_hint = first + offset as i32 - 1;
+                let source = clean.get(offset).and_then(|clean| clean.as_ref());
+                let source = source.unwrap_or(&group[offset - 1]);
+                task(offset, source, order_hint, is_reference, 0)
+            })
+            .collect();
+        // Those after a frame that is no reference do not need it.
+        for tasks in tasks.chunk_by(|before, _| !before.is_reference) {
+            encoded.extend(self.encode_frames(tasks)?);
         }
         self.before = group.pop().or(key).or(self.before.take());
         Ok(encoded)
@@ -401,15 +422,16 @@ impl Encoder {
         (0..SLOTS).min_by_key(hint).unwrap_or(0)
     }
 
-    /// The header of a frame, without in-loop filters
-    fn header(&self, task: &Task) -> Result<FrameHeader> {
+    /// The header of a frame, without in-loop filters. `next_shown` is the first picture that is
+    /// not shown before it.
+    fn header(&self, task: &Task, next_shown: i32) -> Result<FrameHeader> {
         let seq = &self.sequence;
         if task.order_hint == 0 {
             return Ok(FrameHeader::simple_key_frame(seq, task.q_index)?);
         }
         let mut header = FrameHeader::simple_inter_frame(seq, task.q_index, task.order_hint)?;
         header.refresh_frame_flags = if task.is_reference { 1 << self.oldest_slot() } else { 0 };
-        header.immediate_output = task.order_hint == self.next_shown;
+        header.immediate_output = task.order_hint == next_shown;
         header.implicit_output = !header.immediate_output;
         if let Some(inter) = &mut header.inter {
             inter.motion_modes = seq.enabled_motion_modes;
@@ -480,12 +502,49 @@ impl Encoder {
         Ok(Some((data, planes, errors)))
     }
 
-    fn encode_frame(&mut self, task: &Task) -> Result<Encoded> {
+    fn device(&self) -> Option<MutexGuard<'_, Passes>> {
+        self.device.as_ref().map(|device| device.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Codes frames at the same time. All but the last are no references.
+    fn encode_frames(&mut self, tasks: &[Task]) -> Result<Vec<Encoded>> {
+        // References are shown as soon as all pictures before them are.
+        let mut next_shown = self.next_shown;
+        let mut with_next = Vec::new();
+        for task in tasks {
+            with_next.push((task, next_shown));
+            let is_known = |hint: i32| self.slots.iter().flatten().any(|s| s.order_hint == hint);
+            if task.order_hint == next_shown {
+                next_shown += 1;
+                while is_known(next_shown) {
+                    next_shown += 1;
+                }
+            }
+        }
+        let this = &*self;
+        // These threads are not those of rayon: one of them could wait for the device in the middle
+        // of the work of another that has it.
+        let coded: Vec<Result<Coded>> = match &with_next[..] {
+            [(task, next_shown)] => vec![this.code(task, *next_shown)],
+            _ => std::thread::scope(|scope| {
+                let start = |&(task, next)| scope.spawn(move || this.code(task, next));
+                let threads: Vec<_> = with_next.iter().map(start).collect();
+                let join = |thread: std::thread::ScopedJoinHandle<_>| {
+                    thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                };
+                threads.into_iter().map(join).collect()
+            }),
+        };
+        tasks.iter().zip(coded).map(|(task, coded)| self.finish_frame(task, coded?)).collect()
+    }
+
+    /// Finds the best way to code a frame.
+    fn code(&self, task: &Task, next_shown: i32) -> Result<Coded> {
         let seq = self.sequence.clone();
         let bit_depth = seq.bit_depth.into();
         let source = task.source;
         let is_key = task.order_hint == 0;
-        let mut header = self.header(task)?;
+        let mut header = self.header(task, next_shown)?;
         // The parser prepares for the filter. The strengths do not change the symbols.
         header.cdef = Some(CdefParams {
             damping: 3,
@@ -505,7 +564,8 @@ impl Encoder {
                 for (&slot, distance) in inter.ref_frame_idx.iter().zip(inter.frame_distance) {
                     let slot = self.slots[usize::from(slot)].as_ref();
                     let slot = slot.ok_or(Error::Unsupported("a missing reference"))?;
-                    let pass = self.motion_pass.as_mut();
+                    let mut device = self.device();
+                    let pass = device.as_mut().map(|passes| &mut passes.motion);
                     let search = Search::new(&slot.reference, &source[0], lambda, step, pass)?;
                     sources.push(analysis::Source {
                         search,
@@ -530,23 +590,26 @@ impl Encoder {
             let interpolated = |i: usize| inter.interpolated(i, &source[i], bit_depth);
             let luma = interpolated(0);
             tip_reference = Reference::new(&luma, bit_depth);
-            if self.plan_pass.is_some() {
+            if self.device.is_some() {
                 tip_planes = Some([luma, interpolated(1), interpolated(2)]);
             }
-            let pass = self.motion_pass.as_mut();
+            let mut device = self.device();
+            let pass = device.as_mut().map(|passes| &mut passes.motion);
             inter.tip = Some(Search::new(&tip_reference, &source[0], lambda, inter.step, pass)?);
         }
         let analysis = analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref());
-        let known = match (&mut self.plan_pass, &inter) {
-            (Some(pass), Some(inter)) => Some(plan::superblocks(
-                pass,
+        let known = match (self.device(), &inter) {
+            (Some(mut device), Some(inter)) => Some(plan::superblocks(
+                &mut device.plan,
                 inter,
                 source,
                 bit_depth,
                 &quant,
                 tip_planes.as_ref(),
             )?),
-            (Some(pass), None) => Some(plan::key_superblocks(pass, source, bit_depth, &quant)?),
+            (Some(mut device), None) => {
+                Some(plan::key_superblocks(&mut device.plan, source, bit_depth, &quant)?)
+            }
             _ => None,
         };
         let (trees, planes) = analysis.frame(known);
@@ -556,8 +619,11 @@ impl Encoder {
         let symbols = coder.finish();
         let (tile, parsed) = symbols.encode(&seq, &header, self.decoder.refs(), 0)?;
         let frame = CodedFrame::of_encoder(&seq, &header, parsed);
-        let (header, mut filtered, errors) =
-            filters::choose(self.filter_pass.as_mut(), &frame, &planes, source)?;
+        let (header, mut filtered, errors) = {
+            let mut device = self.device();
+            let pass = device.as_mut().map(|passes| &mut passes.filter);
+            filters::choose(pass, &frame, &planes, source)?
+        };
         let mut group =
             if is_key { header.write_key_frame(&seq)? } else { header.write_inter_frame(&seq)? };
 
@@ -577,7 +643,13 @@ impl Encoder {
             (data, planes) = (tip, tip_planes);
             filtered = planes.clone();
         }
+        Ok(Coded { data, planes, filtered })
+    }
 
+    /// Lets the decoder follow, and remembers a reference.
+    fn finish_frame(&mut self, task: &Task, coded: Coded) -> Result<Encoded> {
+        let Coded { data, planes, mut filtered } = coded;
+        let is_key = task.order_hint == 0;
         let slot = if is_key { 0 } else { self.oldest_slot() };
         let mut shown = Vec::new();
         for obu in ObuIter::new(&data) {
@@ -598,7 +670,7 @@ impl Encoder {
             self.slots = Default::default();
         }
         if task.is_reference {
-            let reference = Reference::new(&picture.planes[0], bit_depth);
+            let reference = Reference::new(&picture.planes[0], self.sequence.bit_depth.into());
             let order_hint = task.order_hint;
             self.slots[slot] = Some(Slot { order_hint, picture: picture.clone(), reference });
         }

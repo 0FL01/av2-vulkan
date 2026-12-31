@@ -17,6 +17,7 @@ still run on the CPU.
 0. `lib.rs` orders the pictures. In a group, the last picture is coded first, then the middle of
    each part. Pictures that others refer to have a lower quantizer index, and are hidden until
    it is their turn (`implicit_output_frame`). Up to 5 frames are kept as references.
+   Frames that no other needs are coded at the same time as those up to the next reference.
    For groups, `importance.rs` first searches where each 16x16 block comes from, and adds up
    how much later pictures save because of it. The quantizer of each frame follows from the
    average: if errors count twice as much, its index is 13 lower. Doing the same for each
