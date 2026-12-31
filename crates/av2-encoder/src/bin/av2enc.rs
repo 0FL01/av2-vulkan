@@ -9,6 +9,9 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::time::{Duration, Instant};
 
+#[global_allocator]
+static ALLOCATOR: av2_gpu::BlockCache = av2_gpu::BlockCache::new();
+
 type Error = Box<dyn std::error::Error>;
 
 /// The size and the bit depth of the pictures in a Y4M file.
