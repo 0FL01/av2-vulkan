@@ -106,29 +106,72 @@ impl Residual {
     }
 }
 
+/// The sum of the absolute coefficients of the 4x4 Hadamard transforms of two parts, without the
+/// first ones, which are returned with a quarter of the size.
+#[inline(always)]
+fn hadamard(rows: [[f32; 8]; 4]) -> (f32, [f32; 2]) {
+    let pair = |a: [f32; 8], b: [f32; 8]| {
+        let mut result = [[0.0; 8]; 2];
+        for i in 0..8 {
+            result[0][i] = a[i] + b[i];
+            result[1][i] = a[i] - b[i];
+        }
+        result
+    };
+    let ([a, b], [c, d]) = (pair(rows[0], rows[1]), pair(rows[2], rows[3]));
+    let ([first, third], [second, fourth]) = (pair(a, c), pair(b, d));
+    // The same for the columns
+    let mut sums = [0.0; 8];
+    let mut averages = [0.0; 2];
+    for (y, m) in [first, second, third, fourth].into_iter().enumerate() {
+        let near = [m[1], m[0], m[3], m[2], m[5], m[4], m[7], m[6]];
+        let mut half = [0.0; 8];
+        for i in 0..8 {
+            half[i] = near[i] + if i % 2 == 0 { m[i] } else { -m[i] };
+        }
+        let far = [half[2], half[3], half[0], half[1], half[6], half[7], half[4], half[5]];
+        let mut whole = [0.0; 8];
+        for i in 0..8 {
+            whole[i] = far[i] + if i % 4 < 2 { half[i] } else { -half[i] };
+        }
+        if y == 0 {
+            averages = [whole[0] / 4.0, whole[4] / 4.0];
+            (whole[0], whole[4]) = (0.0, 0.0);
+        }
+        for i in 0..8 {
+            sums[i] += whole[i].abs();
+        }
+    }
+    (sums.iter().sum(), averages)
+}
+
 /// The sum of the absolute coefficients of 4x4 Hadamard transforms, about in the scale of a sum
 /// of absolute orthonormal coefficients. The averages of the 4x4 parts are transformed again, so
 /// that a difference of brightness counts as little as in a large transform.
 pub fn satd(residual: &[f32], w: usize) -> f32 {
-    let mut sum = 0.0;
     let mut averages = Vec::with_capacity(residual.len() / 16);
+    let mut sum = 0.0;
     for rows in residual.chunks_exact(4 * w) {
-        for x in (0..w).step_by(4) {
-            let mut m = [[0.0f32; 4]; 4];
-            for (y, m) in m.iter_mut().enumerate() {
-                let r = &rows[y * w + x..][..4];
-                let (a, b, c, d) = (r[0] + r[1], r[0] - r[1], r[2] + r[3], r[2] - r[3]);
-                *m = [a + c, b + d, a - c, b - d];
+        let (first, rest) = rows.split_at(w);
+        let (second, rest) = rest.split_at(w);
+        let (third, fourth) = rest.split_at(w);
+        let rows = [first, second, third, fourth];
+        // Two parts next to each other at the same time
+        let (parts, _) = first.as_chunks::<8>();
+        for part in 0..parts.len() {
+            let columns = rows.map(|row| row.as_chunks::<8>().0[part]);
+            let (found, of_parts) = hadamard(columns);
+            sum += found;
+            averages.extend(of_parts);
+        }
+        if !w.is_multiple_of(8) {
+            let mut columns = [[0.0; 8]; 4];
+            for (row, out) in rows.iter().zip(&mut columns) {
+                out[..4].copy_from_slice(&row[w - 4..]);
             }
-            for x in 0..4 {
-                let (a, b) = (m[0][x] + m[1][x], m[0][x] - m[1][x]);
-                let (c, d) = (m[2][x] + m[3][x], m[2][x] - m[3][x]);
-                match x {
-                    0 => averages.push((a + c) / 4.0),
-                    _ => sum += (a + c).abs(),
-                }
-                sum += (b + d).abs() + (a - c).abs() + (b - d).abs();
-            }
+            let (found, of_parts) = hadamard(columns);
+            sum += found;
+            averages.push(of_parts[0]);
         }
     }
     let (w, h) = (w / 4, residual.len() / w / 4);

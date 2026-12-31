@@ -220,7 +220,7 @@ impl Quantizers {
         let (w, h) = size.coded_dims();
         let mut last = (coefs[0].abs() >= 0.5 * steps[0]).then_some(0);
         for (y, row) in coefs.chunks_exact(w).enumerate() {
-            for (part, coefs) in row.chunks_exact(4).enumerate().rev() {
+            for (part, coefs) in row.as_chunks::<4>().0.iter().enumerate().rev() {
                 let is_level = [0, 1, 2, 3].map(|i| coefs[i].abs() >= 0.5 * steps[1]);
                 if is_level != [false; 4] {
                     let x = 4 * part + is_level.iter().rposition(|&v| v).unwrap_or(0);
