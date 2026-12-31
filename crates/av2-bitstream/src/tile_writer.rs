@@ -163,22 +163,6 @@ impl TileSymbols {
         self.push(skip.into());
     }
 
-    /// The change of the quantizer index in units of the frame. It follows whether the first luma
-    /// block of a superblock is an inter block and has coefficients, unless that is as large as
-    /// the superblock and has none.
-    pub fn delta_q(&mut self, delta: i32) {
-        let size = delta.unsigned_abs();
-        self.push(size.min(7) as usize);
-        if size >= 7 {
-            let bits = (size - 5).ilog2();
-            self.literal(3, bits - 1);
-            self.literal(bits, size - 5 - (1 << bits));
-        }
-        if delta != 0 {
-            self.push(usize::from(delta < 0));
-        }
-    }
-
     /// The references and the motion vectors of a block, which has at least 8x8 samples. Warps can
     /// only be those of candidates.
     pub fn motion(&mut self, header: &InterHeader, motion: &Motion) {

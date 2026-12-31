@@ -77,6 +77,18 @@ impl Bounds {
         Self { left, top, right, bottom }
     }
 
+    /// Samples of a row from `x` on, as many as `buffer` has, which is used at the edges
+    fn row<'a>(&self, plane: &'a Plane, x: i32, y: i32, buffer: &'a mut [u16]) -> &'a [u16] {
+        let row = &plane.data[y.clamp(self.top, self.bottom) as usize * plane.stride..];
+        if x >= self.left && x + buffer.len() as i32 - 1 <= self.right {
+            return &row[x as usize..][..buffer.len()];
+        }
+        for (x, value) in (x..).zip(buffer.iter_mut()) {
+            *value = row[x.clamp(self.left, self.right) as usize];
+        }
+        buffer
+    }
+
     fn sample(&self, plane: &Plane, x: i32, y: i32) -> i32 {
         let (x, y) = (x.clamp(self.left, self.right), y.clamp(self.top, self.bottom));
         plane.at(x as usize, y as usize)
@@ -152,6 +164,31 @@ pub fn translate(
     let rows = ((((h as i32 - 1) * step_y + one - 1) >> POSITION_BITS) + 8) as usize;
     let mut intermediate = vec![0; rows * w];
     let filters = &SUBPEL_FILTERS[filter_index(filter, w)];
+    if (step_x, step_y) == (one, one) {
+        let (left, top) = ((x >> POSITION_BITS) - 3, (y >> POSITION_BITS) - 3);
+        let taps = &filters[(x >> 6 & 15) as usize];
+        let mut buffer = [0; 256 + 7];
+        for (r, row) in intermediate.chunks_exact_mut(w).enumerate() {
+            let samples = bounds.row(plane, left, top + r as i32, &mut buffer[..w + 7]);
+            for (t, &tap) in taps.iter().enumerate().filter(|(_, tap)| **tap != 0) {
+                for (value, &sample) in row.iter_mut().zip(&samples[t..]) {
+                    *value += i32::from(tap) * i32::from(sample);
+                }
+            }
+            row.iter_mut().for_each(|value| *value = round2(*value, ROUND0));
+        }
+        let taps = &SUBPEL_FILTERS[filter_index(filter, h)][(y >> 6 & 15) as usize];
+        let mut predicted = vec![0; w * h];
+        for (r, row) in predicted.chunks_exact_mut(w).enumerate() {
+            for (t, &tap) in taps.iter().enumerate().filter(|(_, tap)| **tap != 0) {
+                for (value, &sample) in row.iter_mut().zip(&intermediate[(r + t) * w..]) {
+                    *value += i32::from(tap) * sample;
+                }
+            }
+            row.iter_mut().for_each(|value| *value = round2(*value, precision.round()));
+        }
+        return predicted;
+    }
     for (r, row) in intermediate.chunks_exact_mut(w).enumerate() {
         let y = (y >> POSITION_BITS) + r as i32 - 3;
         for (c, value) in row.iter_mut().enumerate() {
@@ -205,11 +242,13 @@ impl Warp<'_> {
         let mut intermediate = [[0; 8]; 15];
         for (i, row) in intermediate.iter_mut().enumerate() {
             let i = i as i32 - 7;
+            let mut buffer = [0; 15];
+            let samples = bounds.row(self.plane, ix - 7, iy + i, &mut buffer);
             for (j, value) in row.iter_mut().enumerate() {
-                let j = j as i32 - 4;
-                let taps = &WARPED_FILTERS[warp_phase(sx + alpha * j + beta * i)];
-                let at = |t: usize| bounds.sample(self.plane, ix + j - 3 + t as i32, iy + i);
-                let sum = (0..8).map(|t| i32::from(taps[t]) * at(t)).sum();
+                let phase = sx + alpha * (j as i32 - 4) + beta * i;
+                let taps = &WARPED_FILTERS[warp_phase(phase)];
+                let pairs = taps.iter().zip(&samples[j..j + 8]);
+                let sum = pairs.map(|(&tap, &v)| i32::from(tap) * i32::from(v)).sum();
                 *value = round2(sum, ROUND0);
             }
         }

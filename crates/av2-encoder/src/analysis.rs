@@ -388,8 +388,6 @@ pub struct Analysis<'a> {
     source: &'a [Plane; 3],
     bit_depth: u32,
     quant: &'a Quantizers,
-    /// Of each superblock
-    quants: &'a [Quantizers],
     /// For inter frames
     inter: Option<&'a Inter<'a>>,
 }
@@ -629,10 +627,10 @@ impl<'a> Analysis<'a> {
     pub fn new(
         source: &'a [Plane; 3],
         bit_depth: u32,
-        quants: &'a [Quantizers],
+        quant: &'a Quantizers,
         inter: Option<&'a Inter<'a>>,
     ) -> Self {
-        Self { source, bit_depth, quant: &quants[0], quants, inter }
+        Self { source, bit_depth, quant, inter }
     }
 
     /// Finds the best way to code all superblocks. Those on a diagonal do not need each other, so
@@ -658,8 +656,7 @@ impl<'a> Analysis<'a> {
                 .map(|at| {
                     let mut state = state.clone();
                     state.start_superblock(at);
-                    let quant = &self.quants[at.1 / SUPERBLOCK * columns + at.0 / SUPERBLOCK];
-                    let tree = Self { quant, ..*self }.superblock(&mut state, at);
+                    let tree = self.superblock(&mut state, at);
                     (at, tree, copy(&state.planes, at, BlockSize::B64X64))
                 })
                 .collect();
@@ -930,6 +927,29 @@ impl<'a> Analysis<'a> {
             let base = reference_bits.single(reference);
             consider(Vectors::single(reference, searches[reference].1), base, OPTIONS);
         }
+        if inter.has_tip {
+            let wanted = find([TIP, -1]).into_iter().next().map_or([0; 2], |found| found[0]);
+            let wanted = Vectors { refs: [TIP, -1], mvs: [wanted, [0; 2]], warp: None };
+            consider(wanted, reference_bits.tip(), OPTIONS);
+        }
+        // The best one with the best one from the other side in time
+        let other = order[1..].iter().find(|&&other| is_past(other) != is_past(order[0]));
+        // The syntax has no pairs that begin with later references.
+        if let Some(&other) = other.filter(|&&other| other.min(order[0]) < 3) {
+            let pair = [other.min(order[0]), other.max(order[0])];
+            let refs = pair.map(|reference| reference as i8);
+            let vectors = *pairs.entry(((at, size), refs)).or_insert_with(|| {
+                let mut mvs = pair.map(|reference| searches[reference].1);
+                for list in [1, 0] {
+                    let other = Vectors::single(pair[1 - list], mvs[1 - list]);
+                    let other = inter.prediction(0, self.bit_depth, (at, dims), &other);
+                    let search = &inter.sources[pair[list]].search;
+                    mvs[list] = search.with_other(at, dims, &other, &near[pair[list]], mvs[list]);
+                }
+                Vectors { refs, mvs, warp: None }
+            });
+            consider(vectors, reference_bits.pair(pair), OPTIONS);
+        }
         let mut warped: Vec<Block> = Vec::new();
         for &reference in order.iter().take(2) {
             let base = reference_bits.single(reference);
@@ -974,29 +994,6 @@ impl<'a> Analysis<'a> {
                 };
                 warped.push(Block { cost, vectors, motion, trial });
             }
-        }
-        if inter.has_tip {
-            let wanted = find([TIP, -1]).into_iter().next().map_or([0; 2], |found| found[0]);
-            let wanted = Vectors { refs: [TIP, -1], mvs: [wanted, [0; 2]], warp: None };
-            consider(wanted, reference_bits.tip(), OPTIONS);
-        }
-        // The best one with the best one from the other side in time
-        let other = order[1..].iter().find(|&&other| is_past(other) != is_past(order[0]));
-        // The syntax has no pairs that begin with later references.
-        if let Some(&other) = other.filter(|&&other| other.min(order[0]) < 3) {
-            let pair = [other.min(order[0]), other.max(order[0])];
-            let refs = pair.map(|reference| reference as i8);
-            let vectors = *pairs.entry(((at, size), refs)).or_insert_with(|| {
-                let mut mvs = pair.map(|reference| searches[reference].1);
-                for list in [1, 0] {
-                    let other = Vectors::single(pair[1 - list], mvs[1 - list]);
-                    let other = inter.prediction(0, self.bit_depth, (at, dims), &other);
-                    let search = &inter.sources[pair[list]].search;
-                    mvs[list] = search.with_other(at, dims, &other, &near[pair[list]], mvs[list]);
-                }
-                Vectors { refs, mvs, warp: None }
-            });
-            consider(vectors, reference_bits.pair(pair), OPTIONS);
         }
         let blocks = warped.into_iter().chain(best);
         blocks.min_by(|a, b| a.cost.total_cmp(&b.cost)).expect("there is a reference")

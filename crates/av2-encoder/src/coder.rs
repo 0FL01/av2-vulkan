@@ -1,7 +1,7 @@
 //! Turns the blocks of a frame into symbols.
 use crate::analysis::{Choice, Chroma, Tree, joint_mode, tx_of};
 use crate::recon::Levels;
-use av2_bitstream::{BlockPartition, BlockSize, InterHeader, TileSymbols};
+use av2_bitstream::{BlockPartition, InterHeader, TileSymbols};
 use av2_dsp::transform::TxSize;
 
 /// Codes the superblocks of a tile in order.
@@ -12,8 +12,6 @@ pub struct Coder<'a> {
     columns: usize,
     /// For inter frames
     inter: Option<&'a InterHeader>,
-    /// The change of the quantizer index that the next block has to code
-    delta_q: Option<i32>,
 }
 
 impl<'a> Coder<'a> {
@@ -21,24 +19,16 @@ impl<'a> Coder<'a> {
     pub fn new((width, height): (usize, usize), inter: Option<&'a InterHeader>) -> Self {
         let (columns, rows) = (width / 8, height / 8);
         let joint_modes = vec![0; columns * rows];
-        Self { symbols: TileSymbols::default(), joint_modes, columns, inter, delta_q: None }
+        Self { symbols: TileSymbols::default(), joint_modes, columns, inter }
     }
 
     pub fn finish(self) -> TileSymbols {
         self.symbols
     }
 
-    /// Codes the next superblock. Returns whether it could code the change of the quantizer index.
-    pub fn superblock(&mut self, tree: &Tree, delta_q: Option<i32>) -> bool {
-        self.delta_q = delta_q;
+    /// Codes the next superblock.
+    pub fn superblock(&mut self, tree: &Tree) {
         self.tree(tree);
-        self.delta_q.take().is_none()
-    }
-
-    fn code_delta_q(&mut self) {
-        if let Some(delta) = self.delta_q.take() {
-            self.symbols.delta_q(delta);
-        }
     }
 
     fn tree(&mut self, tree: &Tree) {
@@ -58,9 +48,6 @@ impl<'a> Coder<'a> {
                 is_skipped = levels.iter().all(|levels| levels.is_none());
                 self.symbols.is_inter(true);
                 self.symbols.skip(is_skipped);
-                if !is_skipped || size != BlockSize::B64X64 {
-                    self.code_delta_q();
-                }
                 self.symbols.motion(header, motion);
             }
             (Choice::Inter(..), None) => unreachable!("motion without a reference"),
@@ -68,7 +55,6 @@ impl<'a> Coder<'a> {
                 if inter.is_some() {
                     self.symbols.is_inter(false);
                 }
-                self.code_delta_q();
                 own = joint_mode(modes.y_mode, modes.angle_delta);
                 let (x, y) = at;
                 let left = x.checked_sub(1).map(|x| (x, y + dims.1 - 1));

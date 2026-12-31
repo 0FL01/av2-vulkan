@@ -636,9 +636,9 @@ impl FrameHeader {
         // No force_integer_mv: the mv_precision flags, then the interpolation filter.
         // The parser reads the second MV flag only when the first is false.
         let mv_precision = self.inter.as_ref().map_or(4, |i| i.mv_precision);
-        w.flag(mv_precision >= 5); // true => quarter-pel (5)
+        w.flag(mv_precision == 5); // quarter-pel
         if mv_precision != 5 {
-            w.flag(mv_precision >= 6); // only read when the first flag is false
+            w.flag(mv_precision == 6); // only read when the first flag is false
         }
         w.flag(false); // interpolation filter: fixed
         w.f(2, 0); // EIGHTTAP

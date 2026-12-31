@@ -26,13 +26,15 @@ struct Origin {
     from: Vec<(usize, Mv)>,
 }
 
-/// The weights of each picture. The first one is the reference before the group.
+/// How much more the squared errors of each picture count than those of one that no other picture
+/// needs: the average of the logarithms to base 2 of all blocks. The first picture is the reference
+/// before the group.
 pub fn weights(
     pictures: &[&Plane],
     steps: &[Step],
     bit_depth: u32,
     step: f32,
-) -> Result<Vec<Weights>, Error> {
+) -> Result<Vec<f32>, Error> {
     let lambda = 0.3 * step;
     let floor = AREA as f32 * step * FLOOR;
     let (columns, rows) = (pictures[0].width / BLOCK, pictures[0].height / BLOCK);
@@ -102,31 +104,9 @@ pub fn weights(
     };
     let weights = saved.iter().enumerate().map(|(picture, saved)| {
         let log = |(i, saved): (usize, &f32)| (1.0 + saved / intra(picture, i)).log2();
-        Weights { columns, logs: saved.iter().enumerate().map(log).collect() }
+        saved.iter().enumerate().map(log).sum::<f32>() / saved.len() as f32
     });
     Ok(weights.collect())
-}
-
-/// How much more the squared errors of each block count than those of one that no other picture
-/// needs: the logarithms to base 2
-pub struct Weights {
-    columns: usize,
-    logs: Vec<f32>,
-}
-
-impl Weights {
-    /// The average in the whole picture
-    pub fn mean(&self) -> f32 {
-        self.logs.iter().sum::<f32>() / self.logs.len() as f32
-    }
-
-    /// The average in an area of luma samples
-    pub fn log(&self, (x, y): (usize, usize), (w, h): (usize, usize)) -> f32 {
-        let (first, last) = ((x / BLOCK, y / BLOCK), ((x + w - 1) / BLOCK, (y + h - 1) / BLOCK));
-        let rows = self.logs.chunks(self.columns).take(last.1 + 1).skip(first.1);
-        let sum: f32 = rows.flat_map(|row| &row[first.0..=last.0]).sum();
-        sum / ((last.0 - first.0 + 1) * (last.1 - first.1 + 1)) as f32
-    }
 }
 
 fn difference(source: &Plane, (x, y): (usize, usize), f: impl Fn(usize, usize) -> f32) -> f32 {

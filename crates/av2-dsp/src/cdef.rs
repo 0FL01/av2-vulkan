@@ -83,30 +83,48 @@ pub fn filter(
         let shift = (params.damping - threshold.ilog2() as i32).max(0);
         (threshold - (diff.abs() >> shift)).clamp(0, diff.abs()) * diff.signum()
     };
+    let taps = [0, 1].map(|k| {
+        [
+            (DIRECTIONS[params.direction & 7][k], primary_taps[k], params.primary),
+            (DIRECTIONS[(params.direction + 6) & 7][k], SECONDARY_TAPS[k], params.secondary),
+            (DIRECTIONS[(params.direction + 2) & 7][k], SECONDARY_TAPS[k], params.secondary),
+        ]
+    });
     for y in y0..y0 + h {
-        for x in x0..x0 + w {
-            let center = source.at(x, y);
-            let (mut sum, mut low, mut high) = (0, center, center);
-            let mut tap = |direction: usize, k: usize, weight: i32, strength: i32| {
-                let (dy, dx) = DIRECTIONS[direction & 7][k];
-                for sign in [-1, 1] {
-                    let col = x.wrapping_add_signed(sign * dx);
-                    let row = y.wrapping_add_signed(sign * dy);
-                    if columns.contains(&col) && rows.contains(&row) {
-                        let sample = source.at(col, row);
-                        sum += weight * constrain(sample - center, strength);
-                        low = low.min(sample);
-                        high = high.max(sample);
-                    }
+        // A row of up to 8 samples at a time
+        let center: [i32; 8] =
+            std::array::from_fn(|i| if i < w { source.at(x0 + i, y) } else { 0 });
+        let (mut sum, mut low, mut high) = ([0; 8], center, center);
+        for &((dy, dx), weight, strength) in taps.iter().flatten() {
+            for sign in [-1, 1] {
+                let row = y.wrapping_add_signed(sign * dy);
+                if !rows.contains(&row) {
+                    continue;
                 }
-            };
-            for k in 0..2 {
-                tap(params.direction, k, primary_taps[k], params.primary);
-                tap(params.direction + 6, k, SECONDARY_TAPS[k], params.secondary);
-                tap(params.direction + 2, k, SECONDARY_TAPS[k], params.secondary);
+                let first = x0 as isize + sign * dx;
+                let inside = |i: isize| columns.contains(&(first.wrapping_add(i) as usize));
+                // Samples that are not available count like the center.
+                let samples: [i32; 8] = if inside(0) && inside(7) {
+                    let start = row * source.stride + first as usize;
+                    let samples = &source.data[start..start + 8];
+                    std::array::from_fn(|i| samples[i].into())
+                } else {
+                    std::array::from_fn(|i| match i < w && inside(i as isize) {
+                        true => source.at((first + i as isize) as usize, row),
+                        false => center[i],
+                    })
+                };
+                for i in 0..8 {
+                    sum[i] += weight * constrain(samples[i] - center[i], strength);
+                    low[i] = low[i].min(samples[i]);
+                    high[i] = high[i].max(samples[i]);
+                }
             }
-            let value = center + ((8 + sum - i32::from(sum < 0)) >> 4);
-            out.data[y * out.stride + x] = value.clamp(low, high) as u16;
+        }
+        let out = &mut out.data[y * out.stride + x0..][..w];
+        for (i, out) in out.iter_mut().enumerate() {
+            let value = center[i] + ((8 + sum[i] - i32::from(sum[i] < 0)) >> 4);
+            *out = value.clamp(low[i], high[i]) as u16;
         }
     }
 }

@@ -18,8 +18,9 @@ still run on the CPU.
    each part. Pictures that others refer to have a lower quantizer index, and are hidden until
    it is their turn (`implicit_output_frame`). Up to 5 frames are kept as references.
    For groups, `importance.rs` first searches where each 16x16 block comes from, and adds up
-   how much later pictures save because of it. The quantizers of frames and superblocks follow
-   from this: a block whose errors count twice as much gets an index about 13 lower.
+   how much later pictures save because of it. The quantizer of each frame follows from the
+   average: if errors count twice as much, its index is 13 lower. Doing the same for each
+   superblock took 3 to 4% more data, so all blocks of a frame have the same quantizer.
    `denoise.rs` averages the key frame, the last and the middle picture of a group with
    up to 8 pictures around them, along their motion. A frame that no other needs is replaced by
    the interpolation of its neighbors (a TIP frame of about 5 bytes) if that costs less.
@@ -71,8 +72,8 @@ With `--cpu-used=5` AVM itself needs about 1% less luma data than with 9, and wi
 less for luma and 14% less for chroma.
 
 With pictures ahead of time AVM is still better: with `--lag-in-frames=19` against groups of 16,
-25 frames of clip b take 13% more luma data and 7% less chroma data than AVM with
-`--cpu-used=9`. Single key frames (5 pictures of the film) take 4% more for luma and 22% less for
+25 frames of the parts b, c and d of the film take 8%, 10% and 1% more luma data, and on average 12%
+less chroma data than AVM with `--cpu-used=9`. Single key frames (5 pictures of the film) take 4% more for luma and 22% less for
 chroma.
 
 Earlier versions of this encoder had a wrong scale of the forward transform, which limited

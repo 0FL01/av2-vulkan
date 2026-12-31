@@ -30,7 +30,6 @@ use av2_bitstream::{
 use av2_decoder::{Decoder, Frame};
 use av2_dsp::plane::Plane;
 use av2_gpu::{Context, MotionPass};
-use importance::Weights;
 use motion::{Reference, Search};
 use std::sync::Arc;
 
@@ -134,9 +133,6 @@ const SLOTS: usize = 5;
 /// square root of the weight, and 24 more double it.
 const WEIGHT_BOOST: f32 = 13.0;
 
-/// The quantizer indices of superblocks differ by multiples of this.
-const Q_UNIT: i32 = 4;
-
 /// How many levels of a group are filtered, and with how many pictures before and after
 const FILTERED_LEVELS: usize = 2;
 const FILTER_RANGE: usize = 4;
@@ -185,19 +181,6 @@ struct Task<'a> {
     /// Pictures since the last key frame, or 0 for a key frame
     order_hint: i32,
     is_reference: bool,
-    weights: Option<&'a Weights>,
-}
-
-impl Task<'_> {
-    /// What is added to the quantizer index of a superblock: a multiple of [`Q_UNIT`]
-    fn superblock_delta(&self, index: usize) -> i32 {
-        let Some(weights) = self.weights else { return 0 };
-        let columns = self.source[0].width / SUPERBLOCK;
-        let at = (index % columns * SUPERBLOCK, index / columns * SUPERBLOCK);
-        let own = weights.log(at, (SUPERBLOCK, SUPERBLOCK));
-        let delta = (weights.mean() - own) * WEIGHT_BOOST;
-        (delta / Q_UNIT as f32).round() as i32 * Q_UNIT
-    }
 }
 
 /// Key frames get a finer quantizer if other frames follow, because these copy from them.
@@ -357,11 +340,10 @@ impl Encoder {
             }
         }
         let task = |picture: usize, source, order_hint, is_reference, other: i32| {
-            let weights = weights.get(picture);
             let boost =
-                weights.map_or(other, |weights| (weights.mean() * WEIGHT_BOOST).round() as i32);
+                weights.get(picture).map_or(other, |weight| (weight * WEIGHT_BOOST).round() as i32);
             let q_index = (q_index - boost).max(1);
-            Task { source, q_index, order_hint, is_reference, weights }
+            Task { source, q_index, order_hint, is_reference }
         };
         let mut encoded = Vec::new();
         if let Some(key) = &key {
@@ -391,16 +373,10 @@ impl Encoder {
     /// The header of a frame, without in-loop filters
     fn header(&self, task: &Task) -> Result<FrameHeader> {
         let seq = &self.sequence;
-        let count = task.source[0].width / SUPERBLOCK * (task.source[0].height / SUPERBLOCK);
-        let varies = (0..count).any(|i| task.superblock_delta(i) != 0);
-        let delta_q = (varies, if varies { Q_UNIT.ilog2() } else { 0 });
         if task.order_hint == 0 {
-            let mut header = FrameHeader::simple_key_frame(seq, task.q_index)?;
-            (header.delta_q_present, header.delta_q_res) = delta_q;
-            return Ok(header);
+            return Ok(FrameHeader::simple_key_frame(seq, task.q_index)?);
         }
         let mut header = FrameHeader::simple_inter_frame(seq, task.q_index, task.order_hint)?;
-        (header.delta_q_present, header.delta_q_res) = delta_q;
         header.refresh_frame_flags = if task.is_reference { 1 << self.oldest_slot() } else { 0 };
         header.immediate_output = task.order_hint == self.next_shown;
         header.implicit_output = !header.immediate_output;
@@ -513,27 +489,11 @@ impl Encoder {
             None => None,
         };
 
-        let count = source[0].width / SUPERBLOCK * (source[0].height / SUPERBLOCK);
-        let max_q = if bit_depth == 10 { 303 } else { 255 };
-        let q_indices: Vec<i32> = (0..count)
-            .map(|i| {
-                let delta = task.superblock_delta(i);
-                base + (delta / Q_UNIT).clamp((1 - base) / Q_UNIT, (max_q - base) / Q_UNIT) * Q_UNIT
-            })
-            .collect();
-        let quants: Vec<_> =
-            q_indices.iter().map(|&q| recon::Quantizers::new(&header, q, recon::LAMBDA)).collect();
-        let analysis = analysis::Analysis::new(source, bit_depth, &quants, inter.as_ref());
+        let analysis = analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref());
         let (trees, planes) = analysis.frame();
         let size = (source[0].width, source[0].height);
         let mut coder = coder::Coder::new(size, header.inter.as_ref());
-        let mut current = base;
-        for (tree, q_index) in trees.iter().zip(q_indices) {
-            let delta = header.delta_q_present.then_some((q_index - current) / Q_UNIT);
-            if coder.superblock(tree, delta) {
-                current = q_index;
-            }
-        }
+        trees.iter().for_each(|tree| coder.superblock(tree));
         let symbols = coder.finish();
         let (tile, parsed) = symbols.encode(&seq, &header, self.decoder.refs(), 0)?;
         let frame = CodedFrame::of_encoder(&seq, &header, parsed);
