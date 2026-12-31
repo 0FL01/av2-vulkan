@@ -6,6 +6,7 @@
 //! All frames after that are treated as unknown, even if they are done. So the stream does not
 //! depend on how long each frame takes.
 
+use crate::stages::stage;
 use crate::{
     Coded, Encoded, Error, Passes, Past, Place, Result, SLOTS, Settings, Task, denoise, importance,
     recon,
@@ -123,13 +124,17 @@ impl Group {
         let bit_depth = sequence.bit_depth.into();
         let pictures: Vec<&Planes> = self.pictures.iter().map(|picture| &**picture).collect();
         let luma: Vec<&Plane> = pictures.iter().map(|planes| &planes[0]).collect();
-        let weights = importance::weights(&luma, &self.steps.concat(), bit_depth, step, device)?;
+        let weights = stage("0 importance", || {
+            importance::weights(&luma, &self.steps.concat(), bit_depth, step, device)
+        })?;
         let _ = self.weights.set(Some(weights));
         let filtered = self.steps.iter().flatten().filter(|step| step.level < FILTERED_LEVELS);
         let offsets = self.is_key.then_some(0).into_iter().chain(filtered.map(|step| step.offset));
         for offset in offsets {
             let range = if offset == 0 { KEY_FILTER_RANGE } else { FILTER_RANGE };
-            let clean = denoise::filter(&pictures, offset, range, bit_depth, step, device)?;
+            let clean = stage("0 denoise", || {
+                denoise::filter(&pictures, offset, range, bit_depth, step, device)
+            })?;
             let _ = self.sources[offset].set(Some(Arc::new(clean)));
         }
         Ok(())
@@ -383,7 +388,9 @@ impl Schedule {
             let Some(Job { group, step, place, .. }) = self.jobs.pop_front() else { break };
             let past = Arc::make_mut(&mut self.past);
             let order_hint = group.order_hint(&step);
-            encoded.push(past.finish_frame(order_hint, step.is_reference, &place, *coded)?);
+            encoded.push(stage("8 follow decoder", || {
+                past.finish_frame(order_hint, step.is_reference, &place, *coded)
+            })?);
             self.done += 1;
         }
         let mut snapshots = std::mem::take(&mut self.snapshots);

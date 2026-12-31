@@ -21,6 +21,7 @@ mod importance;
 mod motion;
 mod plan;
 mod recon;
+pub use av2_gpu::stages;
 mod schedule;
 mod transform;
 mod trial;
@@ -36,6 +37,7 @@ use av2_dsp::plane::Plane;
 use av2_gpu::{Context, FilterTrials, MotionPass, PlanPass, TrialPass};
 use motion::{Reference, Search};
 use schedule::Schedule;
+use stages::stage;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Width and height of a superblock in luma samples
@@ -486,7 +488,9 @@ impl Past {
                     let slot = self.slots[usize::from(slot)].as_ref();
                     let slot = slot.ok_or(Error::Unsupported("a missing reference"))?;
                     let pass = self.device.as_ref().map(|passes| &passes.motion);
-                    let search = Search::new(&slot.reference, &source[0], lambda, step, pass)?;
+                    let search = stage("1 search references", || {
+                        Search::new(&slot.reference, &source[0], lambda, step, pass)
+                    })?;
                     sources.push(analysis::Source {
                         search,
                         planes: &slot.picture.planes,
@@ -508,43 +512,51 @@ impl Past {
 
         if let Some(inter) = inter.as_mut().filter(|inter| inter.has_tip) {
             let interpolated = |i: usize| inter.interpolated(i, &source[i], bit_depth);
-            let luma = interpolated(0);
-            tip_reference = self.motion_reference(&luma);
+            let luma = stage("2 interpolate tip", || interpolated(0));
+            tip_reference = stage("2 tip reference", || self.motion_reference(&luma));
             if self.device.is_some() {
-                tip_planes = Some([luma, interpolated(1), interpolated(2)]);
+                tip_planes =
+                    Some(stage("2 interpolate tip", || [luma, interpolated(1), interpolated(2)]));
             }
             let pass = self.device.as_ref().map(|passes| &passes.motion);
-            inter.tip = Some(Search::new(&tip_reference, &source[0], lambda, inter.step, pass)?);
+            inter.tip = Some(stage("1 search tip", || {
+                Search::new(&tip_reference, &source[0], lambda, inter.step, pass)
+            })?);
         }
         let analysis = analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref());
-        let known = match (self.device.as_deref(), &inter) {
-            (Some(device), Some(inter)) => Some(plan::superblocks(
-                |input| Ok(device.plan().run(input)?),
-                inter,
-                source,
-                bit_depth,
-                &quant,
-                tip_planes.as_ref(),
-            )?),
-            (Some(device), None) => Some(plan::key_superblocks(
-                |input| Ok(device.plan().run(input)?),
-                |input| Ok(lock(&device.trial).run(input)?),
-                source,
-                bit_depth,
-                &quant,
-            )?),
-            _ => None,
+        let plan = || -> Result<_> {
+            Ok(match (self.device.as_deref(), &inter) {
+                (Some(device), Some(inter)) => Some(plan::superblocks(
+                    |input| Ok(device.plan().run(input)?),
+                    inter,
+                    source,
+                    bit_depth,
+                    &quant,
+                    tip_planes.as_ref(),
+                )?),
+                (Some(device), None) => Some(plan::key_superblocks(
+                    |input| Ok(device.plan().run(input)?),
+                    |input| Ok(lock(&device.trial).run(input)?),
+                    source,
+                    bit_depth,
+                    &quant,
+                )?),
+                _ => None,
+            })
         };
-        let (trees, planes) = analysis.frame(known);
+        let known = stage(if is_key { "3 plan key" } else { "3 plan inter" }, plan)?;
+        let name = if is_key { "4 analysis key" } else { "4 analysis inter" };
+        let (trees, planes) = stage(name, || analysis.frame(known));
         let size = (source[0].width, source[0].height);
         let mut coder = coder::Coder::new(size, header.inter.as_ref());
         trees.iter().for_each(|tree| coder.superblock(tree));
         let symbols = coder.finish();
-        let (tile, parsed) = symbols.encode(&seq, &header, self.decoder.refs(), 0)?;
+        let (tile, parsed) =
+            stage("5 symbols", || symbols.encode(&seq, &header, self.decoder.refs(), 0))?;
         let frame = CodedFrame::of_encoder(&seq, &header, parsed);
         let (header, mut filtered, errors) = {
             let mut pass = self.device.as_ref().map(|passes| lock(&passes.filter));
-            filters::choose(pass.as_deref_mut(), &frame, &planes, source)?
+            stage("6 filters", || filters::choose(pass.as_deref_mut(), &frame, &planes, source))?
         };
         let mut group =
             if is_key { header.write_key_frame(&seq)? } else { header.write_inter_frame(&seq)? };
@@ -559,7 +571,8 @@ impl Past {
         data.extend(write_obu(kind, &group));
         let mut planes = planes;
         if !task.is_reference
-            && let Some((tip, tip_planes, tip_errors)) = self.interpolated(task, &header)?
+            && let Some((tip, tip_planes, tip_errors)) =
+                stage("7 tip output", || self.interpolated(task, &header))?
             && quant.frame_cost(tip_errors, tip.len()) < quant.frame_cost(errors, data.len())
         {
             (data, planes) = (tip, tip_planes);

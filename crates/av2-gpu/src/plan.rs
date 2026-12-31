@@ -7,7 +7,10 @@ use crate::{
     program::{Program, shader},
 };
 use av2_dsp::plane::Plane;
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// How many kinds of prediction have costs: the best reference, the second best one, the
 /// interpolation, the average of two references, and warps of the two best references.
@@ -19,7 +22,14 @@ pub const UNKNOWN: f32 = 1e30;
 /// The intra modes of the specification without fine angles
 pub const INTRA_MODES: usize = 13;
 
+/// How many of them are compared with motion: DC, vertical, horizontal, Paeth and smooth
+const MOTION_INTRA_MODES: usize = 5;
+
 const SUPERBLOCK: usize = 64;
+
+/// About how many workgroups one submission has. Systems reset devices that need seconds for one,
+/// and small devices need a tenth of one for these.
+const SUBMITTED_GROUPS: usize = 250_000;
 
 /// How many samples around each plane are copies of the nearest ones, as in shaders/plan.glsl
 const BORDER: usize = 96;
@@ -140,7 +150,21 @@ pub struct PlanOutput {
     pub warps: Vec<[Warp; 2]>,
     /// Of luma and of chroma
     pub intra_costs: Vec<[[f32; 2]; INTRA_MODES]>,
+    /// How long the device took for each of [`PLAN_PARTS`], if it can tell
+    pub times: Option<[Duration; PLAN_PARTS.len()]>,
+    /// How long the host took to prepare the buffers, and to copy the results
+    pub host_times: [Duration; 2],
 }
+
+/// What the device does for a plan, in this order
+pub const PLAN_PARTS: [&str; 6] = [
+    "3b device: vectors",
+    "3b device: pairs",
+    "3b device: warps",
+    "3b device: costs",
+    "3b device: intra",
+    "3b device: copies",
+];
 
 fn with_border(plane: &Plane) -> Vec<u16> {
     let stride = plane.width + 2 * BORDER;
@@ -187,15 +211,18 @@ impl PlanPass {
     }
 
     pub fn run(&mut self, input: &PlanInput) -> Result<PlanOutput> {
+        let began = Instant::now();
         let context = self.context.clone();
         let depth = input.bit_depth;
         if self.program.as_ref().is_none_or(|program| program.0 != depth) {
-            let shaders: [(_, &[u32]); 5] = [
+            let intra_modes = INTRA_MODES as u32;
+            let shaders: [(_, &[u32]); 6] = [
                 (shader!("plan_motion"), &[0, depth]),
                 (shader!("plan_motion"), &[1, depth]),
                 (shader!("plan_warp"), &[depth]),
                 (shader!("plan_cost"), &[KINDS as u32, depth]),
-                (shader!("plan_intra"), &[INTRA_MODES as u32, depth]),
+                (shader!("plan_intra"), &[intra_modes, depth, intra_modes]),
+                (shader!("plan_intra"), &[intra_modes, depth, MOTION_INTRA_MODES as u32]),
             ];
             self.program = Some((depth, Program::new(&context, 10, 28, &shaders)?));
         }
@@ -261,74 +288,119 @@ impl PlanPass {
             depths.push(if i == 0 { 0 } else { depths[area.parent] + 1 });
         }
         let levels: Vec<usize> = depths.chunk_by(|a, b| a == b).map(|level| level.len()).collect();
+        // The dispatches in their order, each after the one before: the shader, the first area, how
+        // many workgroups each superblock has, and which timestamp comes before it
+        let mut steps = Vec::new();
+        let by_level = |steps: &mut Vec<_>, shader, groups, part| {
+            let mut first = 0;
+            for len in &levels {
+                steps.push((shader, first, len * groups, part));
+                first += len;
+            }
+        };
+        if references == 0 {
+            steps.push((4, 0, areas.len() * INTRA_MODES, 4));
+        } else {
+            by_level(&mut steps, 0, references, 0);
+        }
+        if references > 0 && !input.only_vectors {
+            steps.push((1, 0, areas.len(), 1));
+            by_level(&mut steps, 2, 2, 2);
+            steps.push((3, 0, areas.len() * KINDS, 3));
+            steps.push((5, 0, areas.len() * MOTION_INTRA_MODES, 4));
+        }
+        // Rows of these, so that no submission has too many workgroups
+        let mut parts = vec![Vec::new()];
+        let mut submitted = 0;
+        for (shader, first, groups, part) in steps {
+            let mut row = 0;
+            while row < superblocks {
+                if submitted + groups > SUBMITTED_GROUPS && submitted > 0 {
+                    parts.push(Vec::new());
+                    submitted = 0;
+                }
+                let most = ((SUBMITTED_GROUPS - submitted.min(SUBMITTED_GROUPS)) / groups).max(1);
+                let rows = row..superblocks.min(row + most);
+                submitted += groups * rows.len();
+                row = rows.end;
+                if let Some(last) = parts.last_mut() {
+                    last.push((shader, first, groups, part, rows));
+                }
+            }
+        }
+
+        let prepared = began.elapsed();
         self.submission.reset()?;
-        self.submission.submit(0, [], |commands: Commands| {
-            let push = [
-                0,
-                areas.len() as i32,
-                references as i32,
-                input.has_tip.into(),
-                columns as i32,
-                input.step,
-                if input.decoded.is_some() { 3 * input.pictures.len() as i32 } else { 0 },
-            ];
-            let wait = || barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
-            samples.to_device(&context, commands);
-            layouts.to_device(&context, commands);
-            area_buffer.to_device(&context, commands);
-            start_buffer.to_device(&context, commands);
-            numbers.to_device(&context, commands);
-            program.push(commands, 0, &push);
-            let intra = || {
-                program.bind(commands, 4);
-                program.dispatch(commands, (areas.len() * INTRA_MODES, superblocks));
-                modes.to_host(&context, commands);
-            };
-            if references == 0 {
-                return intra();
-            }
-            program.bind(commands, 0);
-            let mut first = 0;
-            for len in &levels {
-                program.push(commands, 0, &[first as i32]);
-                program.dispatch(commands, (len * references, superblocks));
-                wait();
-                first += len;
-            }
-            if input.only_vectors {
-                return found.to_host(&context, commands);
-            }
-            program.push(commands, 0, &[0]);
-            program.bind(commands, 1);
-            program.dispatch(commands, (areas.len(), superblocks));
-            wait();
-            program.bind(commands, 2);
-            let mut first = 0;
-            for len in &levels {
-                program.push(commands, 0, &[first as i32]);
-                program.dispatch(commands, (len * 2, superblocks));
-                wait();
-                first += len;
-            }
-            program.push(commands, 0, &[0]);
-            program.bind(commands, 3);
-            program.dispatch(commands, (areas.len() * KINDS, superblocks));
-            wait();
-            intra();
-            found.to_host(&context, commands);
-            pairs.to_host(&context, commands);
-            costs.to_host(&context, commands);
-            warps.to_host(&context, commands);
-        })?;
+        // Parts follow each other on the same queue.
+        let queue = context.choose_queue([]);
+        let count_parts = parts.len();
+        let mut next_time = 0;
+        for (i, part) in parts.into_iter().enumerate() {
+            self.submission.submit(queue, [], |commands: Commands| {
+                let mut time_until = |end| {
+                    (next_time..end).for_each(|index| context.write_timestamp(commands, index));
+                    next_time = next_time.max(end);
+                };
+                if i == 0 {
+                    samples.to_device(&context, commands);
+                    layouts.to_device(&context, commands);
+                    area_buffer.to_device(&context, commands);
+                    start_buffer.to_device(&context, commands);
+                    numbers.to_device(&context, commands);
+                }
+                let push = [
+                    0,
+                    areas.len() as i32,
+                    references as i32,
+                    input.has_tip.into(),
+                    columns as i32,
+                    input.step,
+                    if input.decoded.is_some() { 3 * input.pictures.len() as i32 } else { 0 },
+                ];
+                program.push(commands, 0, &push);
+                for (shader, first, groups, part, rows) in part {
+                    if rows.start == 0 {
+                        time_until(part + 1);
+                    }
+                    program.bind(commands, shader);
+                    program.push(commands, 0, &[first as i32]);
+                    program.dispatch_rows(commands, groups, rows.clone());
+                    if rows.end == superblocks {
+                        barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
+                    }
+                }
+                if i + 1 < count_parts {
+                    return;
+                }
+                time_until(6);
+                if references > 0 {
+                    found.to_host(&context, commands);
+                }
+                if references > 0 && !input.only_vectors {
+                    pairs.to_host(&context, commands);
+                    costs.to_host(&context, commands);
+                    warps.to_host(&context, commands);
+                }
+                if !input.only_vectors {
+                    modes.to_host(&context, commands);
+                }
+                time_until(7);
+            })?;
+        }
         self.submission.wait()?;
+        let began = Instant::now();
         // Without references, only the intra modes have results.
         let results = if references == 0 || input.only_vectors { 0 } else { count };
-        Ok(PlanOutput {
+        let mut output = PlanOutput {
             found: found.host.slice(count * references)?.to_vec(),
             pairs: pairs.host.slice(results)?.to_vec(),
             costs: costs.host.slice(results)?.to_vec(),
             intra_costs: modes.host.slice(if input.only_vectors { 0 } else { count })?.to_vec(),
             warps: warps.host.slice(results)?.to_vec(),
-        })
+            times: self.submission.timestamp_deltas()?,
+            host_times: [prepared, Duration::ZERO],
+        };
+        output.host_times[1] = began.elapsed();
+        Ok(output)
     }
 }

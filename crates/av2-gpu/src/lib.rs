@@ -18,6 +18,7 @@ mod me;
 mod plan;
 mod predict;
 mod program;
+pub mod stages;
 mod team;
 mod trace;
 mod transform;
@@ -33,8 +34,8 @@ pub use frame::{DecodedFrame, FramePass, FrameTimes, Picture};
 pub use grain::GrainPass;
 pub use me::{MeBlock, MotionPass, RADIUS, SMALL_RADIUS};
 pub use plan::{
-    Found, INTRA_MODES, KINDS, Pair, PlanArea, PlanInput, PlanNumbers, PlanOutput, PlanPass,
-    UNKNOWN,
+    Found, INTRA_MODES, KINDS, PLAN_PARTS, Pair, PlanArea, PlanInput, PlanNumbers, PlanOutput,
+    PlanPass, UNKNOWN,
 };
 pub use transform::{RunTimes, TransformBatch, TransformPass};
 pub use trial::{

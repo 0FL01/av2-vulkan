@@ -53,7 +53,8 @@ still run on the CPU.
    (`PlanPass` in `crates/av2-gpu`): each of the 434 areas that a superblock can be divided into
    gets the best vector in each reference and in the interpolation, the best pair of vectors, warps
    in the two best references, and an estimate of what each of these costs, from the number and size
-   of the coefficients. It also estimates 13 intra modes from the samples around each area. The estimate is within 5% of the exact cost of the same prediction. No area waits for
+   of the coefficients. It also estimates the intra modes from the samples around each area: all 13 in key frames, and
+   the 5 most useful ones in others. The estimate is within 5% of the exact cost of the same prediction. No area waits for
    its neighbors, only parts for the vector of the whole. Where the squared error of the whole is
    worth less than 160 bits, its parts are skipped, which are 70% of the samples of all areas in
    small film clips. The CPU then adds up the best way to divide
@@ -128,6 +129,24 @@ With `AV2_ENC_GPU=1` on a Radeon 7900 XT and 12 CPU threads, on 2026-12-31: 33 p
 same film with 1920x856 samples (`q` 140, groups of 8) take 9.2 seconds, or 3.6 pictures per
 second, and 1.9 GB of memory. The CPU still does most of the work after the plan of the GPU, but
 about half of its threads are idle on average.
+
+Then the plans became cheaper: the fixed half of a pair is predicted once, first steps of the vector
+search look at half of the samples of large areas, warps take one round and only the best
+reference, and inter frames have fewer intra modes. On a Radeon 780M (integrated, power profile
+`low-power`), 17 pictures of 1920x1080 samples (`q` 150, groups of 16, with the key frame):
+
+| Clip | Before | After | Data at the same luma PSNR |
+|---|---|---|---|
+| cartoon 1 | 49.8 s | 18.6 s | +1.7% |
+| cartoon 2 | 101.2 s | 22.9 s | -1.2% |
+| film | 93.7 s | 26.0 s | +0.8% |
+
+These are single runs. "Before" already has its plans in many short submissions, since Linux resets
+queues of AMD devices whose commands take too long (after about two seconds), and the encoder failed
+there without them. `PlanPass` therefore limits the workgroups of a submission.
+
+`av2enc` encodes several files at the same time if they have commas between them, with one device
+for all. Use that instead of several processes. `AV2_ENC_TRACE=1` prints how long each stage takes.
 
 ## What is missing
 

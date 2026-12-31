@@ -11,10 +11,13 @@
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint MODES = 13;
 layout(constant_id = 1) const uint BIT_DEPTH = 8;
+// How many of FIRST_MODES to look at, or all modes if it is MODES
+layout(constant_id = 2) const uint TRIED = 13;
 const uint KINDS = 6; // of motion
 
 // The first ones have the numbers of the specification.
 const uint DC = 0, V = 1, H = 2, SMOOTH = 9, SMOOTH_V = 10, SMOOTH_H = 11, PAETH = 12;
+const uint FIRST_MODES[5] = {DC, V, H, PAETH, SMOOTH};
 const float ANGLES[13] = {0, 90, 180, 45, 135, 113, 157, 203, 67, 0, 0, 0, 0};
 
 // The samples above and to the left, beginning with the corner
@@ -108,7 +111,15 @@ float plane_cost(uint plane, uint mode, ivec2 at, ivec2 size, ivec2 inner) {
 
 void main() {
     uint superblock = gl_WorkGroupID.y;
-    uint index = first + gl_WorkGroupID.x / MODES, mode = gl_WorkGroupID.x % MODES;
+    uint index = first + gl_WorkGroupID.x / TRIED, mode = gl_WorkGroupID.x % TRIED;
+    uint results = (superblock * area_count + index) * MODES;
+    if (TRIED < MODES) {
+        uint id = gl_LocalInvocationIndex;
+        // The others have no costs. Other workgroups write those of FIRST_MODES.
+        bool is_tried = id < 3 || id == SMOOTH || id == PAETH;
+        if (mode == 0 && id < MODES && !is_tried) intra_costs[results + id] = vec2(1e30);
+        mode = FIRST_MODES[mode];
+    }
     uint packed = areas[index].x;
     ivec2 inner = ivec2(packed & 255, packed >> 8 & 255);
     ivec2 at = 64 * ivec2(superblock % columns, superblock / columns) + inner;
@@ -128,7 +139,7 @@ void main() {
         cost[plane] = plane_cost(plane, mode, at >> ss, size >> ss, inner);
     }
     if (gl_LocalInvocationIndex == 0) {
-        intra_costs[(superblock * area_count + index) * MODES + mode] =
+        intra_costs[results + mode] =
             vec2(cost[0], cost[1] + cost[2]);
     }
 }

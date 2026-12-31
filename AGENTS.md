@@ -108,7 +108,9 @@ If you add a new shader, also add its name to the `SHADERS` array in `build.rs`.
 ## Environment variables
 
 - `AV2_GPU=<text>` — pick the device whose name contains `<text>`.
-- `AV2_ENC_GPU=1` — `av2enc` searches motion vectors on the GPU; the stream is the same.
+- `AV2_ENC_GPU=1` — `av2enc` plans blocks and searches motion vectors on the GPU; the stream is
+  not the same as without it (see `docs/encoder.md`).
+- `AV2_ENC_TRACE=1` — `av2enc` prints the time of each stage, on the host and on the device.
 - `AV2_VALIDATION=1` — enable the Khronos validation layer (any value except `0` enables it).
 - `AV2_WAIT=0|1` — force how prediction workgroups wait for neighbouring blocks
   (default: wait-in-one-dispatch on AMD/NVIDIA/Intel/CPU devices, else one dispatch per

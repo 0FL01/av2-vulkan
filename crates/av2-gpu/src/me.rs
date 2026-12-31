@@ -82,7 +82,10 @@ impl MotionPass {
 
         let count = blocks.len();
         self.submission.reset()?;
-        self.submission.submit(0, [], |commands: Commands| {
+        // Others use the first queue for much longer.
+        let queue = context.choose_queue([]);
+        self.submission.submit(queue, [], |commands: Commands| {
+            context.write_timestamp(commands, 0);
             samples.to_device(&context, commands);
             inputs.to_device(&context, commands);
             for (shader, blocks) in [0..small, small..count].into_iter().enumerate() {
@@ -90,8 +93,12 @@ impl MotionPass {
                 self.program.dispatch_range(commands, blocks);
             }
             vectors.to_host(&context, commands);
+            context.write_timestamp(commands, 1);
         })?;
         self.submission.wait()?;
+        if let Some([time]) = self.submission.timestamp_deltas()? {
+            crate::stages::add("1b device: search", time);
+        }
         out.copy_from_slice(vectors.host.slice(out.len())?);
         Ok(())
     }

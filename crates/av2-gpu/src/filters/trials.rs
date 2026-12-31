@@ -187,7 +187,8 @@ impl FilterTrials {
             let region = vk::BufferCopy::default().src_offset((i * len) as u64 * 4);
             context.copy_regions(commands, sides, side, &[region.size(words as u64 * 4)]);
         };
-        context.run::<0>(None, |commands| {
+        let (_, times) = context.run::<1>(None, |commands| {
+            context.write_timestamp(commands, 0);
             if !this.has_units {
                 filters.record_units(commands);
             }
@@ -206,7 +207,12 @@ impl FilterTrials {
                 each(this, commands, i);
             }
             end(commands);
+            context.write_timestamp(commands, 1);
         })?;
+        if let Some([time]) = times {
+            let name = if last == Stage::Cdef { "6b device: cdef" } else { "6b device: deblock" };
+            crate::stages::add(name, time);
+        }
         self.has_units = true;
         Ok(())
     }
