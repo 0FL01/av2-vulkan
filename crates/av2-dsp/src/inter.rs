@@ -9,6 +9,8 @@ pub const POSITION_BITS: u32 = 10;
 const REF_SCALE_SHIFT: u32 = 14;
 /// InterRound0
 const ROUND0: u32 = 3;
+/// The sum of the taps of a filter is a power of two.
+const FILTER_BITS: u32 = 7;
 const WARP_BITS: u32 = 16;
 
 /// How much precision the prediction keeps for the combination with another one.
@@ -149,6 +151,42 @@ fn filter_index(filter: u8, n: usize) -> usize {
     }
 }
 
+/// Sums the products of eight inputs with the taps of a filter.
+#[inline(always)]
+fn filter_row<T: Copy + Into<i32>>(rows: [&[T]; 8], taps: &[i32; 8], round: u32, out: &mut [i32]) {
+    #[inline(always)]
+    fn part<T: Copy + Into<i32>, const N: usize>(
+        rows: [&[T; N]; 8],
+        taps: &[i32; 8],
+        round: u32,
+        out: &mut [i32; N],
+    ) {
+        let mut sums = [1 << (round - 1); N];
+        for (row, tap) in rows.iter().zip(taps) {
+            for i in 0..N {
+                sums[i] += tap * row[i].into();
+            }
+        }
+        *out = sums.map(|sum| sum >> round);
+    }
+    let (chunks, rest) = out.as_chunks_mut::<8>();
+    let end = chunks.len() * 8;
+    let chunks_of_rows = rows.map(|row| row.as_chunks::<8>().0);
+    for (x, out) in chunks.iter_mut().enumerate() {
+        part(chunks_of_rows.map(|row| &row[x]), taps, round, out);
+    }
+    // Blocks have 4 columns or a multiple of 8.
+    let (chunks, rest) = rest.as_chunks_mut::<4>();
+    for out in chunks {
+        let row = |row: &'_ [T]| -> [T; 4] { std::array::from_fn(|i| row[end + i]) };
+        let rows = rows.map(row);
+        part(rows.each_ref(), taps, round, out);
+    }
+    for (i, out) in (rows[0].len() - rest.len()..).zip(rest) {
+        *out = round2(rows.iter().zip(taps).map(|(row, tap)| tap * row[i].into()).sum(), round);
+    }
+}
+
 /// The block inter prediction process, section 7.13.3.18. `filter` is a value of
 /// interp_filter.
 pub fn translate(
@@ -161,34 +199,40 @@ pub fn translate(
 ) -> Vec<i32> {
     let &Position { x, y, step_x, step_y } = position;
     let one = 1 << POSITION_BITS;
-    let rows = ((((h as i32 - 1) * step_y + one - 1) >> POSITION_BITS) + 8) as usize;
-    let mut intermediate = vec![0; rows * w];
     let filters = &SUBPEL_FILTERS[filter_index(filter, w)];
     if (step_x, step_y) == (one, one) {
         let (left, top) = ((x >> POSITION_BITS) - 3, (y >> POSITION_BITS) - 3);
-        let taps = &filters[(x >> 6 & 15) as usize];
+        let across = filters[(x >> 6 & 15) as usize].map(i32::from);
+        let down = SUBPEL_FILTERS[filter_index(filter, h)][(y >> 6 & 15) as usize].map(i32::from);
+        // Without a fraction only the rows of the block matter.
+        let (first, count) = if y >> 6 & 15 == 0 { (3, 1) } else { (0, 8) };
+        let mut intermediate = vec![0; (h + count - 1) * w];
         let mut buffer = [0; 256 + 7];
-        for (r, row) in intermediate.chunks_exact_mut(w).enumerate() {
-            let samples = bounds.row(plane, left, top + r as i32, &mut buffer[..w + 7]);
-            for (t, &tap) in taps.iter().enumerate().filter(|(_, tap)| **tap != 0) {
-                for (value, &sample) in row.iter_mut().zip(&samples[t..]) {
-                    *value += i32::from(tap) * i32::from(sample);
+        for (y, row) in (top + first..).zip(intermediate.chunks_exact_mut(w)) {
+            let samples = bounds.row(plane, left, y, &mut buffer[..w + 7]);
+            if x >> 6 & 15 == 0 {
+                for (value, &sample) in row.iter_mut().zip(&samples[3..]) {
+                    *value = i32::from(sample) << (FILTER_BITS - ROUND0);
                 }
+            } else {
+                filter_row(std::array::from_fn(|t| &samples[t..t + w]), &across, ROUND0, row);
             }
-            row.iter_mut().for_each(|value| *value = round2(*value, ROUND0));
         }
-        let taps = &SUBPEL_FILTERS[filter_index(filter, h)][(y >> 6 & 15) as usize];
+        let round = precision.round();
+        if count == 1 {
+            let scale = |value: &mut i32| *value = round2(*value << FILTER_BITS, round);
+            intermediate.iter_mut().for_each(scale);
+            return intermediate;
+        }
         let mut predicted = vec![0; w * h];
         for (r, row) in predicted.chunks_exact_mut(w).enumerate() {
-            for (t, &tap) in taps.iter().enumerate().filter(|(_, tap)| **tap != 0) {
-                for (value, &sample) in row.iter_mut().zip(&intermediate[(r + t) * w..]) {
-                    *value += i32::from(tap) * sample;
-                }
-            }
-            row.iter_mut().for_each(|value| *value = round2(*value, precision.round()));
+            let rows = std::array::from_fn(|t| &intermediate[(r + t) * w..][..w]);
+            filter_row(rows, &down, round, row);
         }
         return predicted;
     }
+    let rows = ((((h as i32 - 1) * step_y + one - 1) >> POSITION_BITS) + 8) as usize;
+    let mut intermediate = vec![0; rows * w];
     for (r, row) in intermediate.chunks_exact_mut(w).enumerate() {
         let y = (y >> POSITION_BITS) + r as i32 - 3;
         for (c, value) in row.iter_mut().enumerate() {
@@ -239,25 +283,37 @@ impl Warp<'_> {
         let (ix, iy) = ((x4 >> WARP_BITS) as i32, (y4 >> WARP_BITS) as i32);
         let (sx, sy) = ((x4 & 0xffff) as i32, (y4 & 0xffff) as i32);
         let bounds = Bounds::of(self.plane);
-        let mut intermediate = [[0; 8]; 15];
+        let mut intermediate = [[0i32; 8]; 15];
         for (i, row) in intermediate.iter_mut().enumerate() {
             let i = i as i32 - 7;
             let mut buffer = [0; 15];
             let samples = bounds.row(self.plane, ix - 7, iy + i, &mut buffer);
+            // Samples have at most 12 bits.
+            let samples: [i16; 15] = std::array::from_fn(|k| samples[k] as i16);
             for (j, value) in row.iter_mut().enumerate() {
                 let phase = sx + alpha * (j as i32 - 4) + beta * i;
                 let taps = &WARPED_FILTERS[warp_phase(phase)];
-                let pairs = taps.iter().zip(&samples[j..j + 8]);
-                let sum = pairs.map(|(&tap, &v)| i32::from(tap) * i32::from(v)).sum();
+                let mut sum = 0;
+                for t in 0..8 {
+                    sum += i32::from(i16::from(taps[t])) * i32::from(samples[j + t]);
+                }
                 *value = round2(sum, ROUND0);
             }
         }
-        for i in 0..8 {
-            for j in 0..8 {
+        let round = self.precision.round();
+        for (i, out) in dst.chunks_mut(w).take(8).enumerate() {
+            let taps: [&[i8; 8]; 8] = std::array::from_fn(|j| {
                 let phase = sy + gamma * (j as i32 - 4) + delta * (i as i32 - 4);
-                let taps = &WARPED_FILTERS[warp_phase(phase)];
-                let sum = (0..8).map(|t| i32::from(taps[t]) * intermediate[i + t][j]).sum();
-                dst[i * w + j] = round2(sum, self.precision.round());
+                &WARPED_FILTERS[warp_phase(phase)]
+            });
+            let mut sums = [1 << (round - 1); 8];
+            for (t, row) in intermediate[i..i + 8].iter().enumerate() {
+                for j in 0..8 {
+                    sums[j] += i32::from(taps[j][t]) * row[j];
+                }
+            }
+            for (out, sum) in out[..8].iter_mut().zip(sums) {
+                *out = sum >> round;
             }
         }
     }
@@ -744,3 +800,55 @@ pub static SUBPEL_FILTERS: [[[i16; 8]; 16]; 6] = [
         [0, 0, 4, 36, 62, 26, 0, 0], [0, 0, 2, 34, 62, 30, 0, 0],
     ],
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Rng;
+
+    fn plane() -> Plane {
+        let mut rng = Rng(5);
+        let mut plane = Plane::new(64, 48);
+        plane.data.iter_mut().for_each(|v| *v = (rng.next_u32() >> 7) as u16 & 0xfff);
+        plane
+    }
+
+    #[test]
+    fn translations_match_the_sums_of_the_specification() {
+        let plane = plane();
+        let bounds = Bounds { left: 1, top: 2, right: 60, bottom: 45 };
+        let mut rng = Rng(9);
+        for i in 0..2000u32 {
+            let size =
+                [(4, 4), (4, 16), (8, 4), (16, 8), (32, 32), (2, 2), (12, 8)][i as usize % 7];
+            let mut at =
+                || (rng.next_u32() >> 8) as i32 % (70 << POSITION_BITS) - (8 << POSITION_BITS);
+            let (mut x, mut y) = (at(), at());
+            if i % 5 == 0 {
+                x &= !1023;
+            }
+            if i % 7 < 2 {
+                y &= !1023;
+            }
+            let filter = (i % 3) as u8;
+            let precision = [Precision::Single, Precision::Compound][i as usize / 3 % 2];
+            let position =
+                Position { x, y, step_x: 1 << POSITION_BITS, step_y: 1 << POSITION_BITS };
+            let found = translate(&plane, &bounds, &position, size, filter, precision);
+            let (across, down) = (filter_index(filter, size.0), filter_index(filter, size.1));
+            let across = &SUBPEL_FILTERS[across][(x >> 6 & 15) as usize];
+            let down = &SUBPEL_FILTERS[down][(y >> 6 & 15) as usize];
+            for (k, &found) in found.iter().enumerate() {
+                let (c, r) = ((k % size.0) as i32, (k / size.0) as i32);
+                let row = |v: i32| {
+                    let left = (x >> POSITION_BITS) + c - 3;
+                    let sample = |t: i32| bounds.sample(&plane, left + t, v);
+                    round2((0..8).map(|t| i32::from(across[t as usize]) * sample(t)).sum(), ROUND0)
+                };
+                let top = (y >> POSITION_BITS) + r - 3;
+                let sum = (0..8).map(|t| i32::from(down[t as usize]) * row(top + t)).sum();
+                assert_eq!(found, round2(sum, precision.round()), "{position:?} {size:?}");
+            }
+        }
+    }
+}
