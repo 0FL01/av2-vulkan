@@ -230,14 +230,23 @@ const KEY_FRAME_BOOST: i32 = 18;
 
 /// What runs on a device. Frames that are coded at the same time take turns.
 struct Passes {
-    motion: MotionPass,
-    plan: PlanPass,
-    trial: TrialPass,
-    filter: FilterPass,
+    motion: Mutex<MotionPass>,
+    /// While the device works for one frame, the host prepares another.
+    plans: [Mutex<PlanPass>; 2],
+    trial: Mutex<TrialPass>,
+    filter: Mutex<FilterPass>,
 }
 
-fn lock(device: &Mutex<Passes>) -> MutexGuard<'_, Passes> {
-    device.lock().unwrap_or_else(|error| error.into_inner())
+impl Passes {
+    /// A plan that no other frame uses, if there is one
+    fn plan(&self) -> MutexGuard<'_, PlanPass> {
+        let free = self.plans.iter().find_map(|plan| plan.try_lock().ok());
+        free.unwrap_or_else(|| lock(&self.plans[0]))
+    }
+}
+
+fn lock<T>(pass: &Mutex<T>) -> MutexGuard<'_, T> {
+    pass.lock().unwrap_or_else(|error| error.into_inner())
 }
 
 /// A frame that is coded, but not in the decoder yet
@@ -252,7 +261,7 @@ struct Coded {
 pub struct Encoder {
     sequence: Arc<SequenceHeader>,
     settings: Settings,
-    device: Option<Arc<Mutex<Passes>>>,
+    device: Option<Arc<Passes>>,
     /// How many pictures came since the last key frame, with it. 0 if the next one is a key frame.
     position: u32,
     /// The last pictures, which are not coded yet
@@ -345,12 +354,12 @@ impl Encoder {
 
     /// Plans how to code pictures on a device. This is much faster, but takes a few percent more data.
     pub fn use_device(&mut self, context: &Arc<Context>) -> Result<()> {
-        self.device = Some(Arc::new(Mutex::new(Passes {
-            motion: MotionPass::new(context)?,
-            plan: PlanPass::new(context)?,
-            trial: TrialPass::new(context)?,
-            filter: FilterPass::new(context)?,
-        })));
+        self.device = Some(Arc::new(Passes {
+            motion: Mutex::new(MotionPass::new(context)?),
+            plans: [Mutex::new(PlanPass::new(context)?), Mutex::new(PlanPass::new(context)?)],
+            trial: Mutex::new(TrialPass::new(context)?),
+            filter: Mutex::new(FilterPass::new(context)?),
+        }));
         Ok(())
     }
 
@@ -405,9 +414,9 @@ impl Encoder {
         let mut weights = Vec::new();
         if has_filter {
             let pictures: Vec<&Plane> = sources.iter().map(|planes| &planes[0]).collect();
-            let mut device = self.device();
-            let motion = device.as_mut().map(|passes| &mut passes.motion);
-            weights = importance::weights(&pictures, &steps.concat(), bit_depth, step, motion)?;
+            let mut motion = self.motion();
+            let pass = motion.as_deref_mut();
+            weights = importance::weights(&pictures, &steps.concat(), bit_depth, step, pass)?;
         }
         // A picture without noise
         let device = self.device.clone();
@@ -420,9 +429,8 @@ impl Encoder {
                 bit_depth,
                 step,
                 |reference, source, lambda| {
-                    let mut device = device.as_deref().map(lock);
-                    let pass = device.as_mut().map(|passes| &mut passes.motion);
-                    Search::new(reference, source, lambda, 1, pass)
+                    let mut motion = device.as_ref().map(|passes| lock(&passes.motion));
+                    Search::new(reference, source, lambda, 1, motion.as_deref_mut())
                 },
             )
         };
@@ -557,8 +565,8 @@ impl Encoder {
         Ok(Some((data, planes, errors)))
     }
 
-    fn device(&self) -> Option<MutexGuard<'_, Passes>> {
-        self.device.as_deref().map(lock)
+    fn motion(&self) -> Option<MutexGuard<'_, MotionPass>> {
+        self.device.as_ref().map(|passes| lock(&passes.motion))
     }
 
     /// Codes frames at the same time. They do not refer to each other.
@@ -630,8 +638,8 @@ impl Encoder {
                 for (&slot, distance) in inter.ref_frame_idx.iter().zip(inter.frame_distance) {
                     let slot = self.slots[usize::from(slot)].as_ref();
                     let slot = slot.ok_or(Error::Unsupported("a missing reference"))?;
-                    let mut device = self.device();
-                    let pass = device.as_mut().map(|passes| &mut passes.motion);
+                    let mut motion = self.motion();
+                    let pass = motion.as_deref_mut();
                     let search = Search::new(&slot.reference, &source[0], lambda, step, pass)?;
                     sources.push(analysis::Source {
                         search,
@@ -659,14 +667,14 @@ impl Encoder {
             if self.device.is_some() {
                 tip_planes = Some([luma, interpolated(1), interpolated(2)]);
             }
-            let mut device = self.device();
-            let pass = device.as_mut().map(|passes| &mut passes.motion);
+            let mut motion = self.motion();
+            let pass = motion.as_deref_mut();
             inter.tip = Some(Search::new(&tip_reference, &source[0], lambda, inter.step, pass)?);
         }
         let analysis = analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref());
         let known = match (self.device.as_deref(), &inter) {
             (Some(device), Some(inter)) => Some(plan::superblocks(
-                |input| Ok(lock(device).plan.run(input)?),
+                |input| Ok(device.plan().run(input)?),
                 inter,
                 source,
                 bit_depth,
@@ -674,8 +682,8 @@ impl Encoder {
                 tip_planes.as_ref(),
             )?),
             (Some(device), None) => Some(plan::key_superblocks(
-                |input| Ok(lock(device).plan.run(input)?),
-                |input| Ok(lock(device).trial.run(input)?),
+                |input| Ok(device.plan().run(input)?),
+                |input| Ok(lock(&device.trial).run(input)?),
                 source,
                 bit_depth,
                 &quant,
@@ -690,9 +698,8 @@ impl Encoder {
         let (tile, parsed) = symbols.encode(&seq, &header, self.decoder.refs(), 0)?;
         let frame = CodedFrame::of_encoder(&seq, &header, parsed);
         let (header, mut filtered, errors) = {
-            let mut device = self.device();
-            let pass = device.as_mut().map(|passes| &mut passes.filter);
-            filters::choose(pass, &frame, &planes, source)?
+            let mut pass = self.device.as_ref().map(|passes| lock(&passes.filter));
+            filters::choose(pass.as_deref_mut(), &frame, &planes, source)?
         };
         let mut group =
             if is_key { header.write_key_frame(&seq)? } else { header.write_inter_frame(&seq)? };
