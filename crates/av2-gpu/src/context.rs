@@ -1024,6 +1024,21 @@ pub(crate) const SHADER_OR_INDIRECT: Access = (
     ),
 );
 
+/// Fills buffers with zeros before shaders use them.
+pub(crate) fn clear(
+    context: &Context,
+    commands: Commands,
+    buffers: impl IntoIterator<Item = vk::Buffer>,
+) {
+    let clear = (vk::PipelineStageFlags2::CLEAR, vk::AccessFlags2::TRANSFER_WRITE);
+    for buffer in buffers {
+        unsafe {
+            context.device.cmd_fill_buffer(commands.raw, buffer, 0, vk::WHOLE_SIZE, 0);
+        }
+    }
+    barrier(&context.device, commands, clear, SHADER_ACCESS);
+}
+
 /// Makes writes of earlier commands visible to later ones.
 pub(crate) fn barrier(device: &ash::Device, commands: Commands, from: Access, to: Access) {
     let memory = [vk::MemoryBarrier2::default()

@@ -3,7 +3,7 @@
 //! kept.
 use crate::{
     Buffer, Context, MemoryUse, PlanNumbers, PlaneLayout, Result,
-    context::{Commands, SHADER_ACCESS, SHADER_WRITE, Staged, Submission, barrier},
+    context::{Commands, SHADER_ACCESS, SHADER_WRITE, Staged, Submission, barrier, clear},
     predict::table_data,
     program::{Program, shader},
 };
@@ -15,7 +15,7 @@ const LUMA_MODES: usize = 61;
 const CHROMA_MODES: usize = 10;
 
 /// About how many blocks are tried in one submission
-const SUBMITTED_BLOCKS: usize = 10_000;
+const SUBMITTED_BLOCKS: usize = 3_000;
 
 /// Samples and cells of 8x8 samples in a place
 const PLACE_SAMPLES: usize = 64 * 64 * 3 / 2;
@@ -225,6 +225,9 @@ impl TrialPass {
                     items.to_device(&context, commands);
                     tables.to_device(&context, commands);
                     numbers.to_device(&context, commands);
+                    // Some blocks look at parts of a place before anything is there. Without zeros,
+                    // the results would depend on what the memory had before.
+                    clear(&context, commands, [scratch.raw, cells.raw]);
                 }
                 program.push(commands, 0, &push);
                 let chroma_costs = (most * LUMA_MODES) as i32;

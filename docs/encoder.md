@@ -62,10 +62,12 @@ still run on the CPU.
    of 4x4 samples get 8 of its 64 invocations, and up to 16 units get 16. Chroma comes after luma,
    and only for the kinds that can still be among the best.
    The CPU then adds up the best way to divide
-   each area, and the analysis only tries the ways within 5% of the best (not the whole area if it
-   is not one of them), up to two divisions, and the kinds of motion within 20% of the best. Of all vectors
-   and warps that these lead to for a block, only the four with the least transformed luma differences
-   are coded to compare them. This takes about 4 to 6% more data in
+   each area, and the analysis codes it that way with the best kind of motion. Only where intra modes
+   are good, it tries the ways within 5% of the best (not the whole area if it is not one of them), up
+   to two divisions, because the estimates do not know the decoded samples around these. Of all vectors
+   and warps that a kind of motion leads to for a block, only the two with the least transformed luma differences
+   are coded to compare them, with DCTs, and then the best one with all transform types.
+   This takes about 6 to 8% more data in
    groups of 16 pictures. The ways to divide a whole superblock are
    tried at the same time. Trying only the best way takes about 10% more, for a small part of
    the work. The streams therefore differ from those without a GPU.
@@ -168,6 +170,13 @@ clips above with the key frame:
 
 With `q` 130 these took 0.2 to 0.6% more data. The three clips at the same time, 33 pictures each:
 2.0 instead of 1.5 pictures per second.
+
+With a faster GPU, the CPU is the limit. It now relies more on the plan: the best kind of motion and
+the best way to divide an area without intra modes, warps as the device fitted them, two instead of
+four trials, and other transform types than DCTs only for the best vector. An inter frame needs 9.9
+instead of 17.9 billion instructions of the CPU (the average of the three clips), for 1.0 to 2.6% more
+data. Count instructions (`perf stat -e instructions:u`) to compare such changes: times of the CPU vary
+by 10% and more with its clock. The streams are the same each time, also when several encoders run.
 
 `av2enc` encodes several files at the same time if they have commas between them, with one device
 for all. Use that instead of several processes. `AV2_ENC_TRACE=1` prints how long each stage takes.

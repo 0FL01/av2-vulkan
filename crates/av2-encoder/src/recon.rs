@@ -117,12 +117,13 @@ impl Quantizers {
     }
 
     /// [`Self::code`] for luma, with the best type of transform. `intra` are the mode and the
-    /// angle of a block with intra prediction.
+    /// angle of a block with intra prediction. If it `is_quick`, this only tries the DCT.
     pub fn code_luma(
         &self,
         size: TxSize,
         intra: Option<(u8, i8)>,
         residual: &[f32],
+        is_quick: bool,
     ) -> (f32, Option<Levels>) {
         let empty = self.empty_cost(0, residual);
         let mut best: (f32, Option<Levels>) = (empty, None);
@@ -134,6 +135,9 @@ impl Quantizers {
         let mut residual = Residual::new(size, residual);
         let lost = residual.lost;
         for (tx_type, symbols) in transform_types(size, intra) {
+            if is_quick && tx_type != DCT {
+                continue;
+            }
             let kind = TxKind::from_tx_type(tx_type.into(), size, false);
             let Some(TxKind::Lossy { row, col }) = kind.filter(|_| tx_type <= LAST_TX_TYPE) else {
                 continue;

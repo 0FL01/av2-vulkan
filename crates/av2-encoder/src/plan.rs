@@ -15,16 +15,17 @@ use av2_gpu::{
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
-/// Ways to divide an area whose costs exceed the least by up to this part of it are tried, because
-/// the costs are only estimates.
+/// Ways to divide an area whose costs exceed the least by up to this part of it are tried, if intra
+/// modes are good in it: their estimates are less exact because they do not know the decoded samples
+/// around an area. For motion alone, the best way saves a third of the work for 0.2% more data.
 const MARGIN: f32 = 0.05;
 /// Areas are not divided if their squared error is worth fewer bits than this, because motion of
 /// parts removes only a part of the error.
 const DIVIDED_BITS: f32 = 160.0;
 /// How many ways to divide an area are tried at most
 const DIVISIONS: usize = 2;
-/// Kinds of motion whose costs exceed the least by up to this part of it are tried.
-const KIND_MARGIN: f32 = 0.2;
+/// Intra modes are good in an area if they cost less than this times the cost of motion.
+const NEAR_INTRA: f32 = 1.1;
 /// Intra modes are tried in inter frames if their cost exceeds that of motion by up to this part of
 /// it.
 const INTRA_MARGIN: f32 = 0.6;
@@ -357,8 +358,41 @@ fn known(
         ((x + at.0, y + at.1), size)
     };
     let mut known = Known::default();
-    for i in 0..count {
+    known.has_plan = true;
+    let costs = &output.costs[superblock * count..][..count];
+    let intra = &output.intra_costs[superblock * count..][..count];
+    let least = |costs: &[f32; 6]| costs.iter().copied().fold(f32::INFINITY, f32::min);
+    let of_areas = costs.iter().zip(intra).map(|(costs, intra)| {
+        let (motion, intra) = (least(costs), intra_cost(intra, lambda));
+        // Source samples around a block predict it better than decoded ones, which makes up for the
+        // modes that the device does not know.
+        ((motion + lambda).min(intra), intra < NEAR_INTRA * motion)
+    });
+    let ways = divide(areas, of_areas.collect(), lambda);
+    // The areas that these ways lead to
+    let mut is_known = vec![false; count];
+    let mut waiting = vec![0];
+    while let Some(i) = waiting.pop() {
+        if std::mem::replace(&mut is_known[i], true) {
+            continue;
+        }
+        let parts = |(partition, _): &(Partition, f32)| {
+            let way = areas.ways[i].iter().find(|way| way.0 == *partition);
+            way.map_or(&[][..], |(_, _, parts)| parts)
+        };
+        waiting.extend(ways[i].iter().flat_map(parts));
         let (area, at) = (area(i), superblock * count + i);
+        match ways[i][..] {
+            [way] => drop(known.plans.insert(area, way)),
+            _ => drop(known.allowed.insert(area, ways[i].iter().map(|way| way.0).collect())),
+        }
+        let motion = least(&costs[i]);
+        if intra_cost(&intra[i], lambda) > motion * (1.0 + INTRA_MARGIN) {
+            known.never_intra.insert(area);
+        }
+        if motion < UNKNOWN {
+            known.kinds.insert(area, costs[i].map(|cost| cost <= motion));
+        }
         let found = &output.found[at * references..][..references];
         if found.iter().all(|found| found.cost >= UNKNOWN) {
             continue;
@@ -379,60 +413,29 @@ fn known(
             known.pairs.insert((area, refs), Vectors { refs, mvs, warp: None });
         }
     }
-    let costs = &output.costs[superblock * count..][..count];
-    let least = |costs: &[f32; 6]| costs.iter().copied().fold(f32::INFINITY, f32::min);
-    for (i, costs) in costs.iter().enumerate().filter(|(_, costs)| least(costs) < UNKNOWN) {
-        let most = least(costs) * (1.0 + KIND_MARGIN);
-        known.kinds.insert(area(i), costs.map(|cost| cost <= most));
-    }
-    let intra = &output.intra_costs[superblock * count..][..count];
-    for (i, (costs, intra)) in costs.iter().zip(intra).enumerate() {
-        if intra_cost(intra, lambda) > least(costs) * (1.0 + INTRA_MARGIN) {
-            known.never_intra.insert(area(i));
-        }
-    }
-    let costs = costs.iter().zip(intra).map(|(costs, intra)| {
-        // Source samples around a block predict it better than decoded ones, which makes up for the
-        // modes that the device does not know.
-        (least(costs) + lambda).min(intra_cost(intra, lambda))
-    });
-    let costs = costs.collect();
-    divide(areas, &mut known, (x, y), costs, lambda, (MARGIN, DIVISIONS));
     known
 }
 
-/// Finds good ways to divide each area. `costs` are those of whole areas. The others exceed the
-/// best by up to `margin`, and there are up to `most` that do divide the area.
-fn divide(
-    areas: &Areas,
-    known: &mut Known,
-    (x, y): (usize, usize),
-    mut costs: Vec<f32>,
-    lambda: f32,
-    (margin, most): (f32, usize),
-) {
-    let area = |i: usize| {
-        let (at, size) = areas.list[i];
-        ((x + at.0, y + at.1), size)
-    };
+/// Finds good ways to divide each area, with their bits, from the costs of whole areas and whether
+/// intra modes are good in them. The best comes first, then others that divide the area, and at last
+/// the whole if it is good.
+fn divide(areas: &Areas, mut costs: Vec<(f32, bool)>, lambda: f32) -> Vec<Vec<(Partition, f32)>> {
+    let mut result = vec![Vec::new(); costs.len()];
     for &i in &areas.order {
-        let whole = (costs[i], Partition::None, 0.0);
+        let whole = (costs[i].0, Partition::None, 0.0);
         let divided = areas.ways[i].iter().map(|(partition, bits, parts)| {
-            let cost = parts.iter().map(|&part| costs[part]).sum::<f32>() + lambda * bits;
+            let cost = parts.iter().map(|&part| costs[part].0).sum::<f32>() + lambda * bits;
             (cost, *partition, *bits)
         });
-        let ways: Vec<_> = [whole].into_iter().chain(divided).collect();
-        let best = *ways.iter().min_by(|a, b| a.0.total_cmp(&b.0)).expect("there is one");
-        costs[i] = best.0;
-        let mut good: Vec<_> = ways.iter().filter(|way| way.0 <= best.0 * (1.0 + margin)).collect();
-        good.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let (whole, divided): (Vec<_>, Vec<Partition>) =
-            good.iter().map(|way| way.1).partition(|way| *way == Partition::None);
-        let good: Vec<Partition> = divided.into_iter().take(most).chain(whole).collect();
-        if good.len() == 1 {
-            known.plans.insert(area(i), (best.1, best.2));
-        } else {
-            known.allowed.insert(area(i), good);
-        }
+        let mut ways: Vec<_> = [whole].into_iter().chain(divided).collect();
+        ways.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let parts = areas.ways[i].iter().flat_map(|(_, _, parts)| parts);
+        let near_intra = costs[i].1 || parts.into_iter().any(|&part| costs[part].1);
+        costs[i] = (ways[0].0, near_intra);
+        let most = ways[0].0 * if near_intra { 1.0 + MARGIN } else { 1.0 };
+        let good = ways.iter().filter(|way| way.0 <= most).map(|way| (way.1, way.2));
+        let (whole, divided): (Vec<_>, Vec<_>) = good.partition(|way| way.0 == Partition::None);
+        result[i] = divided.into_iter().take(DIVISIONS).chain(whole).collect();
     }
+    result
 }

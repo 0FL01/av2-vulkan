@@ -14,10 +14,9 @@ const UNITS: f32 = 64.0;
 
 const ONE: f32 = 65536.0;
 
-/// How often the model is improved
+/// How often the model is improved. One that a device found is good already: another round would save
+/// 0.8% of the data, for 13% of the work that the CPU has with it.
 const ROUNDS: usize = 3;
-/// The same for one that a device found
-const KNOWN_ROUNDS: usize = 1;
 
 /// The four parameters besides the movement, and the movement of the center in samples: y and x
 pub type Model = ([f32; 4], [f32; 2]);
@@ -74,7 +73,7 @@ impl Target<'_> {
         mv: Mv,
         known: Option<Model>,
     ) -> Vec<Fitted> {
-        let rounds = if known.is_some() { KNOWN_ROUNDS } else { ROUNDS };
+        let rounds = if known.is_some() { 0 } else { ROUNDS };
         let samples = |mv: Mv| mv.map(|v| v as f32 / 8.0);
         // From what is known or the movement alone, and from the first warp of a neighbor
         let mut starts = vec![known.unwrap_or(([0.0; 4], samples(mv)))];

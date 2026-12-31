@@ -97,11 +97,12 @@ const LARGEST_FINAL_SKIP: usize = 32;
 /// How many ways to code the vectors are tried for each reference or pair of them.
 const OPTIONS: usize = 4;
 
-/// The number of intra modes whose residual is coded to find the best one.
-const INTRA_TRIALS: usize = 3;
+/// The number of intra modes whose residual is coded to find the best one, and that after the plan of
+/// a device
+const INTRA_TRIALS: [usize; 2] = [3, 2];
 
 /// The same for ways to predict a block from other pictures
-const MOTION_TRIALS: usize = 4;
+const MOTION_TRIALS: [usize; 2] = [4, 2];
 
 pub fn tx_size(site: &Site) -> TxSize {
     TxSize::all().find(|tx| tx.dims() == (site.w, site.h)).expect("4 to 64")
@@ -384,6 +385,8 @@ type Cache = HashMap<(bool, Area, Vec<Option<Cell>>), Best>;
 pub struct Known {
     /// The whole superblock, if few ways to code it are left to compare
     planned: Option<Planned>,
+    /// Whether a device looked at the areas of an inter frame
+    pub has_plan: bool,
     /// The best trees, with the blocks of the superblock before them, their cost and samples
     trees: HashMap<(Area, Vec<Option<Cell>>), Best>,
     /// How areas were divided when they were reached first
@@ -403,6 +406,8 @@ pub struct Known {
     /// The best vector in the interpolation
     pub tips: HashMap<Area, Mv>,
     trials: HashMap<(Area, Vectors), Trial>,
+    /// The same with all transform types, after the plan of a device
+    finals: HashMap<(Area, Vectors), Trial>,
     /// Sums of transformed luma differences
     rough: HashMap<(Area, Vectors), f32>,
     /// The warps that were fitted for a reference, by what they started from
@@ -1064,7 +1069,7 @@ impl<'a> Analysis<'a> {
         let code = |&mode: &(u8, i8)| {
             let (cost, levels) =
                 self.with_mode(&mut planes[0], 0, &luma, mode, smooth, |residual| {
-                    quant.code_luma(tx, Some(mode), residual)
+                    quant.code_luma(tx, Some(mode), residual, false)
                 });
             (cost + lambda * mode_bits(&likely, mode), mode, levels)
         };
@@ -1180,7 +1185,8 @@ impl<'a> Analysis<'a> {
                     let limit = inter.as_ref().map_or([f32::INFINITY; 2], |inter| {
                         [inter.cost - INTRA_BITS * lambda, 1.3 * inter.trial.satd]
                     });
-                    let (intra, modes, tried) = self.block(state, (x, y), size, limit);
+                    let (intra, modes, tried) =
+                        self.block(state, (x, y), size, limit, known.has_plan);
                     match &inter {
                         Some(inter) if inter.cost < intra + INTRA_BITS * lambda => of_inter(inter),
                         Some(_) => (intra + INTRA_BITS * lambda, Choice::Intra(modes), tried),
@@ -1334,7 +1340,7 @@ impl<'a> Analysis<'a> {
             let levels = tried[plane].take().unwrap_or_else(|| {
                 let residual = residual(&self.source[plane], &planes[plane], &site);
                 match plane {
-                    0 => self.quant.code_luma(tx, luma_mode, &residual).1,
+                    0 => self.quant.code_luma(tx, luma_mode, &residual, false).1,
                     _ => self.quant.code(plane, tx, &residual).1,
                 }
             });
@@ -1367,7 +1373,10 @@ impl<'a> Analysis<'a> {
         let has_both = (1..count).any(|reference| is_past(reference) != is_past(0));
         let reference_bits = ReferenceBits::new(around, count, has_both, inter.has_tip);
         let find = |refs: [i8; 2]| candidates.find((at.1 / 4, at.0 / 4), size, refs);
-        let Known { searches, pairs, tips, trials, rough, fits, kinds, warps: models, .. } = known;
+        let has_plan = known.has_plan;
+        let Known {
+            searches, pairs, tips, trials, finals, rough, fits, kinds, warps: models, ..
+        } = known;
         let kinds = kinds.get(&(at, size)).copied().unwrap_or([true; 6]);
         let coarse = |mv: Mv| mv.map(|v| v / inter.step * inter.step);
         let near: Vec<[Mv; 2]> = (0..count as i8)
@@ -1492,7 +1501,7 @@ impl<'a> Analysis<'a> {
         }
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut best: Option<Block> = None;
-        for (_, i) in order.into_iter().take(MOTION_TRIALS) {
+        for (_, i) in order.into_iter().take(MOTION_TRIALS[usize::from(has_plan)]) {
             let (vectors, motion, bits) = found[i];
             let bits = self.quant.lambda * bits;
             let limit = best.as_ref().map_or(f32::INFINITY, |best| best.cost - bits);
@@ -1500,7 +1509,7 @@ impl<'a> Analysis<'a> {
             let mut trial = trials.get(&key).cloned();
             if trial.as_ref().is_none_or(|trial| !trial.is_whole && trial.cost < limit) {
                 let residual = residuals[i].take();
-                let new = self.with_vectors(inter, (at, size), &vectors, residual, limit);
+                let new = self.with_vectors(inter, (at, size), &vectors, residual, limit, has_plan);
                 trials.insert(key, new.clone());
                 trial = Some(new);
             }
@@ -1509,7 +1518,23 @@ impl<'a> Analysis<'a> {
                 best = Some(Block { cost: trial.cost + bits, vectors, motion, trial });
             }
         }
-        best.expect("there is a reference")
+        let mut best = best.expect("there is a reference");
+        if has_plan && !best.trial.skip {
+            // The transform types seldom change which vectors are best.
+            let trial = finals.entry(((at, size), best.vectors)).or_insert_with(|| {
+                let vectors = &best.vectors;
+                let luma = inter.residual(self.source, self.bit_depth, (at, dims), vectors, 0);
+                let [quick, all] = [true, false].map(|is_quick| {
+                    self.quant.code_luma(tx_of(dims, false), None, &luma, is_quick)
+                });
+                let [_, u, v] = best.trial.levels.each_ref();
+                let levels = Arc::new([all.1, u.clone(), v.clone()]);
+                Trial { cost: best.trial.cost + all.0 - quick.0, levels, ..best.trial.clone() }
+            });
+            best.cost += trial.cost - best.trial.cost;
+            best.trial = trial.clone();
+        }
+        best
     }
 
     /// Codes a block with inter prediction. `luma` is the residual if it is known. There is no
@@ -1521,13 +1546,14 @@ impl<'a> Analysis<'a> {
         vectors: &Vectors,
         luma: Option<Vec<f32>>,
         limit: f32,
+        is_quick: bool,
     ) -> Trial {
         let dims = (size.width(), size.height());
         let residual =
             |plane: usize| inter.residual(self.source, self.bit_depth, (at, dims), vectors, plane);
         let luma = luma.unwrap_or_else(|| residual(0));
         let satd = satd(&luma, dims.0);
-        let (mut cost, levels) = self.quant.code_luma(tx_of(dims, false), None, &luma);
+        let (mut cost, levels) = self.quant.code_luma(tx_of(dims, false), None, &luma, is_quick);
         let mut levels = [levels, None, None];
         let is_whole = cost < limit;
         if is_whole {
@@ -1567,6 +1593,7 @@ impl<'a> Analysis<'a> {
         (x, y): (usize, usize),
         size: BlockSize,
         limit: [f32; 2],
+        has_plan: bool,
     ) -> (f32, Modes, Tried) {
         let quant = self.quant;
         let (w, h) = (size.width(), size.height());
@@ -1606,12 +1633,13 @@ impl<'a> Analysis<'a> {
         }
         candidates.sort_by(by_cost);
         let tx = tx_size(&luma);
-        let (luma_cost, (y_mode, angle_delta), luma_levels) = candidates[..INTRA_TRIALS]
+        let (luma_cost, (y_mode, angle_delta), luma_levels) = candidates
+            [..INTRA_TRIALS[usize::from(has_plan)]]
             .iter()
             .map(|&(_, mode)| {
                 let (cost, levels) =
                     self.with_mode(&mut scratch[0], 0, &luma, mode, smooth, |residual| {
-                        quant.code_luma(tx, Some(mode), residual)
+                        quant.code_luma(tx, Some(mode), residual, false)
                     });
                 (cost + quant.lambda * mode_bits(&likely, mode), mode, levels)
             })

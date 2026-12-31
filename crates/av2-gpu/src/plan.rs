@@ -323,7 +323,9 @@ impl PlanPass {
             LANES.len() * list_size,
             MemoryUse::Device,
         )?;
-        let empty = vec![[LIST_COLUMNS, 0, 1, 0]; LANES.len() * steps.len()];
+        // Each submission has its own lists: an earlier one may still read those that it made.
+        let lists = LANES.len() * steps.len();
+        let empty = vec![[LIST_COLUMNS, 0, 1, 0]; lists * superblocks.div_ceil(band)];
         let groups = buffers.groups.upload(&context, &empty)?;
         program.set_buffers(&[
             samples.device,
@@ -351,6 +353,7 @@ impl PlanPass {
                 area_buffer.to_device(&context, commands);
                 start_buffer.to_device(&context, commands);
                 numbers.to_device(&context, commands);
+                groups.to_device(&context, commands);
             }
             let push = [
                 0,
@@ -383,7 +386,6 @@ impl PlanPass {
         for (i, first) in (0..superblocks).step_by(band).enumerate() {
             self.submission.submit(queue, [], |commands: Commands| {
                 prepare(commands, first == 0);
-                groups.to_device(&context, commands);
                 let count = band.min(superblocks - first);
                 let mut next = 0;
                 for (list, &(step, area, len, part)) in steps.iter().enumerate() {
@@ -391,7 +393,7 @@ impl PlanPass {
                         time(commands, i * TIMES + next);
                         next += 1;
                     }
-                    let list = LANES.len() * list;
+                    let list = lists * i + LANES.len() * list;
                     program.push(commands, 0, &[area as i32]);
                     program.push(
                         commands,
@@ -402,10 +404,10 @@ impl PlanPass {
                     program.bind(commands, shader);
                     program.dispatch(commands, ((count * len).div_ceil(64), 1));
                     barrier(&context.device, commands, SHADER_WRITE, SHADER_OR_INDIRECT);
-                    for i in 0..LANES.len() {
-                        program.push(commands, 10, &[(list + i) as i32]);
-                        program.bind(commands, shader + 1 + i);
-                        program.dispatch_indirect(commands, groups.device, list + i);
+                    for lanes in 0..LANES.len() {
+                        program.push(commands, 10, &[(list + lanes) as i32]);
+                        program.bind(commands, shader + 1 + lanes);
+                        program.dispatch_indirect(commands, groups.device, list + lanes);
                     }
                     wait(commands);
                 }
