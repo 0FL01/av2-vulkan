@@ -715,7 +715,7 @@ impl Encoder {
         if let Some(inter) = inter.as_mut().filter(|inter| inter.has_tip) {
             let interpolated = |i: usize| inter.interpolated(i, &source[i], bit_depth);
             let luma = interpolated(0);
-            tip_reference = Reference::new(&luma, bit_depth);
+            tip_reference = self.motion_reference(&luma);
             if self.device.is_some() {
                 tip_planes = Some([luma, interpolated(1), interpolated(2)]);
             }
@@ -774,6 +774,15 @@ impl Encoder {
         Ok(Coded { data, planes, filtered })
     }
 
+    /// A luma plane that blocks move from. With a device few vectors are left to compare here.
+    fn motion_reference(&self, plane: &Plane) -> Reference {
+        let bit_depth = self.sequence.bit_depth.into();
+        match &self.device {
+            Some(_) => Reference::of_few_blocks(plane, bit_depth),
+            None => Reference::new(plane, bit_depth),
+        }
+    }
+
     /// Lets the decoder follow, and remembers a reference.
     fn finish_frame(&mut self, task: &Task, place: &Place, coded: Coded) -> Result<Encoded> {
         let Coded { data, planes, mut filtered } = coded;
@@ -798,7 +807,7 @@ impl Encoder {
             self.slots = Default::default();
         }
         if task.is_reference {
-            let reference = Reference::new(&picture.planes[0], self.sequence.bit_depth.into());
+            let reference = self.motion_reference(&picture.planes[0]);
             let order_hint = task.order_hint;
             self.slots[slot] = Some(Slot { order_hint, picture: picture.clone(), reference });
         }
