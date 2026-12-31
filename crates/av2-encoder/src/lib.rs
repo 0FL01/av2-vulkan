@@ -3,26 +3,33 @@
 //!
 //! Its stages are made for a device that works on many blocks at the same time:
 //!
-//! 1. [`motion`] finds roughly where each superblock comes from.
-//! 2. [`analysis`] divides each superblock into blocks and chooses their modes. It predicts
-//!    from the source instead of the decoded samples, so that all blocks are independent.
-//! 3. [`recon`] predicts the blocks from decoded samples and quantizes the residual.
-//! 4. The symbols are made from the results, and written with the parser of the decoder.
+//! 1. [`importance`] finds out how much other pictures need each area, and [`denoise`] filters the
+//!    pictures that many need.
+//! 2. [`motion`] finds roughly where each superblock comes from.
+//! 3. [`analysis`] divides each superblock into blocks, chooses their modes and quantizes them
+//!    with [`recon`]. It works on superblocks on a diagonal at the same time.
+//! 4. [`coder`] makes the symbols from the results. They are written with the parser of the
+//!    decoder.
+//! 5. [`filters`] chooses the in-loop filters.
 #![forbid(unsafe_code)]
 
 mod analysis;
+mod coder;
+mod denoise;
 mod filters;
+mod importance;
 mod motion;
 mod recon;
 mod transform;
 
 use av2_bitstream::{
     CdefParams, ChromaFormat, CodedFrame, FrameHeader, MotionCandidates, ObuIter, ObuType,
-    SequenceHeader, write_obu, write_tiles,
+    ParsedFrame, SequenceHeader, TipFrameMode, interp_filter, write_obu, write_tiles,
 };
 use av2_decoder::{Decoder, Frame};
 use av2_dsp::plane::Plane;
 use av2_gpu::{Context, MotionPass};
+use importance::Weights;
 use motion::{Reference, Search};
 use std::sync::Arc;
 
@@ -93,6 +100,9 @@ impl From<av2_gpu::Error> for Error {
 
 type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// A frame that is only an interpolation: its OBUs, its samples and the squared errors of each plane
+type Interpolated = (Vec<u8>, [Plane; 3], [u64; 3]);
+
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     /// base_q_idx of inter frames: 1 to 255, or 303 with 10 bits. More is worse, and 24 more
@@ -119,11 +129,16 @@ pub const MAX_GROUP: usize = 16;
 /// can be in use at the same time.
 const SLOTS: usize = 5;
 
-/// By how much the quantizer index of a key frame is lower where groups of pictures follow it.
-const GROUP_KEY_BOOST: i32 = 45;
+/// By how much twice the weight lowers the quantizer index. The best quantizer is inverse to the
+/// square root of the weight, and 24 more double it.
+const WEIGHT_BOOST: f32 = 13.0;
 
-/// By how much the quantizer index of a reference is lower, for each level of a group.
-const LEVEL_BOOSTS: [i32; 3] = [30, 18, 9];
+/// The quantizer indices of superblocks differ by multiples of this.
+const Q_UNIT: i32 = 4;
+
+/// How many levels of a group are filtered, and with how many pictures before and after
+const FILTERED_LEVELS: usize = 2;
+const FILTER_RANGE: usize = 4;
 
 /// Added to the quantizer index of chroma, which would lose more than luma otherwise.
 const CHROMA_DELTA_Q: i32 = -8;
@@ -169,6 +184,19 @@ struct Task<'a> {
     /// Pictures since the last key frame, or 0 for a key frame
     order_hint: i32,
     is_reference: bool,
+    weights: Option<&'a Weights>,
+}
+
+impl Task<'_> {
+    /// What is added to the quantizer index of a superblock: a multiple of [`Q_UNIT`]
+    fn superblock_delta(&self, index: usize) -> i32 {
+        let Some(weights) = self.weights else { return 0 };
+        let columns = self.source[0].width / SUPERBLOCK;
+        let at = (index % columns * SUPERBLOCK, index / columns * SUPERBLOCK);
+        let own = weights.log(at, (SUPERBLOCK, SUPERBLOCK));
+        let delta = (weights.mean() - own) * WEIGHT_BOOST;
+        (delta / Q_UNIT as f32).round() as i32 * Q_UNIT
+    }
 }
 
 /// Key frames get a finer quantizer if other frames follow, because these copy from them.
@@ -183,6 +211,10 @@ pub struct Encoder {
     position: u32,
     /// The last pictures, which are not coded yet
     waiting: Vec<[Plane; 3]>,
+    /// The key frame before them, if it waits too
+    key: Option<[Plane; 3]>,
+    /// The last picture of the group before
+    before: Option<[Plane; 3]>,
     /// The order hint of the picture that a decoder shows next
     next_shown: i32,
     /// Has the pictures that later frames refer to
@@ -234,6 +266,10 @@ impl Encoder {
         sequence.base_uv_dc_delta_q = CHROMA_DELTA_Q;
         sequence.enable_chroma_dctonly = true;
         sequence.enable_ref_frame_mvs = true;
+        sequence.enable_tip = settings.group > 1;
+        sequence.enable_tip_output = settings.group > 1;
+        sequence.enable_tip_hole_fill = settings.group > 1;
+        sequence.max_drl_bits = 1;
         sequence.df_par_bits = 3;
         sequence.num_ref_frames = SLOTS as u8;
         sequence.monotonic_output_order = settings.group == 1;
@@ -243,6 +279,8 @@ impl Encoder {
             motion_pass: None,
             position: 0,
             waiting: Vec::new(),
+            key: None,
+            before: None,
             next_shown: 0,
             decoder: Decoder::default(),
             slots: Default::default(),
@@ -279,39 +317,67 @@ impl Encoder {
             return if is_full { self.finish() } else { Ok(Vec::new()) };
         }
         let mut encoded = self.finish()?;
-        let boost = match (interval, self.settings.group) {
-            (1, _) => 0,
-            (_, 1) => KEY_FRAME_BOOST,
-            _ => GROUP_KEY_BOOST,
-        };
-        let q_index = (self.settings.q_index - boost).max(1);
-        let task = Task { source: &source, q_index, order_hint: 0, is_reference: true };
-        encoded.push(self.encode_frame(&task)?);
+        self.key = Some(source);
         self.position = 1;
+        if self.settings.group == 1 || interval == 1 {
+            encoded.extend(self.finish()?);
+        }
         Ok(encoded)
     }
 
     /// Codes the pictures that still wait for others, at the end of the stream.
     pub fn finish(&mut self) -> Result<Vec<Encoded>> {
-        let group = std::mem::take(&mut self.waiting);
-        if group.is_empty() {
-            return Ok(Vec::new());
+        let key = self.key.take();
+        let mut group = std::mem::take(&mut self.waiting);
+        let steps = if group.is_empty() { Vec::new() } else { coding_order(group.len()) };
+        let Settings { q_index, key_interval, group: size } = self.settings;
+        let mut weights = Vec::new();
+        // The pictures that many others need, without noise
+        let mut clean: Vec<Option<[Plane; 3]>> = Vec::new();
+        if size > 1 && !group.is_empty() {
+            let first = key.as_ref().or(self.before.as_ref());
+            let first = first.ok_or(Error::Unsupported("a group without a key frame"))?;
+            let sources: Vec<&[Plane; 3]> = [first].into_iter().chain(&group).collect();
+            let pictures: Vec<&Plane> = sources.iter().map(|planes| &planes[0]).collect();
+            let header = FrameHeader::simple_key_frame(&self.sequence, q_index)?;
+            let step = recon::Quantizers::new(&header, q_index, recon::LAMBDA).step();
+            let bit_depth = self.sequence.bit_depth.into();
+            weights = importance::weights(&pictures, &steps, bit_depth, step)?;
+            clean.resize_with(sources.len(), || None);
+            let levels = steps.iter().map(|step| (step.offset, step.level));
+            let first = key.is_some().then_some((0, 0));
+            for (picture, level) in levels.chain(first) {
+                if level < FILTERED_LEVELS {
+                    let filtered =
+                        denoise::filter(&sources, picture, FILTER_RANGE, bit_depth, step)?;
+                    clean[picture] = Some(filtered);
+                }
+            }
+        }
+        let task = |picture: usize, source, order_hint, is_reference, other: i32| {
+            let weights = weights.get(picture);
+            let boost =
+                weights.map_or(other, |weights| (weights.mean() * WEIGHT_BOOST).round() as i32);
+            let q_index = (q_index - boost).max(1);
+            Task { source, q_index, order_hint, is_reference, weights }
+        };
+        let mut encoded = Vec::new();
+        if let Some(key) = &key {
+            let is_copied = size == 1 && key_interval != 1;
+            let boost = if is_copied { KEY_FRAME_BOOST } else { 0 };
+            let key = clean.first().and_then(|clean| clean.as_ref()).unwrap_or(key);
+            encoded.push(self.encode_frame(&task(0, key, 0, true, boost))?);
         }
         let first = self.next_shown;
-        let encode = |step: Step| {
-            let boost = if self.settings.group == 1 || !step.is_reference {
-                0
-            } else {
-                LEVEL_BOOSTS[step.level.min(2)]
-            };
-            self.encode_frame(&Task {
-                source: &group[step.offset - 1],
-                q_index: (self.settings.q_index - boost).max(1),
-                order_hint: first + step.offset as i32 - 1,
-                is_reference: step.is_reference,
-            })
-        };
-        coding_order(group.len()).into_iter().map(encode).collect()
+        for &Step { offset, is_reference, .. } in &steps {
+            let order_hint = first + offset as i32 - 1;
+            let source = clean.get(offset).and_then(|clean| clean.as_ref());
+            let source = source.unwrap_or(&group[offset - 1]);
+            let task = task(offset, source, order_hint, is_reference, 0);
+            encoded.push(self.encode_frame(&task)?);
+        }
+        self.before = group.pop().or(key).or(self.before.take());
+        Ok(encoded)
     }
 
     /// The slot that a new reference replaces: an empty one, or that of the first picture
@@ -323,10 +389,16 @@ impl Encoder {
     /// The header of a frame, without in-loop filters
     fn header(&self, task: &Task) -> Result<FrameHeader> {
         let seq = &self.sequence;
+        let count = task.source[0].width / SUPERBLOCK * (task.source[0].height / SUPERBLOCK);
+        let varies = (0..count).any(|i| task.superblock_delta(i) != 0);
+        let delta_q = (varies, if varies { Q_UNIT.ilog2() } else { 0 });
         if task.order_hint == 0 {
-            return Ok(FrameHeader::simple_key_frame(seq, task.q_index)?);
+            let mut header = FrameHeader::simple_key_frame(seq, task.q_index)?;
+            (header.delta_q_present, header.delta_q_res) = delta_q;
+            return Ok(header);
         }
         let mut header = FrameHeader::simple_inter_frame(seq, task.q_index, task.order_hint)?;
+        (header.delta_q_present, header.delta_q_res) = delta_q;
         header.refresh_frame_flags = if task.is_reference { 1 << self.oldest_slot() } else { 0 };
         header.immediate_output = task.order_hint == self.next_shown;
         header.implicit_output = !header.immediate_output;
@@ -346,11 +418,50 @@ impl Encoder {
             };
             let primary = (0..first.num_refs()).min_by_key(difference).map(|i| i as u8);
             inter.primary_ref_frame = primary;
+            inter.ref_frame_idx.clone_from(&first.ref_frame_idx);
             inter.disable_cross_frame_cdf_init = false;
             inter.use_ref_frame_mvs = seq.enable_ref_frame_mvs;
             inter.reference_select = first.num_past_refs > 0 && first.num_future_refs > 0;
         }
-        parsed(&header.write_inter_frame(seq)?)
+        let mut header = parsed(&header.write_inter_frame(seq)?)?;
+        // Now it is known whether there are references to interpolate.
+        if let Some(inter) = &mut header.inter
+            && seq.enable_tip
+            && !inter.closest.contains(&None)
+        {
+            inter.tip.mode = TipFrameMode::AsReference;
+            inter.tip.allow_hole_fill = seq.enable_tip_hole_fill;
+            return parsed(&header.write_inter_frame(seq)?);
+        }
+        Ok(header)
+    }
+
+    /// A frame that only shows the interpolation between the nearest references, its samples, and
+    /// their squared errors. `header` is that of the frame that this could replace.
+    fn interpolated(&self, task: &Task, header: &FrameHeader) -> Result<Option<Interpolated>> {
+        let seq = &self.sequence;
+        let mut header = header.clone();
+        let Some(inter) = &mut header.inter else { return Ok(None) };
+        if !seq.enable_tip_output || inter.closest.contains(&None) {
+            return Ok(None);
+        }
+        inter.tip.mode = TipFrameMode::AsOutput;
+        inter.tip.allow_hole_fill = seq.enable_tip_hole_fill;
+        inter.tip.interp_filter = interp_filter::SHARP;
+        let mut data = write_obu(ObuType::TemporalDelimiter, &[]);
+        let start = data.len();
+        data.extend(write_obu(ObuType::RegularTip, &header.write_tip_frame(seq)?));
+        let obu = ObuIter::new(&data[start..]).next();
+        let obu = obu.ok_or(Error::Unsupported("an empty header"))??;
+        let header = Arc::new(self.decoder.peek_header(&obu)?);
+        let slots = header.inter.iter().flat_map(|inter| &inter.ref_frame_idx);
+        let refs: Vec<_> =
+            slots.map(|&slot| self.decoder.reference(slot.into()).cloned()).collect();
+        let frame = CodedFrame::of_encoder(seq, &header, ParsedFrame::new(seq, &header));
+        let shown = av2_decoder::reconstruct(&frame, &refs, &mut |_, _| ())?.picture;
+        let planes: [Plane; 3] = std::array::from_fn(|i| shown.planes[i].clone());
+        let errors = std::array::from_fn(|i| filters::squared_errors(&planes[i], &task.source[i]));
+        Ok(Some((data, planes, errors)))
     }
 
     fn encode_frame(&mut self, task: &Task) -> Result<Encoded> {
@@ -366,7 +477,8 @@ impl Encoder {
             strengths: vec![Default::default()],
         });
         let header = Arc::new(header);
-        let quant = recon::Quantizers::new(&header);
+        let base = header.quant.base_q_idx;
+        let quant = recon::Quantizers::new(&header, base, recon::LAMBDA);
         let inter = match &header.inter {
             Some(inter) => {
                 let lambda = quant.lambda.sqrt();
@@ -388,20 +500,38 @@ impl Encoder {
                 };
                 let refs = self.decoder.refs();
                 let candidates = MotionCandidates::new(&seq, &header, refs, saved);
-                Some(analysis::Inter { sources, candidates })
+                let closest = inter.closest.map(|reference| reference.unwrap_or(0).into());
+                let has_tip = inter.tip.mode == TipFrameMode::AsReference;
+                Some(analysis::Inter { sources, candidates, closest, has_tip })
             }
             None => None,
         };
 
-        let analysis = analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref());
-        let mut coder = recon::Coder::new(source, bit_depth, &quant, inter.as_ref(), &header);
-        for superblock in &analysis.frame() {
-            coder.superblock(superblock);
+        let count = source[0].width / SUPERBLOCK * (source[0].height / SUPERBLOCK);
+        let max_q = if bit_depth == 10 { 303 } else { 255 };
+        let q_indices: Vec<i32> = (0..count)
+            .map(|i| {
+                let delta = task.superblock_delta(i);
+                base + (delta / Q_UNIT).clamp((1 - base) / Q_UNIT, (max_q - base) / Q_UNIT) * Q_UNIT
+            })
+            .collect();
+        let quants: Vec<_> =
+            q_indices.iter().map(|&q| recon::Quantizers::new(&header, q, recon::LAMBDA)).collect();
+        let analysis = analysis::Analysis::new(source, bit_depth, &quants, inter.as_ref());
+        let (trees, planes) = analysis.frame();
+        let size = (source[0].width, source[0].height);
+        let mut coder = coder::Coder::new(size, header.inter.as_ref());
+        let mut current = base;
+        for (tree, q_index) in trees.iter().zip(q_indices) {
+            let delta = header.delta_q_present.then_some((q_index - current) / Q_UNIT);
+            if coder.superblock(tree, delta) {
+                current = q_index;
+            }
         }
-        let (symbols, planes) = coder.finish();
+        let symbols = coder.finish();
         let (tile, parsed) = symbols.encode(&seq, &header, self.decoder.refs(), 0)?;
         let frame = CodedFrame::of_encoder(&seq, &header, parsed);
-        let header = filters::choose(&frame, &planes, source);
+        let (header, errors) = filters::choose(&frame, &planes, source);
         let mut group =
             if is_key { header.write_key_frame(&seq)? } else { header.write_inter_frame(&seq)? };
 
@@ -413,6 +543,13 @@ impl Encoder {
         write_tiles(&header, &mut group, &[tile]);
         let kind = if is_key { ObuType::ClosedLoopKey } else { ObuType::RegularTileGroup };
         data.extend(write_obu(kind, &group));
+        let mut planes = planes;
+        if !task.is_reference
+            && let Some((tip, tip_planes, tip_errors)) = self.interpolated(task, &header)?
+            && quant.frame_cost(tip_errors, tip.len()) < quant.frame_cost(errors, data.len())
+        {
+            (data, planes) = (tip, tip_planes);
+        }
 
         let slot = if is_key { 0 } else { self.oldest_slot() };
         let mut shown = Vec::new();

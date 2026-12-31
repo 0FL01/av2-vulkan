@@ -17,20 +17,26 @@ still run on the CPU.
 0. `lib.rs` orders the pictures. In a group, the last picture is coded first, then the middle of
    each part. Pictures that others refer to have a lower quantizer index, and are hidden until
    it is their turn (`implicit_output_frame`). Up to 5 frames are kept as references.
+   For groups, `importance.rs` first searches where each 16x16 block comes from, and adds up
+   how much later pictures save because of it. The quantizers of frames and superblocks follow
+   from this: a block whose errors count twice as much gets an index about 13 lower.
+   `denoise.rs` averages the key frame, the last and the middle picture of a group with
+   up to 8 pictures around them, along their motion. A frame that no other needs is replaced by
+   the interpolation of its neighbors (a TIP frame of about 5 bytes) if that costs less.
 1. `motion.rs` interpolates each reference at all quarter sample positions, and finds two
    vectors for each superblock: the best of a dense search within 16 samples, and that of a
    wider search in pictures with a quarter of the width and height. With `AV2_ENC_GPU=1` the
    dense search runs on the GPU (`MotionPass`); the stream is the same.
 2. `analysis.rs` divides each superblock into blocks of 64x64 to 8x8 samples, by halves in
-   both directions, and chooses intra modes, one motion vector, or the average of two
-   references. Costs are squared errors plus an estimate of the bits. All decisions use decoded
+   both directions, and chooses intra modes, one motion vector, the average of two
+   references, or the interpolation along the motion field (TIP). Costs are squared errors plus an estimate of the bits. All decisions use decoded
    neighbors and the candidate vectors that the decoder will have, so a superblock needs those to
    the left, above, and above to the right: those on a diagonal are done at the same time. With
    source samples instead, which would need no order, key frames took about 25% more data.
 3. `recon.rs` transforms and quantizes. Each level is the one with the least cost, by a table of
    bits that was measured with streams of this encoder. The squared errors of chroma count more,
    because its quantizer is finer.
-4. `TileSymbols` in the bitstream crate turns the decisions into symbols. The tile parser of
+4. `coder.rs` and `TileSymbols` in the bitstream crate turn the decisions into symbols. The tile parser of
    the decoder runs on these to find their contexts, while an arithmetic encoder writes them
    (`tile_writer.rs`, `symbol_writer.rs`).
 5. `filters.rs` tries parameters of the deblocking filter and CDEF for the whole frame, and
@@ -39,7 +45,7 @@ still run on the CPU.
 
 Used of AV2: all angles and smooth modes of intra prediction with edge filters and IBP, chroma
 from luma of all kinds, a quantizer of its own for chroma, CDFs from the last frame, up
-to 5 reference frames, compound prediction by averages, vectors of 1/4 sample with candidates from
+to 5 reference frames, compound prediction by averages, TIP frames and blocks, vectors of 1/4 sample with candidates from
 the motion of the references, transforms with 4 to 64 samples (DCT
 and both directions of the ADST, with a secondary transform for intra blocks), deblocking, and CDEF
 with one strength per frame. The sequence turns all other tools off.
@@ -75,8 +81,7 @@ luma to about 34 dB on key frames of the same film.
 
 - transforms with an identity, and transform partitions
 - blocks with three or four parts, or with sides of 4 samples
-- the temporally interpolated reference (TIP), warped motion, and other compound types
-- filtered pictures as references, and quantizers by how much other pictures use a block
+- warped motion, and compound types other than averages
 - the analysis and the reconstruction on the GPU. The analysis needs an order of superblocks now.
 - speed: the analysis of a 320x192 picture takes about a second of CPU time
 

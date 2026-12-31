@@ -243,6 +243,9 @@ pub enum TipFrameMode {
     AsOutput,
 }
 
+/// Tip_Weighting_Factor
+pub const TIP_WEIGHTS: [i32; 8] = [8, 12, 16, 18, 20, 4, 6, -4];
+
 /// The temporally interpolated prediction (TIP) frame.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TipParams {
@@ -813,7 +816,7 @@ impl InterHeader {
             && self.num_past_refs > 0
             && (self.opfl_refine != OpflRefine::None || seq.enable_refinemv);
         if enabled && !equal_weight {
-            tip.weight = [8, 12, 16, 18, 20, 4, 6, -4][r.f(3)? as usize];
+            tip.weight = TIP_WEIGHTS[r.f(3)? as usize];
         }
         if output {
             if !r.flag()? {

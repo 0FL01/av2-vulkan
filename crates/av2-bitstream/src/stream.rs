@@ -344,11 +344,12 @@ impl StreamParser {
         &self.refs
     }
 
-    /// Reads the header at the start of a tile group that could follow, for an encoder.
+    /// Reads the header of a tile group or a TIP frame that could follow, for an encoder.
     pub fn peek_header(&self, obu: &Obu) -> Result<FrameHeader> {
         let seq = self.sequence()?;
         let r = &mut BitReader::new(obu.payload);
-        if !obu.header.obu_type.is_tile_group() || !r.flag()? {
+        let is_tip = obu.header.obu_type == ObuType::RegularTip;
+        if !is_tip && (!obu.header.obu_type.is_tile_group() || !r.flag()?) {
             return Err(Error::Invalid("not the start of a frame"));
         }
         FrameHeader::parse(r, &self.context(&seq, obu))

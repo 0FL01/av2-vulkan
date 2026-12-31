@@ -1,10 +1,12 @@
 //! Chooses the blocks of each superblock and their modes.
 use crate::SUPERBLOCK;
 use crate::motion::{self, Mv, ReferenceBits, Search, Vectors};
-use crate::recon::Quantizers;
+use crate::recon::{Levels, Quantizers};
 use crate::transform::satd;
+use av2_bitstream::ref_frame::TIP;
 use av2_bitstream::{
-    BlockPartition, BlockSize, Cfl, Motion, MotionCandidates, UNSCALED, likely_y_modes,
+    BlockPartition, BlockSize, Cfl, Motion, MotionCandidates, UNSCALED, interp_filter,
+    likely_y_modes, tip_part,
 };
 use av2_dsp::cfl::{self, Alpha};
 use av2_dsp::inter::{self, Bounds, Position, Precision};
@@ -13,6 +15,7 @@ use av2_dsp::plane::Plane;
 use av2_dsp::transform::TxSize;
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The modes of a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,13 +47,11 @@ pub enum Tree {
         at: (usize, usize),
         size: BlockSize,
         choice: Choice,
+        /// Of each plane
+        levels: Arc<[Option<Levels>; 3]>,
     },
     /// An upper and a lower half, or a left and a right half
-    Halves {
-        size: BlockSize,
-        partition: BlockPartition,
-        parts: Box<[Tree; 2]>,
-    },
+    Halves { size: BlockSize, partition: BlockPartition, parts: Box<[Tree; 2]> },
 }
 
 pub fn is_smooth(mode: u8) -> bool {
@@ -87,8 +88,8 @@ const MIN_BLOCK: usize = 8;
 /// Blocks up to this size are not divided if their prediction needs no residual.
 const LARGEST_FINAL_SKIP: usize = 32;
 
-/// How many candidate positions are tried for each pair of references.
-const PAIR_OPTIONS: usize = 4;
+/// How many ways to code the vectors are tried for each reference or pair of them.
+const OPTIONS: usize = 4;
 
 /// The number of intra modes whose residual is coded to find the best one.
 const INTRA_TRIALS: usize = 3;
@@ -293,6 +294,8 @@ type Best = (f32, Tree, [Vec<u16>; 3]);
 struct Known {
     /// The best trees, with the blocks of the superblock before them, their cost and samples
     trees: HashMap<(Area, Vec<Option<Cell>>), Best>,
+    /// How areas were divided when they were reached first
+    plans: HashMap<Area, BlockPartition>,
     /// The best vector for each reference, with its cost
     searches: HashMap<Area, Vec<(f32, Mv)>>,
     pairs: HashMap<(Area, [i8; 2]), Vectors>,
@@ -304,6 +307,9 @@ struct Known {
 struct Cell {
     area: Area,
     choice: Choice,
+    /// Which cells of the superblock came before it: a bit for each. Intra prediction depends on
+    /// this.
+    before: u64,
 }
 
 /// The blocks of a picture, as far as they are coded, for each 8x8 luma samples
@@ -320,7 +326,11 @@ impl Field {
     }
 
     fn fill(&mut self, at: (usize, usize), size: BlockSize, choice: Option<Choice>) {
-        let cell = choice.map(|choice| Cell { area: (at, size), choice });
+        let cell = choice.map(|choice| {
+            let coded = self.superblock(at).enumerate();
+            let before = coded.map(|(i, cell)| u64::from(cell.is_some()) << i).sum();
+            Cell { area: (at, size), choice, before }
+        });
         let rows = self.cells.chunks_mut(self.columns).skip(at.1 / 8);
         for row in rows.take(size.height() / 8) {
             row[at.0 / 8..][..size.width() / 8].fill(cell);
@@ -328,11 +338,11 @@ impl Field {
     }
 
     /// The cells of the superblock around a position
-    fn superblock(&self, at: (usize, usize)) -> Vec<Option<Cell>> {
+    fn superblock(&self, at: (usize, usize)) -> impl Iterator<Item = Option<Cell>> {
         const CELLS: usize = SUPERBLOCK / 8;
         let [x, y] = [at.0, at.1].map(|v| v / SUPERBLOCK * CELLS);
         let rows = self.cells.chunks(self.columns).skip(y).take(CELLS);
-        rows.flat_map(|row| &row[x..x + CELLS]).copied().collect()
+        rows.flat_map(move |row| &row[x..x + CELLS]).copied()
     }
 
     /// The block that covers a luma position, if it lies in the picture and is coded
@@ -376,6 +386,8 @@ pub struct Analysis<'a> {
     source: &'a [Plane; 3],
     bit_depth: u32,
     quant: &'a Quantizers,
+    /// Of each superblock
+    quants: &'a [Quantizers],
     /// For inter frames
     inter: Option<&'a Inter<'a>>,
 }
@@ -394,6 +406,10 @@ pub struct Inter<'a> {
     pub sources: Vec<Source<'a>>,
     /// Without blocks
     pub candidates: MotionCandidates,
+    /// The references that the interpolation (TIP) uses
+    pub closest: [usize; 2],
+    /// Whether blocks can use it
+    pub has_tip: bool,
 }
 
 impl Inter<'_> {
@@ -420,6 +436,46 @@ impl Inter<'_> {
         })
     }
 
+    /// The interpolation between the nearest references, for a block with the vector `mv`
+    fn interpolation(
+        &self,
+        plane: usize,
+        bit_depth: u32,
+        (at, size): ((usize, usize), (usize, usize)),
+        mv: Mv,
+    ) -> Vec<u16> {
+        let ss = usize::from(plane > 0);
+        let block = BlockSize::from_dims((size.0 << ss, size.1 << ss)).expect("a block");
+        let part = tip_part(block) >> ss;
+        let max = (1 << bit_depth) - 1;
+        let mut result = vec![0; size.0 * size.1];
+        for y in (0..size.1).step_by(part) {
+            for x in (0..size.0).step_by(part) {
+                let at = (at.0 + x, at.1 + y);
+                let mvs = self.candidates.tip_mvs((at.1 << ss >> 2, at.0 << ss >> 2), mv);
+                let [a, b] = [0, 1].map(|list| {
+                    let plane = &self.sources[self.closest[list]].planes[plane];
+                    let moved = inter::displacement(mvs[list], (ss as u32, ss as u32));
+                    let position = Position::new(at, moved, [UNSCALED; 2]);
+                    let (bounds, filter) = (Bounds::of(plane), interp_filter::SHARP);
+                    let precision = Precision::Compound;
+                    inter::translate(plane, &bounds, &position, (part, part), filter, precision)
+                });
+                const SHIFT: u32 = inter::COMPOUND_BITS + 1;
+                let average = |(a, b): (&i32, &i32)| {
+                    ((a + b + (1 << SHIFT >> 1)) >> SHIFT).clamp(0, max) as u16
+                };
+                for (row, (a, b)) in a.chunks(part).zip(b.chunks(part)).enumerate() {
+                    let out = &mut result[(y + row) * size.0 + x..][..part];
+                    out.iter_mut()
+                        .zip(a.iter().zip(b))
+                        .for_each(|(out, pair)| *out = average(pair));
+                }
+            }
+        }
+        result
+    }
+
     /// The predicted samples. The position and the size are in samples of the plane.
     pub fn prediction(
         &self,
@@ -429,6 +485,9 @@ impl Inter<'_> {
         vectors: &Vectors,
     ) -> Vec<u16> {
         let [first, second] = vectors.refs;
+        if first == TIP {
+            return self.interpolation(plane, bit_depth, (at, size), vectors.mvs[0]);
+        }
         if plane == 0 && second < 0 && vectors.mvs[0].iter().all(|v| v % motion::STEP == 0) {
             let reference = self.sources[first as usize].search.reference;
             let (samples, stride) = reference.block(at, vectors.mvs[0]);
@@ -485,7 +544,7 @@ impl State {
     fn store(&mut self, tree: &Tree) {
         match tree {
             Tree::Halves { parts, .. } => parts.iter().for_each(|part| self.store(part)),
-            &Tree::Block { at, size, choice } => {
+            &Tree::Block { at, size, choice, .. } => {
                 self.field.fill(at, size, Some(choice));
                 if let Some(candidates) = &mut self.candidates {
                     let motion = match choice {
@@ -536,15 +595,15 @@ impl<'a> Analysis<'a> {
     pub fn new(
         source: &'a [Plane; 3],
         bit_depth: u32,
-        quant: &'a Quantizers,
+        quants: &'a [Quantizers],
         inter: Option<&'a Inter<'a>>,
     ) -> Self {
-        Self { source, bit_depth, quant, inter }
+        Self { source, bit_depth, quant: &quants[0], quants, inter }
     }
 
     /// Finds the best way to code all superblocks. Those on a diagonal do not need each other, so
-    /// they are done at the same time.
-    pub fn frame(&self) -> Vec<Tree> {
+    /// they are done at the same time. Also returns the decoded samples without filters.
+    pub fn frame(&self) -> (Vec<Tree>, [Plane; 3]) {
         let (columns, rows) =
             (self.source[0].width / SUPERBLOCK, self.source[0].height / SUPERBLOCK);
         let mut state = State {
@@ -564,7 +623,8 @@ impl<'a> Analysis<'a> {
                 .into_par_iter()
                 .map(|at| {
                     let mut state = state.clone();
-                    let tree = self.superblock(&mut state, at);
+                    let quant = &self.quants[at.1 / SUPERBLOCK * columns + at.0 / SUPERBLOCK];
+                    let tree = Self { quant, ..*self }.superblock(&mut state, at);
                     (at, tree, copy(&state.planes, at, BlockSize::B64X64))
                 })
                 .collect();
@@ -574,7 +634,7 @@ impl<'a> Analysis<'a> {
                 trees[at.1 / SUPERBLOCK * columns + at.0 / SUPERBLOCK] = Some(tree);
             }
         }
-        trees.into_iter().flatten().collect()
+        (trees.into_iter().flatten().collect(), state.planes)
     }
 
     fn superblock(&self, state: &mut State, at: (usize, usize)) -> Tree {
@@ -596,7 +656,7 @@ impl<'a> Analysis<'a> {
     ) -> (f32, Tree) {
         let count = state.candidates.as_ref().map_or(0, |candidates| candidates.count());
         state.forget(count, at, size);
-        let key = ((at, size), state.field.superblock(at));
+        let key = ((at, size), state.field.superblock(at).collect());
         if let Some((cost, tree, samples)) = known.trees.get(&key) {
             paste(&mut state.planes, at, size, samples);
             state.store(tree);
@@ -617,8 +677,20 @@ impl<'a> Analysis<'a> {
         size: BlockSize,
         starts: &[Vec<Mv>],
     ) -> (f32, Tree) {
-        let lambda = self.quant.lambda;
         let count = state.candidates.as_ref().map_or(0, |candidates| candidates.count());
+        // Other blocks around it seldom change how an area is best divided.
+        let plan = known.plans.get(&((x, y), size)).copied();
+        if let Some(plan) = plan.filter(|plan| *plan != BlockPartition::None) {
+            let starts = self.starts_of_halves(known, ((x, y), size), starts);
+            let (half, offset) = halves(size, plan).expect("was possible before");
+            let (cost, first) = self.tree(state, known, (x, y), half, &starts);
+            let second = (x + offset.0, y + offset.1);
+            let (more, second) = self.tree(state, known, second, half, &starts);
+            let parts = Box::new([first, second]);
+            let cost = cost + more + 2.0 * self.quant.lambda;
+            return (cost, Tree::Halves { size, partition: plan, parts });
+        }
+        let lambda = self.quant.lambda;
         let inter =
             self.inter.map(|inter| self.inter_block(inter, state, known, (x, y), size, starts));
         let (whole, choice) = match inter {
@@ -640,21 +712,16 @@ impl<'a> Analysis<'a> {
                 }
             }
         };
-        self.decode(state, (x, y), size, choice);
-        let tree = Tree::Block { at: (x, y), size, choice };
+        let levels = Arc::new(self.decode(state, (x, y), size, choice));
+        let tree = Tree::Block { at: (x, y), size, choice, levels };
         state.store(&tree);
         let mut best = (whole + lambda, tree);
         let is_done = inter.is_some_and(|inter| inter.trial.skip)
             && size.width().max(size.height()) <= LARGEST_FINAL_SKIP;
-        if is_done {
+        if is_done || plan.is_some() {
             return best;
         }
-        // The halves begin with the vectors of the whole.
-        let with_found = |((_, mv), starts): (&(f32, Mv), &Vec<Mv>)| {
-            [mv].into_iter().chain(starts).copied().take(3).collect()
-        };
-        let found = known.searches.get(&((x, y), size)).into_iter().flatten();
-        let starts: Vec<Vec<Mv>> = found.zip(starts).map(with_found).collect();
+        let starts = self.starts_of_halves(known, ((x, y), size), starts);
         let mut best_samples = copy(&state.planes, (x, y), size);
         let mut is_best = true;
         for partition in [BlockPartition::Horz, BlockPartition::Vert] {
@@ -680,19 +747,33 @@ impl<'a> Analysis<'a> {
             state.forget(count, (x, y), size);
             state.store(&best.1);
         }
+        let plan = match best.1 {
+            Tree::Block { .. } => BlockPartition::None,
+            Tree::Halves { partition, .. } => partition,
+        };
+        known.plans.insert(((x, y), size), plan);
         best
     }
 
-    /// Leaves the decoded samples of a block in `state`.
+    /// The halves of an area begin with the vectors that were found for the whole.
+    fn starts_of_halves(&self, known: &Known, area: Area, starts: &[Vec<Mv>]) -> Vec<Vec<Mv>> {
+        let with_found = |((_, mv), starts): (&(f32, Mv), &Vec<Mv>)| {
+            [mv].into_iter().chain(starts).copied().take(3).collect()
+        };
+        let found = known.searches.get(&area).into_iter().flatten();
+        found.zip(starts).map(with_found).collect()
+    }
+
+    /// Leaves the decoded samples of a block in `state`, and returns the levels of each plane.
     fn decode(
         &self,
         State { planes, field, .. }: &mut State,
         (x, y): (usize, usize),
         size: BlockSize,
         choice: Choice,
-    ) {
+    ) -> [Option<Levels>; 3] {
         let (w, h) = (size.width(), size.height());
-        for plane in 0..3 {
+        [0, 1, 2].map(|plane| {
             let smooth = field.smooth((x, y), plane > 0);
             let ss = usize::from(plane > 0);
             let ((x, y), (w, h)) = ((x >> ss, y >> ss), (w >> ss, h >> ss));
@@ -741,7 +822,8 @@ impl<'a> Analysis<'a> {
                 _ => self.quant.code(plane, tx, &residual),
             };
             self.quant.add_residual(&mut planes[plane], plane, (x, y), tx, &levels);
-        }
+            levels
+        })
     }
 
     /// The best prediction of a block from other frames
@@ -766,7 +848,7 @@ impl<'a> Analysis<'a> {
         });
         let is_past = |reference: usize| inter.sources[reference].distance > 0;
         let has_both = (1..count).any(|reference| is_past(reference) != is_past(0));
-        let reference_bits = ReferenceBits::new(around, count, has_both);
+        let reference_bits = ReferenceBits::new(around, count, has_both, inter.has_tip);
         let find = |refs: [i8; 2]| candidates.find((at.1 / 4, at.0 / 4), size, refs);
         let Known { searches, pairs, trials, .. } = known;
         let near: Vec<[Mv; 2]> = (0..count as i8)
@@ -807,7 +889,12 @@ impl<'a> Analysis<'a> {
         };
         for &reference in order.iter().take(2) {
             let base = reference_bits.single(reference);
-            consider(Vectors::single(reference, searches[reference].1), base, 4);
+            consider(Vectors::single(reference, searches[reference].1), base, OPTIONS);
+        }
+        if inter.has_tip {
+            let wanted = find([TIP, -1]).into_iter().next().map_or([0; 2], |found| found[0]);
+            let wanted = Vectors { refs: [TIP, -1], mvs: [wanted, [0; 2]] };
+            consider(wanted, reference_bits.tip(), OPTIONS);
         }
         // The best one with the best one from the other side in time
         let other = order[1..].iter().find(|&&other| is_past(other) != is_past(order[0]));
@@ -825,7 +912,7 @@ impl<'a> Analysis<'a> {
                 }
                 Vectors { refs, mvs }
             });
-            consider(vectors, reference_bits.pair(pair), PAIR_OPTIONS);
+            consider(vectors, reference_bits.pair(pair), OPTIONS);
         }
         best.expect("there is a reference")
     }

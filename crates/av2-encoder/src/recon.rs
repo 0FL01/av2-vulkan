@@ -1,15 +1,7 @@
-//! Predicts blocks from decoded samples and quantizes the difference to the source.
-use crate::analysis::{
-    Choice, Chroma, Inter, Modes, Tree, best_from_luma, is_smooth, joint_mode, predict_from_luma,
-    prediction, residual, site, tx_of, tx_size,
-};
-use crate::motion::Vectors;
+//! Quantizes the difference between a prediction and the source.
 use crate::transform::{coefficient_scale, forward};
-use av2_bitstream::{
-    BlockPartition, BlockSize, FrameHeader, InterHeader, LumaTransform, Motion, TileSymbols,
-    transform_types,
-};
-use av2_dsp::intra::{self, Site, mode};
+use av2_bitstream::{FrameHeader, LumaTransform, transform_types};
+use av2_dsp::intra::mode;
 use av2_dsp::plane::Plane;
 use av2_dsp::secondary::{self, Secondary};
 use av2_dsp::transform::{Tx1d, TxKind, TxSize, inverse_add};
@@ -31,7 +23,7 @@ pub struct Quantizers {
 const STEP_SCALE: f32 = 64.0;
 
 /// The squared error that one bit is worth, for a quantizer step of one.
-const LAMBDA: f32 = 0.085;
+pub const LAMBDA: f32 = 0.085;
 
 /// How many bits the last coefficient takes: its level, and its position by the logarithm of the
 /// diagonal, for luma and chroma
@@ -46,24 +38,30 @@ const ADST: u8 = 3;
 const LAST_TX_TYPE: u8 = 8;
 
 /// The quantized coefficients of a block
+#[derive(Debug)]
 pub struct Levels {
-    values: Vec<i32>,
+    pub values: Vec<i32>,
     tx_type: u8,
     secondary: Option<Secondary>,
     /// What says so in the stream, for luma
-    luma: Option<LumaTransform>,
+    pub luma: Option<LumaTransform>,
 }
 
 impl Quantizers {
-    pub fn new(header: &FrameHeader) -> Self {
+    pub fn new(header: &FrameHeader, q_index: i32, lambda: f32) -> Self {
         let quant = &header.quant;
-        let q = |delta: i32| quant.quantizer(quant.base_q_idx, delta) as u32;
+        let q = |delta: i32| quant.quantizer(q_index, delta) as u32;
         let steps = std::array::from_fn(|i| [q(quant.dc_delta[i]), q(quant.ac_delta[i])]);
         let step = steps[0][1] as f32 / STEP_SCALE;
         let bit_depth = if quant.max_q > 255 { 10 } else { 8 };
         let chroma = step * step / (steps[1][1] as f32 / STEP_SCALE).powi(2);
         let weights = [1.0, chroma, chroma];
-        Self { steps, weights, lambda: LAMBDA * step * step, max: 1 << (7 + bit_depth) }
+        Self { steps, weights, lambda: lambda * step * step, max: 1 << (7 + bit_depth) }
+    }
+
+    /// The distance between levels of the AC coefficients of luma
+    pub fn step(&self) -> f32 {
+        self.steps[0][1] as f32 / STEP_SCALE
     }
 
     fn shift(size: TxSize) -> u32 {
@@ -262,6 +260,12 @@ impl Quantizers {
         inverse_add(size, kind, bit_depth, &coefs, target.block_mut(x, y), stride);
     }
 
+    /// The cost of a frame by the squared errors of each plane.
+    pub fn frame_cost(&self, errors: [u64; 3], bytes: usize) -> f32 {
+        let errors = errors.iter().zip(self.weights).map(|(&error, weight)| error as f32 * weight);
+        errors.sum::<f32>() + self.lambda * 8.0 * bytes as f32
+    }
+
     /// The cost of a block without coefficients.
     fn empty_cost(&self, plane: usize, residual: &[f32]) -> f32 {
         self.weights[plane] * residual.iter().map(|v| v * v).sum::<f32>() + self.lambda * EMPTY_BITS
@@ -323,217 +327,6 @@ impl LevelCosts {
             0.0 => zero,
             1.0 => one,
             _ => two + more * (level - 2.0).min(4.0) + (level - 5.0).max(1.0).log2() * 1.5,
-        }
-    }
-}
-
-/// What later blocks need to know, for each 8x8 luma samples
-#[derive(Clone, Copy, Default)]
-struct Coded {
-    joint_mode: u8,
-    y_smooth: bool,
-    uv_smooth: bool,
-}
-
-/// Codes the superblocks of a tile in order.
-pub struct Coder<'a> {
-    source: &'a [Plane; 3],
-    planes: [Plane; 3],
-    bit_depth: u32,
-    quant: &'a Quantizers,
-    symbols: TileSymbols,
-    coded: Vec<Coded>,
-    /// For each 4x4 unit of the luma and the chroma planes
-    is_coded: [Vec<bool>; 2],
-    columns: usize,
-    inter: Option<(&'a Inter<'a>, &'a InterHeader)>,
-}
-
-impl<'a> Coder<'a> {
-    pub fn new(
-        source: &'a [Plane; 3],
-        bit_depth: u32,
-        quant: &'a Quantizers,
-        inter: Option<&'a Inter<'a>>,
-        header: &'a FrameHeader,
-    ) -> Self {
-        let inter = inter.zip(header.inter.as_ref());
-        let planes = std::array::from_fn(|i| Plane::new(source[i].width, source[i].height));
-        let (columns, rows) = (source[0].width / 8, source[0].height / 8);
-        let coded = vec![Coded::default(); columns * rows];
-        let is_coded = [0, 1].map(|i| vec![false; source[i].width / 4 * (source[i].height / 4)]);
-        let symbols = TileSymbols::default();
-        Self { source, planes, bit_depth, quant, symbols, coded, is_coded, columns, inter }
-    }
-
-    pub fn finish(self) -> (TileSymbols, [Plane; 3]) {
-        (self.symbols, self.planes)
-    }
-
-    pub fn superblock(&mut self, tree: &Tree) {
-        match tree {
-            Tree::Halves { size, partition, parts } => {
-                self.symbols.partition(*size, *partition);
-                parts.iter().for_each(|part| self.superblock(part));
-            }
-            &Tree::Block { at, size, choice } => {
-                self.symbols.partition(size, BlockPartition::None);
-                let coded = match choice {
-                    Choice::Inter(vectors, motion) => {
-                        self.inter_block(at, size, &vectors, &motion);
-                        Coded::default()
-                    }
-                    Choice::Intra(modes) => {
-                        if self.inter.is_some() {
-                            self.symbols.is_inter(false);
-                        }
-                        self.intra_block(at, size, &modes)
-                    }
-                };
-                self.finish_block(at, size, coded);
-            }
-        }
-    }
-
-    /// The block that covers a luma position, if it lies in the tile.
-    fn coded_at(&self, x: Option<usize>, y: Option<usize>) -> Coded {
-        match (x, y) {
-            (Some(x), Some(y)) => self.coded[y / 8 * self.columns + x / 8],
-            _ => Coded::default(),
-        }
-    }
-
-    fn intra_block(&mut self, (x, y): (usize, usize), size: BlockSize, modes: &Modes) -> Coded {
-        let (w, h) = (size.width(), size.height());
-        let (left, above) = (x.checked_sub(1), y.checked_sub(1));
-        let near = [self.coded_at(left, Some(y + h - 1)), self.coded_at(Some(x + w - 1), above)];
-        let joint_mode = joint_mode(modes.y_mode, modes.angle_delta);
-        self.symbols.y_mode(size, joint_mode, near.map(|coded| coded.joint_mode));
-        // The chroma mode follows luma in the syntax, but one kind depends on decoded luma.
-        let (above, left) = (self.coded_at(Some(x), above), self.coded_at(left, Some(y)));
-        let is_coded = |ss: usize| {
-            let (coded, columns) = (&self.is_coded[ss], self.source[ss].width / 4);
-            move |(x, y): (usize, usize)| coded[y * columns + x]
-        };
-        let luma = site(&self.source[0], false, (x, y), (w, h), self.bit_depth, is_coded(0));
-        let (at, half) = ((x / 2, y / 2), (w / 2, h / 2));
-        let chroma = site(&self.source[1], true, at, half, self.bit_depth, is_coded(1));
-        let smooth = (above.y_smooth, left.y_smooth);
-        let luma_prediction = prediction(&luma, false, modes.y_mode, modes.angle_delta, smooth);
-        intra::predict(&mut self.planes[0], &luma, &luma_prediction);
-        let levels = self.reconstruct(0, &luma, Some((modes.y_mode, modes.angle_delta)));
-
-        let smooth = (above.uv_smooth, left.uv_smooth);
-        let mut choice = modes.chroma;
-        if let Chroma::FromLuma(_) = choice {
-            let planes = &mut self.planes;
-            choice =
-                Chroma::FromLuma(best_from_luma(self.source, planes, self.quant, size, &chroma).1);
-        }
-        match choice {
-            Chroma::Mode(mode) => {
-                self.symbols.uv_mode(mode, modes.y_mode);
-                let delta = if mode == modes.y_mode { modes.angle_delta } else { 0 };
-                let prediction = prediction(&chroma, true, mode, delta, smooth);
-                for plane in &mut self.planes[1..] {
-                    intra::predict(plane, &chroma, &prediction);
-                }
-            }
-            Chroma::FromLuma(cfl) => {
-                self.symbols.cfl(size, cfl);
-                let [luma, planes @ ..] = &mut self.planes;
-                for (i, plane) in planes.iter_mut().enumerate() {
-                    predict_from_luma(luma, plane, i + 1, &chroma, cfl);
-                }
-            }
-        }
-        self.symbols_of(false, tx_size(&luma), &levels);
-        for plane in 1..=2 {
-            let levels = self.reconstruct(plane, &chroma, None);
-            self.symbols_of(false, tx_size(&chroma), &levels);
-        }
-
-        Coded {
-            joint_mode,
-            y_smooth: is_smooth(modes.y_mode),
-            uv_smooth: matches!(choice, Chroma::Mode(mode) if is_smooth(mode)),
-        }
-    }
-
-    /// Keeps what later blocks need to know about this one.
-    fn finish_block(&mut self, (x, y): (usize, usize), size: BlockSize, coded: Coded) {
-        let (w, h) = (size.width(), size.height());
-        for row in self.coded.chunks_mut(self.columns).skip(y / 8).take(h / 8) {
-            row[x / 8..][..w / 8].fill(coded);
-        }
-        for (ss, coded) in self.is_coded.iter_mut().enumerate() {
-            let rows = coded.chunks_mut(self.source[ss].width / 4);
-            for row in rows.skip((y >> ss) / 4).take((h >> ss) / 4) {
-                row[(x >> ss) / 4..][..(w >> ss) / 4].fill(true);
-            }
-        }
-    }
-
-    fn inter_block(
-        &mut self,
-        at: (usize, usize),
-        size: BlockSize,
-        vectors: &Vectors,
-        motion: &Motion,
-    ) {
-        let Some((inter, header)) = self.inter else { unreachable!("motion without a reference") };
-        let area = (at, (size.width(), size.height()));
-        let quant = self.quant;
-        let code = |plane: usize, residual: &[f32]| match (plane, tx_of(area.1, plane > 0)) {
-            (0, tx) => quant.code_luma(tx, None, residual),
-            (_, tx) => quant.code(plane, tx, residual),
-        };
-        let residuals = inter.residuals(self.source, self.bit_depth, area, vectors);
-        let levels: [_; 3] = std::array::from_fn(|plane| code(plane, &residuals[plane]).1);
-        let skip = levels.iter().all(|levels| levels.is_none());
-        self.symbols.is_inter(true);
-        self.symbols.skip(skip);
-        self.symbols.motion(header, motion);
-        for (plane, levels) in levels.iter().enumerate() {
-            let ss = usize::from(plane > 0);
-            let ((x, y), (w, h)) = area;
-            let area @ ((x, y), (w, h)) = ((x >> ss, y >> ss), (w >> ss, h >> ss));
-            let target = &mut self.planes[plane];
-            let samples = inter.prediction(plane, self.bit_depth, area, vectors);
-            for (row, samples) in samples.chunks(w).take(h).enumerate() {
-                target.block_mut(x, y + row)[..w].copy_from_slice(samples);
-            }
-            if !skip {
-                let size = tx_of((size.width(), size.height()), plane > 0);
-                self.symbols_of(true, size, levels);
-                quant.add_residual(&mut self.planes[plane], plane, (x, y), size, levels);
-            }
-        }
-    }
-
-    /// Codes the residual of a block whose prediction is in place. Returns the levels.
-    fn reconstruct(
-        &mut self,
-        plane: usize,
-        site: &Site,
-        luma_mode: Option<(u8, i8)>,
-    ) -> Option<Levels> {
-        let size = tx_size(site);
-        let residual = residual(&self.source[plane], &self.planes[plane], site);
-        let (_, levels) = match luma_mode {
-            Some(_) => self.quant.code_luma(size, luma_mode, &residual),
-            None => self.quant.code(plane, size, &residual),
-        };
-        self.quant.add_residual(&mut self.planes[plane], plane, (site.x, site.y), size, &levels);
-        levels
-    }
-
-    fn symbols_of(&mut self, is_inter: bool, size: TxSize, levels: &Option<Levels>) {
-        match levels {
-            Some(levels) => {
-                self.symbols.coefs(is_inter, levels.luma, size, &levels.values);
-            }
-            None => self.symbols.no_coefs(),
         }
     }
 }

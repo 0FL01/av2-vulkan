@@ -5,6 +5,7 @@ use super::warp::Area;
 use super::{
     BlockDeriver, BlockMotion, FrameMotion, MotionDeriver, Mv, SavedMotion, SavedRows, is_reference,
 };
+use crate::motion::MV_LIMIT;
 use crate::{Block, BlockSize, CodedFrame, FrameHeader, ParsedFrame, RefSlots, SequenceHeader};
 use std::sync::{Arc, OnceLock};
 
@@ -60,6 +61,14 @@ impl MotionCandidates {
         let stack = deriver.find_candidates(&target);
         let count = usize::from(header.max_drl_bits) + 1;
         stack.candidates[..count].iter().map(|candidate| candidate.mvs).collect()
+    }
+
+    /// The vectors of a block of the interpolation (TIP) to the nearest references at a position in
+    /// units of 4x4 samples. They are the same in parts of [`tip_part`] samples.
+    pub fn tip_mvs(&self, (row, col): (usize, usize), mv: Mv) -> [Mv; 2] {
+        self.motion.field.tip_mvs(row / 2, col / 2).map(|projected| {
+            std::array::from_fn(|c| (projected[c] + mv[c]).clamp(-MV_LIMIT, MV_LIMIT))
+        })
     }
 
     /// How many blocks there are.

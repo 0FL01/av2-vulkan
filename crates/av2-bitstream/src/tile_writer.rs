@@ -8,7 +8,10 @@ use crate::tile_data::{
     DEFAULT_MODE_LIST_UV, LF_NUM_BASE_LEVELS, MV_PRECISION_EIGHTH_PEL, NUM_BASE_LEVELS,
     TileContext, allowed_halves, intra_y_mode, max_level, parse_tile,
 };
-use crate::{Cdfs, FrameHeader, InterHeader, ParsedFrame, RefSlots, Result, SequenceHeader};
+use crate::{
+    Cdfs, FrameHeader, InterHeader, ParsedFrame, RefSlots, Result, SequenceHeader, TipFrameMode,
+    ref_frame,
+};
 use av2_dsp::intra::mode;
 use av2_dsp::scan::{TxClass, scan};
 use av2_dsp::transform::TxSize;
@@ -148,11 +151,37 @@ impl TileSymbols {
         self.push(skip.into());
     }
 
+    /// The change of the quantizer index in units of the frame. It follows whether the first luma
+    /// block of a superblock is an inter block and has coefficients, unless that is as large as
+    /// the superblock and has none.
+    pub fn delta_q(&mut self, delta: i32) {
+        let size = delta.unsigned_abs();
+        self.push(size.min(7) as usize);
+        if size >= 7 {
+            let bits = (size - 5).ilog2();
+            self.literal(3, bits - 1);
+            self.literal(bits, size - 5 - (1 << bits));
+        }
+        if delta != 0 {
+            self.push(usize::from(delta < 0));
+        }
+    }
+
     /// The references and the motion vectors of a block. Needs a frame without warped motion,
     /// whose blocks have at least 8x8 samples.
     pub fn motion(&mut self, header: &InterHeader, motion: &Motion) {
         let Motion { refs, candidates, differences } = *motion;
+        let new = || differences.into_iter().flatten();
         let compound = refs[1] >= 0;
+        let is_tip = refs[0] == ref_frame::TIP;
+        if header.tip.mode == TipFrameMode::AsReference {
+            self.push(is_tip.into());
+        }
+        if is_tip {
+            self.push(differences[0].is_some().into());
+            self.unary(candidates[0], header.max_drl_bits.into());
+            return self.mv_differences(new(), header.mv_precision);
+        }
         if header.reference_select {
             self.push(compound.into());
         }
@@ -194,9 +223,13 @@ impl TileSymbols {
         for &candidate in &candidates[..lists] {
             self.unary(candidate, header.max_drl_bits.into());
         }
-        let new = || differences.into_iter().flatten();
-        new().for_each(|difference| self.mv_difference(difference, header.mv_precision));
-        for value in new().flatten().filter(|&value| value != 0) {
+        self.mv_differences(new(), header.mv_precision);
+    }
+
+    /// The counterpart of read_mvds()
+    fn mv_differences(&mut self, new: impl Iterator<Item = [i32; 2]> + Clone, precision: u8) {
+        new.clone().for_each(|difference| self.mv_difference(difference, precision));
+        for value in new.flatten().filter(|&value| value != 0) {
             self.push(usize::from(value < 0));
         }
     }

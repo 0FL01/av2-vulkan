@@ -616,7 +616,7 @@ pub struct ParsedFrame {
 }
 
 impl ParsedFrame {
-    pub(crate) fn new(seq: &SequenceHeader, h: &FrameHeader) -> Self {
+    pub fn new(seq: &SequenceHeader, h: &FrameHeader) -> Self {
         let mut frame = Self::default();
         frame.reset(seq, h);
         frame

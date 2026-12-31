@@ -2,6 +2,7 @@
 //! are rows and columns in units of 1/8 sample, and multiples of [`STEP`].
 use crate::{Error, SUPERBLOCK};
 use av2_bitstream::Motion;
+use av2_bitstream::ref_frame::TIP;
 use av2_dsp::inter::SUBPEL_FILTERS;
 use av2_dsp::plane::Plane;
 use av2_gpu::{MeBlock, MotionPass, RADIUS};
@@ -205,7 +206,7 @@ impl Reference {
 
 /// How many bits it takes to say that a vector is new, or which candidate it is
 pub const NEW_BITS: f32 = 2.1;
-pub const NEAR_BITS: [f32; 2] = [1.4, 2.2];
+pub const NEAR_BITS: [f32; 6] = [1.4, 2.4, 3.4, 4.4, 5.4, 6.0];
 
 /// About how many bits it takes to say which references a block has. This depends on those of the
 /// blocks around.
@@ -214,12 +215,14 @@ pub struct ReferenceBits {
     compound: [f32; 2],
     /// Not to have a reference, and to have it
     flags: Vec<[f32; 2]>,
+    /// Not to have the interpolation between references, and to have it
+    tip: [f32; 2],
 }
 
 impl ReferenceBits {
     /// `near` are the references of the blocks at the lower left and the upper right. `count` is
     /// that of the frame.
-    pub fn new(near: [[i8; 2]; 2], count: usize, reference_select: bool) -> Self {
+    pub fn new(near: [[i8; 2]; 2], count: usize, reference_select: bool, has_tip: bool) -> Self {
         let uses = |r: usize| near.iter().flatten().filter(|&&near| near == r as i8).count();
         let flag = |r: usize| match uses(r).cmp(&(r + 1..count).map(uses).sum()) {
             Ordering::Less => [0.5, 1.8],
@@ -232,19 +235,35 @@ impl ReferenceBits {
             1 => [0.8, 1.2],
             _ => [1.6, 0.6],
         };
-        Self { compound, flags: (0..count - 1).map(flag).collect() }
+        let tip = match near.iter().filter(|refs| refs[0] == TIP).count() {
+            _ if !has_tip => [0.0; 2],
+            0 => [0.3, 2.4],
+            1 => [0.8, 1.2],
+            _ => [1.6, 0.6],
+        };
+        Self { compound, flags: (0..count - 1).map(flag).collect(), tip }
     }
 
     /// For a block with one reference
     pub fn single(&self, reference: usize) -> f32 {
         let before: f32 = self.flags.iter().take(reference).map(|flag| flag[0]).sum();
-        self.compound[0] + before + self.flags.get(reference).map_or(0.0, |flag| flag[1])
+        self.tip[0]
+            + self.compound[0]
+            + before
+            + self.flags.get(reference).map_or(0.0, |flag| flag[1])
+    }
+
+    /// For a block that is an interpolation
+    pub fn tip(&self) -> f32 {
+        self.tip[1]
     }
 
     /// For a block with two references
     pub fn pair(&self, [first, second]: [usize; 2]) -> f32 {
         let bits = |(r, flag): (usize, &[f32; 2])| flag[usize::from(r == first || r == second)];
-        self.compound[1] + self.flags.iter().enumerate().take(second + 1).map(bits).sum::<f32>()
+        self.tip[0]
+            + self.compound[1]
+            + self.flags.iter().enumerate().take(second + 1).map(bits).sum::<f32>()
     }
 }
 

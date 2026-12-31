@@ -2,8 +2,8 @@
 //! [`StreamParser`](crate::StreamParser) read, for the syntax that the encoder uses.
 use crate::sequence::{DELTA_DCQUANT_MIN, SELECT};
 use crate::{
-    ChromaFormat, DrlReorder, Error, FrameHeader, FrameType, ObuType, Result, SequenceHeader,
-    SuperblockSize,
+    ChromaFormat, DrlReorder, Error, FrameHeader, FrameType, InterHeader, ObuType, Result,
+    SequenceHeader, SuperblockSize, TIP_WEIGHTS, TipFrameMode, interp_filter,
 };
 
 /// The counterpart of [`BitReader`](crate::BitReader).
@@ -626,6 +626,8 @@ impl FrameHeader {
         if seq.enable_ref_frame_mvs {
             w.flag(inter.use_ref_frame_mvs);
         }
+        require(inter.tip.mode != TipFrameMode::AsOutput, "a TIP frame")?;
+        self.write_tip(w, seq, inter);
         require(self.superblock_size == SuperblockSize::Sb64, "superblock size")?;
         // The rest of the inter header is derived or disabled in this sequence: no
         // explicit ref map, no size override, no BRU, no OPFL.
@@ -689,6 +691,57 @@ impl FrameHeader {
         // The tile group starts on a byte boundary.
         w.byte_alignment();
         Ok(std::mem::take(w).into_data())
+    }
+
+    /// The payload of the OBU of a frame without tiles that shows the interpolation between two
+    /// references.
+    pub fn write_tip_frame(&self, seq: &SequenceHeader) -> Result<Vec<u8>> {
+        let mut w = BitWriter::default();
+        let inter = self.inter.as_ref().ok_or(Error::Invalid("inter header"))?;
+        require(inter.tip.mode == TipFrameMode::AsOutput, "a frame that is no TIP frame")?;
+        require(seq.enable_tip_output && inter.use_ref_frame_mvs, "TIP frames")?;
+        require((self.width, self.height) == (seq.max_frame_width, seq.max_frame_height), "size")?;
+        require(!seq.enable_df_sub_pu && !seq.film_grain_params_present, "TIP frames")?;
+        w.uvlc(0);
+        w.uvlc(seq.seq_header_id);
+        w.flag(self.immediate_output);
+        if !self.immediate_output && !seq.monotonic_output_order {
+            w.flag(self.implicit_output);
+        }
+        w.flag(false); // size_override
+        w.f(seq.order_hint_bits, self.order_hint as u32 & ((1 << seq.order_hint_bits) - 1));
+        w.flag(false); // the parser derives the primary reference
+        w.f(u32::from(seq.num_ref_frames), self.refresh_frame_flags);
+        w.flag(true);
+        self.write_tip(&mut w, seq, inter);
+        Ok(w.trailing_bits())
+    }
+
+    /// The parameters of the interpolation between references
+    fn write_tip(&self, w: &mut BitWriter, seq: &SequenceHeader, inter: &InterHeader) {
+        if !seq.enable_tip || !inter.use_ref_frame_mvs || inter.num_refs() < 2 {
+            return;
+        }
+        let tip = &inter.tip;
+        let is_output = tip.mode == TipFrameMode::AsOutput;
+        if !is_output {
+            w.flag(tip.mode == TipFrameMode::AsReference);
+        }
+        if tip.mode == TipFrameMode::Disabled {
+            return;
+        }
+        if seq.enable_tip_hole_fill {
+            w.flag(tip.allow_hole_fill);
+        }
+        let index = TIP_WEIGHTS.iter().position(|&weight| weight == tip.weight).unwrap_or(0);
+        w.f(3, index as u32);
+        if is_output {
+            w.flag(true); // no global vector
+            w.flag(tip.interp_filter == interp_filter::SHARP);
+            if tip.interp_filter != interp_filter::SHARP {
+                w.flag(tip.interp_filter == interp_filter::EIGHTTAP);
+            }
+        }
     }
 
     /// quantization_params()

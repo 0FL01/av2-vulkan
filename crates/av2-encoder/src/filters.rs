@@ -5,8 +5,13 @@ use av2_dsp::plane::Plane;
 use rayon::prelude::*;
 use std::sync::Arc;
 
-/// Adds the filters to the header of a frame. `planes` are its samples without them.
-pub fn choose(frame: &CodedFrame, planes: &[Plane; 3], source: &[Plane; 3]) -> FrameHeader {
+/// Adds the filters to the header of a frame. `planes` are its samples without them. Also returns
+/// the squared errors of each plane.
+pub fn choose(
+    frame: &CodedFrame,
+    planes: &[Plane; 3],
+    source: &[Plane; 3],
+) -> (FrameHeader, [u64; 3]) {
     let mut header = FrameHeader::clone(&frame.header);
     // Filters the planes for each header, and returns the squared errors of each plane.
     let run = |planes: &[Plane], headers: Vec<FrameHeader>| -> Vec<(Vec<Plane>, [u64; 3])> {
@@ -51,18 +56,20 @@ pub fn choose(frame: &CodedFrame, planes: &[Plane; 3], source: &[Plane; 3]) -> F
     strength.uv_pri = PRIMARY[best(&results, 1..3)];
     let secondary = [0, 1, 2, 4].map(|v| CdefStrength { y_sec: v, uv_sec: v, ..strength });
     let results = run(&deblocked, secondary.map(with_cdef).to_vec());
-    strength.y_sec = secondary[best(&results, 0..1)].y_sec;
-    strength.uv_sec = secondary[best(&results, 1..3)].uv_sec;
+    let (luma, chroma) = (best(&results, 0..1), best(&results, 1..3));
+    strength.y_sec = secondary[luma].y_sec;
+    strength.uv_sec = secondary[chroma].uv_sec;
+    let errors = [results[luma].1[0], results[chroma].1[1], results[chroma].1[2]];
 
     header.deblock = [true; 4];
     header.deblock_delta_q = deltas;
     let has_cdef = [strength.y_pri, strength.y_sec, strength.uv_pri, strength.uv_sec] != [0; 4];
     header.cdef =
         has_cdef.then(|| CdefParams { damping, on_skip_txfm: true, strengths: vec![strength] });
-    header
+    (header, errors)
 }
 
-fn squared_errors(a: &Plane, b: &Plane) -> u64 {
+pub fn squared_errors(a: &Plane, b: &Plane) -> u64 {
     let rows = a.data.chunks(a.stride).zip(b.data.chunks(b.stride)).take(b.height);
     let square = |(a, b): (&u16, &u16)| u64::from(a.abs_diff(*b)).pow(2);
     rows.map(|(a, b)| a[..b.len().min(a.len())].iter().zip(b).map(square).sum::<u64>()).sum()
