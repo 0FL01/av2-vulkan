@@ -3,13 +3,24 @@
 use av2_dsp::transform::{Tx1d, TxSize};
 use std::sync::OnceLock;
 
-/// The DCT of the decoder as an orthonormal matrix, one row for each frequency.
-fn dct(n: usize) -> &'static [f32] {
-    static MATRICES: [OnceLock<Vec<f32>>; 4] = [const { OnceLock::new() }; 4];
-    MATRICES[n.ilog2() as usize - 2].get_or_init(|| {
-        let kernel = Tx1d::Dct.kernel(n).expect("4 to 32");
-        let scale = 1.0 / (64.0 * (n as f32).sqrt());
-        kernel.iter().map(|&v| f32::from(v) * scale).collect()
+/// The matrix that undoes a transform of the decoder, one row for each frequency. Nearly
+/// orthonormal.
+fn matrix(kind: Tx1d, n: usize) -> &'static [f32] {
+    static MATRICES: [OnceLock<Vec<f32>>; 12] = [const { OnceLock::new() }; 12];
+    let index = match kind {
+        Tx1d::Dct => 0,
+        Tx1d::Adst => 1,
+        Tx1d::Fdst => 2,
+        _ => unreachable!("a transform without a matrix here"),
+    };
+    MATRICES[4 * index + n.ilog2() as usize - 2].get_or_init(|| {
+        let kernel = kind.kernel(n).expect("a size of this transform");
+        // The integers of a row do not have exactly the length that they should.
+        let rows = kernel.chunks_exact(n).flat_map(|row| {
+            let square: f32 = row.iter().map(|&v| f32::from(v).powi(2)).sum();
+            row.iter().map(move |&v| f32::from(v) * 64.0 * (n as f32).sqrt() / square)
+        });
+        rows.collect()
     })
 }
 
@@ -24,8 +35,9 @@ pub fn coefficient_scale(size: TxSize) -> f32 {
     1.0 / (gain * ((full_w * full_h / (w * h)) as f32).sqrt())
 }
 
-/// Transforms a residual of `size.dims()`. The result has `size.coded_dims()`.
-pub fn forward_dct(size: TxSize, residual: &[f32]) -> Vec<f32> {
+/// Transforms a residual of `size.dims()`. The result has `size.coded_dims()`. Also returns the
+/// sum of the squares of what is lost, because large blocks lose the high frequencies.
+pub fn forward(size: TxSize, (row, col): (Tx1d, Tx1d), residual: &[f32]) -> (Vec<f32>, f32) {
     let ((full_w, full_h), (w, h)) = (size.dims(), size.coded_dims());
     debug_assert_eq!(residual.len(), full_w * full_h);
     let (step_x, step_y) = (full_w / w, full_h / h);
@@ -36,22 +48,24 @@ pub fn forward_dct(size: TxSize, residual: &[f32]) -> Vec<f32> {
             input[y / step_y * w + x / step_x] += value * scale;
         }
     }
+    let energy = |values: &[f32]| values.iter().map(|v| v * v).sum::<f32>();
+    let lost = if step_x * step_y > 1 { energy(residual) - energy(&input) } else { 0.0 };
     let mut rows = vec![0.0; w * h];
-    let matrix = dct(w);
+    let matrix = matrix(row, w);
     for (row, out) in input.chunks_exact(w).zip(rows.chunks_exact_mut(w)) {
         for (out, basis) in out.iter_mut().zip(matrix.chunks_exact(w)) {
             *out = row.iter().zip(basis).map(|(a, b)| a * b).sum();
         }
     }
     let mut result = vec![0.0; w * h];
-    for (out, basis) in result.chunks_exact_mut(w).zip(dct(h).chunks_exact(h)) {
+    for (out, basis) in result.chunks_exact_mut(w).zip(self::matrix(col, h).chunks_exact(h)) {
         for (row, factor) in rows.chunks_exact(w).zip(basis) {
             for (out, value) in out.iter_mut().zip(row) {
                 *out += value * factor;
             }
         }
     }
-    result
+    (result, lost.max(0.0))
 }
 
 /// The sum of the absolute coefficients of 4x4 Hadamard transforms, about in the scale of a sum
@@ -92,15 +106,19 @@ mod tests {
             };
             let residual: Vec<f32> = (0..w * h).map(|i| value(i % w, i / w)).collect();
             let scale = coefficient_scale(size);
-            let coefs = forward_dct(size, &residual);
-            let coefs: Vec<i32> = coefs.iter().map(|c| (c * scale).round() as i32).collect();
-            let kind = TxKind::Lossy { row: Tx1d::Dct, col: Tx1d::Dct };
-            let mut samples = vec![500; w * h];
-            inverse_add(size, kind, 10, &coefs, &mut samples, w);
-            let limit = if w.max(h) > 32 { 8.0 } else { 1.5 };
-            for (sample, expected) in samples.iter().zip(&residual) {
-                let actual = f32::from(*sample) - 500.0;
-                assert!((actual - expected).abs() <= limit, "{size:?}: {actual} for {expected}");
+            for tx_type in 0..9 {
+                let Some(kind) = TxKind::from_tx_type(tx_type, size, false) else { continue };
+                let TxKind::Lossy { row, col } = kind else { unreachable!() };
+                let (coefs, _) = forward(size, (row, col), &residual);
+                let coefs: Vec<i32> = coefs.iter().map(|c| (c * scale).round() as i32).collect();
+                let mut samples = vec![500; w * h];
+                inverse_add(size, kind, 10, &coefs, &mut samples, w);
+                let limit = if w.max(h) > 32 { 8.0 } else { 2.0 };
+                for (sample, expected) in samples.iter().zip(&residual) {
+                    let actual = f32::from(*sample) - 500.0;
+                    let error = (actual - expected).abs();
+                    assert!(error <= limit, "{size:?} {kind:?}: {actual} for {expected}");
+                }
             }
         }
     }

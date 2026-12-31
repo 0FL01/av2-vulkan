@@ -152,6 +152,40 @@ fn tx_set(size: TxSize, is_inter: bool, reduced: u8) -> usize {
     }
 }
 
+/// The transform types that a luma block can have, and the symbols for each. `intra` are the mode
+/// and the angle of a block with intra prediction. For frames without reduced transform sets.
+pub fn transform_types(size: TxSize, intra: Option<(u8, i8)>) -> Vec<(u8, [Option<u8>; 2])> {
+    let (w, h) = size.dims();
+    let numbered = |types: &[u8]| -> Vec<_> {
+        (0..).zip(types).map(|(i, &tx_type)| (tx_type, [Some(i), None])).collect()
+    };
+    // Two groups with a flag before the index
+    let grouped = |types: &[u8]| -> Vec<_> {
+        let symbols = |i: u8| [Some(i / 8), Some(i % 8)];
+        (0..).zip(types).map(|(i, &tx_type)| (tx_type, symbols(i))).collect()
+    };
+    let set = tx_set(size, intra.is_none(), 0);
+    match (set, intra) {
+        (TX_SET_DCTONLY, _) => vec![(DCT_DCT, [None; 2])],
+        (TX_SET_DCT_IDTX, _) => numbered(&[IDTX, DCT_DCT]),
+        (TX_SET_WIDE_64 | TX_SET_HIGH_64, _) => numbered(&TX_TYPE_INV_LONG[1][usize::from(h > w)]),
+        (TX_SET_WIDE_32 | TX_SET_HIGH_32, _) => {
+            let types = |dct: u8| {
+                let types = TX_TYPE_INV_LONG[usize::from(dct)][usize::from(h > w)];
+                (0..).zip(types).map(move |(i, tx_type)| (tx_type, [Some(dct), Some(i)]))
+            };
+            types(1).chain(types(0)).collect()
+        }
+        (_, Some((y_mode, angle_delta))) => {
+            let dir = mode::angle(y_mode, angle_delta)
+                .map_or(y_mode, |angle| mode::wide_angle(y_mode, (w, h), angle).0);
+            numbered(&MD_IDX_TO_TYPE[usize::from(SIZE_CLASS[size.index()])][usize::from(dir)])
+        }
+        (TX_SET_INTER_2, None) => grouped(&INTER_TX_TYPES_16X16),
+        _ => grouped(&INTER_TX_TYPES),
+    }
+}
+
 /// Reads the Golomb coded part of a coefficient, read_quant() without the base.
 fn read_high_range<S: Symbols>(sym: &mut S, predicted: u32) -> Result<u32> {
     let m = predicted.max(1).ilog2().clamp(1, 6);

@@ -68,24 +68,104 @@ impl Secondary {
     }
 }
 
+/// How many coefficients the secondary transform of a block has.
+pub fn count(size: TxSize, adst: bool) -> usize {
+    match size.coded_dims() {
+        (..8, _) | (_, ..8) => 8,
+        (8, 8) => 20,
+        _ if adst => 20,
+        _ => 32,
+    }
+}
+
+/// The counterpart of [`inverse`] for an encoder, without rounding: the coefficients, and the sum
+/// of the squares of what is lost, because the secondary transform does not cover everything.
+pub fn forward(size: TxSize, secondary: &Secondary, coefs: &[f32]) -> (Vec<f32>, f32) {
+    let (w, h) = size.coded_dims();
+    let kernel = Kernel::new(size, secondary);
+    let count = count(size, secondary.adst);
+    let mut rest = [0.0; 48];
+    let len = kernel.outputs();
+    for (i, value) in rest[..len].iter_mut().enumerate() {
+        let (row, col) = kernel.position(i);
+        *value = coefs[row * w + col];
+    }
+    let energy = |values: &[f32]| values.iter().map(|v| v * v).sum::<f32>();
+    let outside = energy(coefs) - energy(&rest[..len]);
+    // The weights are rounded, so the second time finds what the first one missed.
+    let mut found = [0.0; 32];
+    for _ in 0..2 {
+        let mut sums = [0.0; 32];
+        for (j, sum) in sums[..count].iter_mut().enumerate() {
+            let pairs = rest[..len].iter().zip(kernel.weights(j));
+            *sum = pairs.map(|(v, &w)| v * f32::from(w)).sum::<f32>() / 128.0;
+        }
+        for (j, sum) in sums[..count].iter().enumerate() {
+            found[j] += sum;
+            for (value, &weight) in rest[..len].iter_mut().zip(kernel.weights(j)) {
+                *value -= sum * f32::from(weight) / 128.0;
+            }
+        }
+    }
+    let mut result = vec![0.0; w * h];
+    for (&pos, value) in scan(w.ilog2(), h.ilog2(), TxClass::TwoD).iter().zip(&found[..count]) {
+        result[usize::from(pos)] = *value;
+    }
+    (result, outside.max(0.0) + energy(&rest[..len]))
+}
+
+struct Kernel {
+    large: bool,
+    index: usize,
+    kind: usize,
+    transpose: bool,
+}
+
+impl Kernel {
+    fn new(size: TxSize, secondary: &Secondary) -> Self {
+        let (w, h) = size.coded_dims();
+        let large = w >= 8 && h >= 8;
+        let (mode, set) = (usize::from(secondary.mode), usize::from(secondary.set));
+        debug_assert!(secondary.kind > 0 && mode < MAPPING.len());
+        let mut index =
+            if secondary.adst && large { MAPPING_ADST[mode][set] } else { MAPPING[mode][set] };
+        if secondary.adst {
+            index += 7;
+        }
+        let transpose = matches!(secondary.mode, mode::H | mode::D157 | mode::D67 | mode::SMOOTH_H);
+        Self { large, index: index.into(), kind: usize::from(secondary.kind) - 1, transpose }
+    }
+
+    /// How many coefficients of the primary transform there are
+    fn outputs(&self) -> usize {
+        if self.large { 48 } else { 16 }
+    }
+
+    /// The weights of a coefficient of the secondary transform
+    fn weights(&self, j: usize) -> &'static [i8] {
+        if self.large {
+            &IST_8X8_KERNEL[self.index][self.kind][j]
+        } else {
+            &IST_4X4_KERNEL[self.index][self.kind][j]
+        }
+    }
+
+    /// Row and column of a coefficient of the primary transform
+    fn position(&self, i: usize) -> (usize, usize) {
+        let (row, col) = if self.large {
+            let pos = SCAN_8X8[usize::from(STX_SCAN_MAP[self.index][self.kind][i])];
+            (usize::from(pos >> 3), usize::from(pos & 7))
+        } else {
+            (usize::from(SCAN_4X4[i] >> 2), usize::from(SCAN_4X4[i] & 3))
+        };
+        if self.transpose { (col, row) } else { (row, col) }
+    }
+}
+
 /// Applies the secondary transform to coefficients in coded_dims().
 pub fn inverse(size: TxSize, secondary: &Secondary, bit_depth: u32, coefs: &mut [i32]) {
     let (w, h) = size.coded_dims();
-    let large = w >= 8 && h >= 8;
-    let count = match large {
-        false => 8,
-        true if (w, h) == (8, 8) || secondary.adst => 20,
-        true => 32,
-    };
-    let (mode, set) = (usize::from(secondary.mode), usize::from(secondary.set));
-    debug_assert!(secondary.kind > 0 && mode < MAPPING.len());
-    let mut kernel =
-        if secondary.adst && large { MAPPING_ADST[mode][set] } else { MAPPING[mode][set] } as usize;
-    if secondary.adst {
-        kernel += 7;
-    }
-    let kind = usize::from(secondary.kind) - 1;
-    let transpose = matches!(secondary.mode, mode::H | mode::D157 | mode::D67 | mode::SMOOTH_H);
+    let (count, kernel) = (count(size, secondary.adst), Kernel::new(size, secondary));
 
     let mut input = [0; 32];
     let positions = scan(w.ilog2(), h.ilog2(), TxClass::TwoD);
@@ -93,23 +173,10 @@ pub fn inverse(size: TxSize, secondary: &Secondary, bit_depth: u32, coefs: &mut 
         *value = std::mem::take(&mut coefs[usize::from(pos)]);
     }
     let limit = 1i64 << (bit_depth + 7);
-    for i in 0..if large { 48 } else { 16 } {
-        let weight = |j: usize| {
-            if large {
-                IST_8X8_KERNEL[kernel][kind][j][i]
-            } else {
-                IST_4X4_KERNEL[kernel][kind][j][i]
-            }
-        };
-        let sum = (0..count).map(|j| i64::from(input[j]) * i64::from(weight(j))).sum();
+    for i in 0..kernel.outputs() {
+        let sum = (0..count).map(|j| i64::from(input[j]) * i64::from(kernel.weights(j)[i])).sum();
         let value = round2_signed(sum, 7).clamp(-limit, limit - 1) as i32;
-        let (row, col) = if large {
-            let pos = SCAN_8X8[usize::from(STX_SCAN_MAP[kernel][kind][i])];
-            (usize::from(pos >> 3), usize::from(pos & 7))
-        } else {
-            (usize::from(SCAN_4X4[i] >> 2), usize::from(SCAN_4X4[i] & 3))
-        };
-        let (row, col) = if transpose { (col, row) } else { (row, col) };
+        let (row, col) = kernel.position(i);
         coefs[row * w + col] = value;
     }
 }

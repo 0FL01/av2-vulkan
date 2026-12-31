@@ -164,6 +164,7 @@ impl Encoder {
         sequence.cropping_window = [0, crop(width), 0, crop(height)];
         sequence.enable_intra_edge_filter = true;
         sequence.enable_ibp = true;
+        sequence.enable_intra_ist = true;
         sequence.enable_cfl_intra = true;
         sequence.enable_mhccp = true;
         sequence.base_uv_ac_delta_q = CHROMA_DELTA_Q;
@@ -209,8 +210,6 @@ impl Encoder {
         };
         header.deblock = [true; 4];
         header.cdef = cdef(recon::Quantizers::new(&header).step());
-        // Only the DCT for intra blocks
-        header.reduced_tx_set = 2;
         Ok(header)
     }
 

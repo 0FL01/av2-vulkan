@@ -31,6 +31,17 @@ pub enum BlockPartition {
     Vert,
 }
 
+/// The transform of a luma block without identities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LumaTransform {
+    /// Those of [`transform_types`](crate::transform_types)
+    pub symbols: [Option<u8>; 2],
+    /// sec_tx_type and most_probable_stx_set of an intra block, and how many coefficients a
+    /// secondary transform would have. The kind is 0 for no secondary transform. Must not be
+    /// present if the sequence, the mode or the transform type does not allow one.
+    pub secondary: Option<(u8, u8, usize)>,
+}
+
 /// How a block gets its motion vector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Motion {
@@ -206,10 +217,18 @@ impl TileSymbols {
         }
     }
 
-    /// The quantized coefficients of a DCT, in the layout of [`TxSize::coded_dims`]. Needs a
-    /// frame with only the DCT for intra blocks (reduced_tx_set = 2), without trellis coded
-    /// quantization and parity hiding.
-    pub fn coefs(&mut self, is_inter: bool, chroma: bool, size: TxSize, coefs: &[i32]) {
+    /// The quantized coefficients of a transform without identities, in the layout of
+    /// [`TxSize::coded_dims`]. `transform` is present for a luma block. An intra block needs the DCT
+    /// if only the first coefficient is not zero. Needs a frame without reduced transform sets,
+    /// trellis coded quantization and parity hiding.
+    pub fn coefs(
+        &mut self,
+        is_inter: bool,
+        transform: Option<LumaTransform>,
+        size: TxSize,
+        coefs: &[i32],
+    ) {
+        let chroma = transform.is_none();
         let (w, h) = size.coded_dims();
         assert_eq!(coefs.len(), w * h);
         let scan = scan(w.ilog2(), h.ilog2(), TxClass::TwoD);
@@ -217,8 +236,17 @@ impl TileSymbols {
         self.push(usize::from(last.is_none()));
         let Some(last) = last else { return };
         self.eob(last + 1, w * h);
-        if is_inter && !chroma {
-            self.inter_dct(size);
+        if is_inter || last > 0 {
+            let symbols = transform.iter().flat_map(|transform| transform.symbols).flatten();
+            symbols.for_each(|v| self.push(v.into()));
+        }
+        if let Some((kind, set, count)) = transform.and_then(|transform| transform.secondary)
+            && (1..count).contains(&last)
+        {
+            self.push(kind.into());
+            if kind > 0 {
+                self.push(set.into());
+            }
         }
 
         let is_low =
@@ -251,21 +279,6 @@ impl TileSymbols {
     /// A transform block without coefficients.
     pub fn no_coefs(&mut self) {
         self.push(1);
-    }
-
-    /// The choice of the DCT in both directions for a luma block with inter prediction
-    fn inter_dct(&mut self, size: TxSize) {
-        let (w, h) = size.dims();
-        match (w.min(h), w.max(h)) {
-            (32, 32) => self.push(1),
-            (32.., _) => {}
-            (_, 64) => self.push(0),
-            (_, 32) => {
-                self.push(1);
-                self.push(0);
-            }
-            _ => self.push(1),
-        }
     }
 
     /// The number of coefficients up to the last one that is not zero

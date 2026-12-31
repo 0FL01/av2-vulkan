@@ -500,7 +500,10 @@ impl<'a> Analysis<'a> {
         let (mut cost, mut skip) = (0.0, true);
         for (plane, residual) in residuals.iter().enumerate() {
             let tx = tx_of(dims, plane > 0);
-            let (plane_cost, levels) = self.quant.code(plane, tx, residual);
+            let (plane_cost, levels) = match plane {
+                0 => self.quant.code_luma(tx, None, residual),
+                _ => self.quant.code(plane, tx, residual),
+            };
             cost += plane_cost;
             skip &= levels.is_none();
         }
@@ -572,7 +575,7 @@ impl<'a> Analysis<'a> {
             .map(|&(_, mode)| {
                 let bits = if mode::is_directional(mode.0) { 6.0 } else { 3.0 };
                 let cost = self.with_mode(&mut scratch[0], 0, &luma, mode, |residual| {
-                    quant.code(0, tx, residual).0
+                    quant.code_luma(tx, Some(mode), residual).0
                 });
                 (cost + quant.lambda * bits, mode)
             })

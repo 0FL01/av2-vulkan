@@ -5,10 +5,13 @@ use crate::analysis::{
     site, tx_of, tx_size,
 };
 use crate::motion::{self, Mv};
-use crate::transform::{coefficient_scale, forward_dct};
-use av2_bitstream::{BlockPartition, BlockSize, FrameHeader, Motion, TileSymbols};
+use crate::transform::{coefficient_scale, forward};
+use av2_bitstream::{
+    BlockPartition, BlockSize, FrameHeader, LumaTransform, Motion, TileSymbols, transform_types,
+};
 use av2_dsp::intra::{self, Site, mode};
 use av2_dsp::plane::Plane;
+use av2_dsp::secondary::{self, Secondary};
 use av2_dsp::transform::{Tx1d, TxKind, TxSize, inverse_add};
 
 /// The quantizers of a frame.
@@ -33,6 +36,20 @@ const LAST_BITS: [f32; 2] = [1.5, 2.0];
 const POSITION_BITS: [[f32; 2]; 2] = [[3.1, 1.25], [1.2, 2.0]];
 /// How many bits it takes to say that there are no coefficients
 const EMPTY_BITS: f32 = 0.5;
+
+/// Transform types of the specification: that with DCTs, and the last one without identities
+const DCT: u8 = 0;
+const ADST: u8 = 3;
+const LAST_TX_TYPE: u8 = 8;
+
+/// The quantized coefficients of a block
+pub struct Levels {
+    values: Vec<i32>,
+    tx_type: u8,
+    secondary: Option<Secondary>,
+    /// What says so in the stream, for luma
+    luma: Option<LumaTransform>,
+}
 
 impl Quantizers {
     pub fn new(header: &FrameHeader) -> Self {
@@ -64,8 +81,91 @@ impl Quantizers {
 
     /// Chooses the levels of a residual so that the squared errors and the approximate bits, for
     /// which `lambda` is the exchange rate, cost least. Returns no levels if zeros are best.
-    pub fn code(&self, plane: usize, size: TxSize, residual: &[f32]) -> (f32, Option<Vec<i32>>) {
-        let coefs = forward_dct(size, residual);
+    pub fn code(&self, plane: usize, size: TxSize, residual: &[f32]) -> (f32, Option<Levels>) {
+        let empty = self.empty_cost(plane, residual);
+        let (coefs, lost) = forward(size, (Tx1d::Dct, Tx1d::Dct), residual);
+        let (cost, levels) = self.levels(plane, size, &coefs, lost);
+        let levels =
+            levels.map(|values| Levels { values, tx_type: DCT, secondary: None, luma: None });
+        if cost < empty { (cost, levels) } else { (empty, None) }
+    }
+
+    /// [`Self::code`] for luma, with the best type of transform. `intra` are the mode and the
+    /// angle of a block with intra prediction.
+    pub fn code_luma(
+        &self,
+        size: TxSize,
+        intra: Option<(u8, i8)>,
+        residual: &[f32],
+    ) -> (f32, Option<Levels>) {
+        let empty = self.empty_cost(0, residual);
+        let mut best: (f32, Option<Levels>) = (empty, None);
+        let steps = self.orthonormal_steps(0, size);
+        for (tx_type, symbols) in transform_types(size, intra) {
+            let kind = TxKind::from_tx_type(tx_type.into(), size, false);
+            let Some(TxKind::Lossy { row, col }) = kind.filter(|_| tx_type <= LAST_TX_TYPE) else {
+                continue;
+            };
+            let (coefs, lost) = forward(size, (row, col), residual);
+            let type_bits = if tx_type == DCT { 1.0 } else { 4.0 };
+            let mut consider =
+                |coefs: &[f32], lost: f32, secondary: Option<Secondary>, has: Option<usize>| {
+                    let (cost, levels) = self.levels(0, size, coefs, lost);
+                    let bits = type_bits + if secondary.is_some() { 4.0 } else { 0.5 };
+                    let cost = cost + self.lambda * bits;
+                    let Some(values) = levels.filter(|_| cost < best.0) else { return };
+                    // Intra blocks with only the first coefficient always have the DCT.
+                    let is_simple = tx_type == DCT && secondary.is_none();
+                    if is_simple || intra.is_none() || values[1..].iter().any(|&v| v != 0) {
+                        let secondary_symbols = has.map(|count| match secondary {
+                            Some(secondary) => (secondary.kind, secondary.set, count),
+                            None => (0, 0, count),
+                        });
+                        let luma = Some(LumaTransform { symbols, secondary: secondary_symbols });
+                        best = (cost, Some(Levels { values, tx_type, secondary, luma }));
+                    }
+                };
+            let adst = tx_type == ADST;
+            let mode = intra.filter(|(mode, _)| *mode != mode::PAETH && (tx_type == DCT || adst));
+            let Some((mode, delta)) = mode else {
+                consider(&coefs, lost, None, None);
+                continue;
+            };
+            let count = secondary::count(size, adst);
+            consider(&coefs, lost, None, Some(count));
+            let mode = mode::angle(mode, delta)
+                .map_or(mode, |angle| mode::wide_angle(mode, size.dims(), angle).0);
+            // The one that seems to keep most with few coefficients. Sets are ordered by how
+            // likely they are for the mode.
+            let mut found = Vec::new();
+            for set in 0..if adst { 4 } else { 2 } {
+                for kind in 1..=3 {
+                    let secondary = Secondary { kind, set, adst, mode };
+                    let (coefs, more) = secondary::forward(size, &secondary, &coefs);
+                    let lost = lost + more;
+                    let value = |v: &f32| (v * v - 5.0 * self.lambda).max(0.0);
+                    let gain: f32 =
+                        coefs.iter().filter(|v| v.abs() > 0.6 * steps[1]).map(value).sum();
+                    found.push((gain, secondary, coefs, lost));
+                }
+            }
+            let best = found.iter().max_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((_, secondary, coefs, lost)) = best {
+                consider(coefs, *lost, Some(*secondary), Some(count));
+            }
+        }
+        best
+    }
+
+    /// Chooses the levels of coefficients. Also returns the cost, which includes the squared errors
+    /// `lost`.
+    fn levels(
+        &self,
+        plane: usize,
+        size: TxSize,
+        coefs: &[f32],
+        lost: f32,
+    ) -> (f32, Option<Vec<i32>>) {
         let steps = self.orthonormal_steps(plane, size);
         let (w, h) = size.coded_dims();
         // Two more columns and rows make sure that there are neighbours.
@@ -124,16 +224,16 @@ impl Quantizers {
                 levels[at] = best.1 as i32;
             }
         }
-        let empty = self.empty_cost(plane, residual);
         if !has_levels || cost >= 0.0 {
-            return (empty, None);
+            return (f32::INFINITY, None);
         }
         let mut result = Vec::with_capacity(w * h);
         for (levels, coefs) in levels.chunks(stride).zip(coefs.chunks(w)) {
             let signed = |(&level, &coef): (&i32, &f32)| if coef < 0.0 { -level } else { level };
             result.extend(levels.iter().zip(coefs).map(signed));
         }
-        (empty + cost, Some(result))
+        let distortion = weight * (coefs.iter().map(|v| v * v).sum::<f32>() + lost);
+        (distortion + cost + self.lambda * EMPTY_BITS, Some(result))
     }
 
     /// The cost of a block without coefficients.
@@ -325,7 +425,7 @@ impl<'a> Coder<'a> {
         let smooth = (above.y_smooth, left.y_smooth);
         let luma_prediction = prediction(&luma, false, modes.y_mode, modes.angle_delta, smooth);
         intra::predict(&mut self.planes[0], &luma, &luma_prediction);
-        let levels = self.reconstruct(0, &luma);
+        let levels = self.reconstruct(0, &luma, Some((modes.y_mode, modes.angle_delta)));
 
         let smooth = (above.uv_smooth, left.uv_smooth);
         let mut choice = modes.chroma;
@@ -351,10 +451,10 @@ impl<'a> Coder<'a> {
                 }
             }
         }
-        self.symbols_of(false, 0, tx_size(&luma), &levels);
+        self.symbols_of(false, tx_size(&luma), &levels);
         for plane in 1..=2 {
-            let levels = self.reconstruct(plane, &chroma);
-            self.symbols_of(false, plane, tx_size(&chroma), &levels);
+            let levels = self.reconstruct(plane, &chroma, None);
+            self.symbols_of(false, tx_size(&chroma), &levels);
         }
 
         Coded {
@@ -440,11 +540,13 @@ impl<'a> Coder<'a> {
         let area = (at, (size.width(), size.height()));
         let candidates = self.mv_candidates(at, size);
         let quant = self.quant;
+        let code = |plane: usize, residual: &[f32]| match (plane, tx_of(area.1, plane > 0)) {
+            (0, tx) => quant.code_luma(tx, None, residual),
+            (_, tx) => quant.code(plane, tx, residual),
+        };
         let cost = |mv: Mv| {
             let residuals = inter.residuals(self.source, self.bit_depth, area, mv);
-            let cost = |(plane, residual): (usize, &Vec<f32>)| {
-                quant.code(plane, tx_of(area.1, plane > 0), residual).0
-            };
+            let cost = |(plane, residual): (usize, &Vec<f32>)| code(plane, residual).0;
             (residuals.iter().enumerate().map(cost).sum::<f32>(), residuals)
         };
         // The vectors of the blocks around take fewer bits.
@@ -467,9 +569,7 @@ impl<'a> Coder<'a> {
         }
         let (_, motion, mv, residuals) = best;
 
-        let levels: [_; 3] = std::array::from_fn(|plane| {
-            quant.code(plane, tx_of(area.1, plane > 0), &residuals[plane]).1
-        });
+        let levels: [_; 3] = std::array::from_fn(|plane| code(plane, &residuals[plane]).1);
         let skip = levels.iter().all(|levels| levels.is_none());
         self.symbols.is_inter(true);
         self.symbols.skip(skip);
@@ -487,7 +587,7 @@ impl<'a> Coder<'a> {
             });
             if !skip {
                 let size = tx_of((size.width(), size.height()), plane > 0);
-                self.symbols_of(true, plane, size, levels);
+                self.symbols_of(true, size, levels);
                 self.add_residual(plane, (x, y), size, levels);
             }
         }
@@ -495,23 +595,27 @@ impl<'a> Coder<'a> {
     }
 
     /// Codes the residual of a block whose prediction is in place. Returns the levels.
-    fn reconstruct(&mut self, plane: usize, site: &Site) -> Option<Vec<i32>> {
+    fn reconstruct(
+        &mut self,
+        plane: usize,
+        site: &Site,
+        luma_mode: Option<(u8, i8)>,
+    ) -> Option<Levels> {
         let size = tx_size(site);
         let residual = residual(&self.source[plane], &self.planes[plane], site);
-        let levels = self.quant.code(plane, size, &residual).1;
+        let (_, levels) = match luma_mode {
+            Some(_) => self.quant.code_luma(size, luma_mode, &residual),
+            None => self.quant.code(plane, size, &residual),
+        };
         self.add_residual(plane, (site.x, site.y), size, &levels);
         levels
     }
 
-    fn symbols_of(
-        &mut self,
-        is_inter: bool,
-        plane: usize,
-        size: TxSize,
-        levels: &Option<Vec<i32>>,
-    ) {
+    fn symbols_of(&mut self, is_inter: bool, size: TxSize, levels: &Option<Levels>) {
         match levels {
-            Some(levels) => self.symbols.coefs(is_inter, plane > 0, size, levels),
+            Some(levels) => {
+                self.symbols.coefs(is_inter, levels.luma, size, &levels.values);
+            }
             None => self.symbols.no_coefs(),
         }
     }
@@ -522,11 +626,15 @@ impl<'a> Coder<'a> {
         plane: usize,
         (x, y): (usize, usize),
         size: TxSize,
-        levels: &Option<Vec<i32>>,
+        levels: &Option<Levels>,
     ) {
         let Some(levels) = levels else { return };
-        let coefs = self.quant.dequantize(plane, size, levels);
-        let kind = TxKind::Lossy { row: Tx1d::Dct, col: Tx1d::Dct };
+        let mut coefs = self.quant.dequantize(plane, size, &levels.values);
+        if let Some(secondary) = &levels.secondary {
+            secondary::inverse(size, secondary, self.bit_depth, &mut coefs);
+        }
+        let kind =
+            TxKind::from_tx_type(levels.tx_type.into(), size, false).expect("was used before");
         let target = &mut self.planes[plane];
         let stride = target.stride;
         inverse_add(size, kind, self.bit_depth, &coefs, target.block_mut(x, y), stride);

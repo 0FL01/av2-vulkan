@@ -33,7 +33,8 @@ still run on the CPU, with one task per superblock.
 
 Used of AV2: all angles and smooth modes of intra prediction with edge filters and IBP, chroma
 from luma of all kinds, a quantizer of its own for chroma, CDFs from the last frame, one
-reference frame, vectors of 1/4 sample, the DCT with 4 to 64 samples, deblocking, and CDEF
+reference frame, vectors of 1/4 sample, transforms with 4 to 64 samples (DCT
+and both directions of the ADST, with a secondary transform for intra blocks), deblocking, and CDEF
 with one strength per frame. The sequence turns all other tools off.
 
 `ForwardPass` in `crates/av2-gpu`, the forward DCT and quantization on the GPU, has the scale
@@ -48,16 +49,19 @@ range that both reach. The clips are small and short, because this build of AVM 
 
 | 320x192, 6 frames | luma | chroma |
 | --- | --- | --- |
-| a | 6% | -20% |
-| b | 2% | 7% |
-| c | -2% | 2% |
+| a | -2% | -24% |
+| b | -6% | -1% |
+| c | -9% | -6% |
+
+With `--cpu-used=5` AVM itself needs about 1% less luma data than with 9, and with 2 about 12%
+less for luma and 14% less for chroma. So this encoder is between those two.
 
 Earlier versions of this encoder had a wrong scale of the forward transform, which limited
 luma to about 34 dB on key frames of the same film.
 
 ## What is missing
 
-- transform types besides the DCT, and transform partitions
+- transforms with an identity, and transform partitions
 - blocks with three or four parts, or with sides of 4 samples
 - more reference frames, compound prediction, and warped motion
 - the analysis and the reconstruction on the GPU
