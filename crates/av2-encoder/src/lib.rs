@@ -317,6 +317,8 @@ pub struct Encoder {
     before: Option<[Plane; 3]>,
     /// The group before, which is not coded completely
     group: Option<Group>,
+    /// The group after it, which is prepared
+    next_group: Option<Group>,
     /// The order hint of the first picture of the next group
     next_hint: i32,
     /// The order hint of the picture that a decoder shows next
@@ -396,6 +398,7 @@ impl Encoder {
             key: None,
             before: None,
             group: None,
+            next_group: None,
             next_hint: 0,
             next_shown: 0,
             decoder: Decoder::default(),
@@ -450,22 +453,57 @@ impl Encoder {
     pub fn finish(&mut self) -> Result<Vec<Encoded>> {
         let is_empty = self.key.is_none() && self.waiting.is_empty();
         let mut encoded = if is_empty { Vec::new() } else { self.start_group()? };
+        self.code_next(&mut encoded)?;
         if let Some(mut group) = self.group.take() {
             self.code_groups(None, &mut group, usize::MAX, &mut encoded)?;
         }
         Ok(encoded)
     }
 
-    /// Codes the pictures that wait, except those that can be coded together with the next group,
-    /// and what is left of the last group.
+    /// Prepares the pictures that wait, and codes the group before them at the same time.
     fn start_group(&mut self) -> Result<Vec<Encoded>> {
         let mut encoded = Vec::new();
-        let mut group = self.prepare(&mut encoded)?;
-        let last = self.group.take();
-        let alone = group.alone();
-        self.code_groups(last, &mut group, alone, &mut encoded)?;
-        self.group = Some(group);
+        let (key, before) = (self.key.take(), self.before.take());
+        let pictures = std::mem::take(&mut self.waiting);
+        let first = if key.is_some() { 1 } else { self.next_hint };
+        self.next_hint = first + pictures.len() as i32;
+        self.before = pictures.last().or(key.as_ref()).cloned();
+        let last = key.as_ref().or(before.as_ref());
+        let (settings, sequence, device) =
+            (self.settings, self.sequence.clone(), self.device.clone());
+        let prepare = |code_key: &mut dyn FnMut(&Task) -> Result<()>| {
+            let place = (last, key.is_some(), first);
+            prepare(&settings, &sequence, device.as_deref(), place, pictures, code_key)
+        };
+        let group = if key.is_some() {
+            // Nothing else is left to code.
+            prepare(&mut |task| {
+                encoded.extend(self.encode_frames(std::slice::from_ref(task))?);
+                Ok(())
+            })?
+        } else {
+            std::thread::scope(|scope| {
+                let group = scope.spawn(|| prepare(&mut |_| Ok(())));
+                let coded = self.code_next(&mut encoded);
+                let group = group.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                coded.and(group)
+            })?
+        };
+        self.next_group = Some(group);
+        if self.settings.group == 1 {
+            self.code_next(&mut encoded)?;
+        }
         Ok(encoded)
+    }
+
+    /// Codes the next group, except the pictures that can be coded together with the one after it,
+    /// and what is left of the last group.
+    fn code_next(&mut self, encoded: &mut Vec<Encoded>) -> Result<()> {
+        let Some(mut group) = self.next_group.take() else { return Ok(()) };
+        let (last, alone) = (self.group.take(), group.alone());
+        self.code_groups(last, &mut group, alone, encoded)?;
+        self.group = Some(group);
+        Ok(())
     }
 
     /// Codes what is left of the group `last` together with `group`, and this until `end` lists of
@@ -492,64 +530,6 @@ impl Encoder {
             tasks.extend(steps.iter().map(|step| group.task(step, q_index)));
             encoded.extend(self.encode_frames(&tasks)?);
         }
-    }
-
-    /// Finds out what is needed to code the pictures that wait. Codes the key frame if there is
-    /// one.
-    fn prepare(&mut self, encoded: &mut Vec<Encoded>) -> Result<Group> {
-        let key = self.key.take();
-        let group = std::mem::take(&mut self.waiting);
-        let steps = if group.is_empty() { Vec::new() } else { coding_order(group.len()) };
-        let Settings { q_index, key_interval, group: size } = self.settings;
-        let before = self.before.take();
-        let first = key.as_ref().or(before.as_ref());
-        let sources: Vec<&[Plane; 3]> = first.into_iter().chain(&group).collect();
-        let has_filter = size > 1 && !group.is_empty();
-        if has_filter && first.is_none() {
-            return Err(Error::Unsupported("a group without a key frame"));
-        }
-        let header = FrameHeader::simple_key_frame(&self.sequence, q_index)?;
-        let step = recon::Quantizers::new(&header, q_index, recon::LAMBDA).step();
-        let bit_depth = self.sequence.bit_depth.into();
-        let mut weights = Vec::new();
-        if has_filter {
-            let pictures: Vec<&Plane> = sources.iter().map(|planes| &planes[0]).collect();
-            let device = self.device.as_deref();
-            weights = importance::weights(&pictures, &steps.concat(), bit_depth, step, device)?;
-        }
-        // A picture without noise
-        let device = self.device.clone();
-        let clean = |picture: usize| {
-            let range = if picture == 0 { KEY_FILTER_RANGE } else { FILTER_RANGE };
-            denoise::filter(&sources, picture, range, bit_depth, step, device.as_deref())
-        };
-        let clean_key = if has_filter && key.is_some() { Some(clean(0)?) } else { None };
-        let clean_later = || -> Result<Vec<Option<[Plane; 3]>>> {
-            // Those that many others need
-            let needs_it = |step: &&Step| has_filter && step.level < FILTERED_LEVELS;
-            let mut cleaned = vec![None; sources.len()];
-            for step in steps.iter().flatten().filter(needs_it) {
-                cleaned[step.offset] = Some(clean(step.offset)?);
-            }
-            Ok(cleaned)
-        };
-        // The key frame does not keep all processors busy.
-        let cleaned = std::thread::scope(|scope| {
-            let Some(key) = &key else { return clean_later() };
-            let later = scope.spawn(clean_later);
-            let is_copied = size == 1 && key_interval != 1;
-            let other = if is_copied { KEY_FRAME_BOOST } else { 0 };
-            let q_index = (q_index - boost(&weights, 0).unwrap_or(other)).max(1);
-            let source = clean_key.as_ref().unwrap_or(key);
-            let task = Task { source, q_index, order_hint: 0, is_reference: true };
-            encoded.extend(self.encode_frames(&[task])?);
-            self.next_hint = 1;
-            later.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        })?;
-        let first = self.next_hint;
-        self.next_hint += group.len() as i32;
-        self.before = group.last().cloned().or(key).or(before);
-        Ok(Group { pictures: group, cleaned, weights, first, steps, position: 0 })
     }
 
     /// The header of a frame, without in-loop filters.
@@ -824,4 +804,60 @@ impl Encoder {
         }
         Ok(Encoded { data, is_key, order_hint: task.order_hint, planes, picture })
     }
+}
+
+/// Finds out what is needed to code pictures, and calls `code_key` for the key frame before them if
+/// there is one. The place of the group is the picture before it, whether that is a key frame that
+/// is not coded, and the order hint of the first picture.
+fn prepare(
+    settings: &Settings,
+    sequence: &SequenceHeader,
+    device: Option<&Passes>,
+    (last, is_key, first): (Option<&[Plane; 3]>, bool, i32),
+    group: Vec<[Plane; 3]>,
+    code_key: &mut dyn FnMut(&Task) -> Result<()>,
+) -> Result<Group> {
+    let steps = if group.is_empty() { Vec::new() } else { coding_order(group.len()) };
+    let Settings { q_index, key_interval, group: size } = *settings;
+    let sources: Vec<&[Plane; 3]> = last.into_iter().chain(&group).collect();
+    let has_filter = size > 1 && !group.is_empty();
+    if has_filter && last.is_none() {
+        return Err(Error::Unsupported("a group without a key frame"));
+    }
+    let header = FrameHeader::simple_key_frame(sequence, q_index)?;
+    let step = recon::Quantizers::new(&header, q_index, recon::LAMBDA).step();
+    let bit_depth = sequence.bit_depth.into();
+    let mut weights = Vec::new();
+    if has_filter {
+        let pictures: Vec<&Plane> = sources.iter().map(|planes| &planes[0]).collect();
+        weights = importance::weights(&pictures, &steps.concat(), bit_depth, step, device)?;
+    }
+    // A picture without noise
+    let clean = |picture: usize| {
+        let range = if picture == 0 { KEY_FILTER_RANGE } else { FILTER_RANGE };
+        denoise::filter(&sources, picture, range, bit_depth, step, device)
+    };
+    let clean_key = if has_filter && is_key { Some(clean(0)?) } else { None };
+    let clean_later = || -> Result<Vec<Option<[Plane; 3]>>> {
+        // Those that many others need
+        let needs_it = |step: &&Step| has_filter && step.level < FILTERED_LEVELS;
+        let mut cleaned = vec![None; sources.len()];
+        for step in steps.iter().flatten().filter(needs_it) {
+            cleaned[step.offset] = Some(clean(step.offset)?);
+        }
+        Ok(cleaned)
+    };
+    // The key frame does not keep all processors busy.
+    let cleaned = std::thread::scope(|scope| {
+        let Some(key) = last.filter(|_| is_key) else { return clean_later() };
+        let later = scope.spawn(clean_later);
+        let is_copied = size == 1 && key_interval != 1;
+        let other = if is_copied { KEY_FRAME_BOOST } else { 0 };
+        let q_index = (q_index - boost(&weights, 0).unwrap_or(other)).max(1);
+        let source = clean_key.as_ref().unwrap_or(key);
+        let task = Task { source, q_index, order_hint: 0, is_reference: true };
+        code_key(&task)?;
+        later.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })?;
+    Ok(Group { pictures: group, cleaned, weights, first, steps, position: 0 })
 }
