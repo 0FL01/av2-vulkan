@@ -24,7 +24,7 @@ mod transform;
 
 use av2_bitstream::{
     CdefParams, ChromaFormat, CodedFrame, FrameHeader, MotionCandidates, ObuIter, ObuType,
-    ParsedFrame, SequenceHeader, TipFrameMode, interp_filter, write_obu, write_tiles,
+    ParsedFrame, SequenceHeader, TipFrameMode, interp_filter, motion_mode, write_obu, write_tiles,
 };
 use av2_decoder::{Decoder, Frame};
 use av2_dsp::plane::Plane;
@@ -270,6 +270,7 @@ impl Encoder {
         sequence.enable_tip_output = settings.group > 1;
         sequence.enable_tip_hole_fill = settings.group > 1;
         sequence.max_drl_bits = 1;
+        sequence.enabled_motion_modes |= 1 << motion_mode::DELTAWARP;
         sequence.df_par_bits = 3;
         sequence.num_ref_frames = SLOTS as u8;
         sequence.monotonic_output_order = settings.group == 1;
@@ -402,6 +403,10 @@ impl Encoder {
         header.refresh_frame_flags = if task.is_reference { 1 << self.oldest_slot() } else { 0 };
         header.immediate_output = task.order_hint == self.next_shown;
         header.implicit_output = !header.immediate_output;
+        if let Some(inter) = &mut header.inter {
+            inter.motion_modes = seq.enabled_motion_modes;
+            inter.allow_warpmv_mode = true;
+        }
         // The parser finds the references.
         let parsed = |data: &[u8]| {
             let obu = write_obu(ObuType::RegularTileGroup, data);

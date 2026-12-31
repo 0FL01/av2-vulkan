@@ -1,8 +1,8 @@
 //! Motion vectors: the reference frame between its samples, and the search in it. All vectors
 //! are rows and columns in units of 1/8 sample, and multiples of [`STEP`].
 use crate::{Error, SUPERBLOCK};
-use av2_bitstream::Motion;
 use av2_bitstream::ref_frame::TIP;
+use av2_bitstream::{Motion, WarpParams};
 use av2_dsp::inter::SUBPEL_FILTERS;
 use av2_dsp::plane::Plane;
 use av2_gpu::{MeBlock, MotionPass, RADIUS};
@@ -18,11 +18,13 @@ pub struct Vectors {
     /// the first.
     pub refs: [i8; 2],
     pub mvs: [Mv; 2],
+    /// Replaces the vector of a single reference
+    pub warp: Option<WarpParams>,
 }
 
 impl Vectors {
     pub fn single(reference: usize, mv: Mv) -> Self {
-        Self { refs: [reference as i8, -1], mvs: [mv, [0; 2]] }
+        Self { refs: [reference as i8, -1], mvs: [mv, [0; 2]], warp: None }
     }
 
     /// The references with their vectors
@@ -41,8 +43,8 @@ pub fn options(
     let mut options: Vec<(Motion, Vectors, f32)> = Vec::new();
     // Nothing is better than fewer bits for the same prediction.
     let mut add = |candidates: [usize; 2], predicted: [Mv; 2], is_new: [bool; 2]| {
-        let mut motion = Motion { refs, candidates, differences: [None; 2] };
-        let mut vectors = Vectors { refs, mvs: predicted };
+        let mut motion = Motion { refs, candidates, differences: [None; 2], warp: None };
+        let mut vectors = Vectors { refs, mvs: predicted, warp: None };
         let mut bits = NEAR_BITS[candidates[0]];
         if refs[1] >= 0 {
             bits += NEAR_BITS[candidates[1]];
@@ -87,6 +89,9 @@ pub fn options(
     }
     options
 }
+
+/// How many bits it takes to take over a warp
+pub const WARP_BITS: [f32; 4] = [3.5, 4.5, 5.5, 6.0];
 
 /// Vectors are in units of 1/4 sample.
 pub const STEP: i32 = 2;

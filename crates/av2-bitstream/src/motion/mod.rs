@@ -9,7 +9,7 @@ mod warp;
 
 use crate::{inter_mode::*, motion_mode, ref_frame::*, *};
 use av2_dsp::inter::wedge_mask;
-pub use candidates::MotionCandidates;
+pub use candidates::{MotionCandidates, Moved};
 pub use field::MotionField;
 use field::{Trajectories, project};
 use stack::{Target, lower_precision};
@@ -318,6 +318,8 @@ impl<'a> MotionDeriver<'a> {
     }
 }
 
+type WarpBanks = [SmallBank<WarpParams, BANK_SIZE>; REFS_PER_FRAME];
+
 /// Derives the motion of the blocks of a frame one after the other.
 pub struct BlockDeriver<'d, 'a> {
     frame: &'d CodedFrame,
@@ -336,7 +338,7 @@ pub struct BlockDeriver<'d, 'a> {
     /// RefMvBankParams, the oldest entry first.
     mv_banks: [SmallBank<BankEntry, BANK_SIZE>; 9],
     /// WarpBankParams for each reference
-    warp_banks: [SmallBank<WarpParams, BANK_SIZE>; REFS_PER_FRAME],
+    warp_banks: WarpBanks,
     /// WarpBankHits, RefMvBankHits, RefMvRemainHits, RefMvUnitHits
     warp_hits: u32,
     mv_hits: u32,
@@ -441,11 +443,8 @@ impl<'d, 'a> BlockDeriver<'d, 'a> {
 
     /// The end of decode_block()
     fn update_banks(&mut self, index: usize) {
+        self.update_warp_bank(index);
         let block = &self.frame.parsed.blocks[index];
-        if let Some(&params) = self.motion.warp_params(index) {
-            let compound = is_reference(block.inter.ref_frame[1]);
-            self.add_to_warp_bank(block.inter.ref_frame, params, 1 + usize::from(compound));
-        }
         if !self.frame.sequence.enable_refmvbank || self.mv_hits >= MAX_BANK_HITS || !block.has_luma
         {
             return;
@@ -463,6 +462,13 @@ impl<'d, 'a> BlockDeriver<'d, 'a> {
             self.remaining_hits -= 1;
             self.unit_hits += 1;
             self.add_to_mv_bank(block, index);
+        }
+    }
+
+    fn update_warp_bank(&mut self, index: usize) {
+        if let Some(&params) = self.motion.warp_params(index) {
+            let refs = self.frame.parsed.blocks[index].inter.ref_frame;
+            self.add_to_warp_bank(refs, params, 1 + usize::from(is_reference(refs[1])));
         }
     }
 

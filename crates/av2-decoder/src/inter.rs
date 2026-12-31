@@ -731,49 +731,17 @@ impl<'a> InterPredictor<'a> {
         precision: Precision,
     ) -> Vec<i32> {
         let plane = self.reference(reference, r.plane);
-        let ss = self.subsampling(r.plane);
+        let warp = Warp { plane, params: *params, ss: self.subsampling(r.plane), precision };
+        let limits = self.warp_limits(&self.frame.parsed.blocks[unit.block]);
         let scales = self.header.scales[reference as usize];
-        let warp = Warp { plane, params: *params, ss, precision };
-        let mut predicted = vec![0; r.w * r.h];
-        let scaled = self.header.is_scaled(reference as usize);
-        let shear = Shear::new(params).filter(|_| r.w >= 8 && r.h >= 8 && !scaled);
-        if let Some(shear) = shear {
-            let shear = [shear.alpha, shear.beta, shear.gamma, shear.delta];
-            for y in (0..r.h).step_by(8) {
-                for x in (0..r.w).step_by(8) {
-                    let dst = &mut predicted[y * r.w + x..];
-                    warp.block_8x8((r.x + x, r.y + y), shear, dst, r.w);
-                }
-            }
-            return predicted;
-        }
-        let b = &self.frame.parsed.blocks[unit.block];
-        let [rows, cols] = self.warp_limits(b);
-        let (w, h) = (r.w.min(8), r.h.min(8));
-        for y in (0..r.h).step_by(4) {
-            for x in (0..r.w).step_by(4) {
-                // The samples that can be read depend on the motion of 8x8 blocks.
-                let part = Rect { x: r.x + (x & !7), y: r.y + (y & !7), w, h, ..*r };
-                let center = [(part.y + h / 2) << ss.1, (part.x + w / 2) << ss.0];
-                let mv = warp_mv_floor(params, center[0] as i32, center[1] as i32);
-                let mv = [mv[0].clamp(rows.0, rows.1), mv[1].clamp(cols.0, cols.1)];
-                let position = self.position(&part, reference, Vectors::Eighths([mv; 2]), 0);
-                let bounds = Bounds::of(plane).around_long(&position, (w, h));
-                let dst = &mut predicted[y * r.w + x..];
-                warp.block_4x4((r.x + x, r.y + y), &bounds, scales, dst, r.w);
-            }
-        }
-        predicted
+        let scales = self.header.is_scaled(reference as usize).then_some(scales);
+        warped(&warp, ((r.x, r.y), (r.w, r.h)), scales, limits)
     }
 
-    /// The limits of clamp_mv_row() and clamp_mv_col() for a warp.
     fn warp_limits(&self, b: &Block) -> [(i32, i32); 2] {
-        let limits = |at: u16, size4: usize, end: u32| {
-            let (at, border) = (i32::from(at), 128);
-            (-(at + size4 as i32) * 32 - border, (end as i32 - at) * 32 + border)
-        };
+        let (at, size) = ((b.mi_row.into(), b.mi_col.into()), (b.size.h4(), b.size.w4()));
         let h = &self.frame.header;
-        [limits(b.mi_row, b.size.h4(), h.mi_rows), limits(b.mi_col, b.size.w4(), h.mi_cols)]
+        warp_limits(at, size, (h.mi_rows as usize, h.mi_cols as usize))
     }
 
     /// The save subpu size process, section 7.13.3.15.
@@ -981,4 +949,56 @@ fn store(plane: &mut Plane, r: &Rect, value: impl Fn(usize, usize) -> u16) {
             *sample = value(i, j);
         }
     }
+}
+
+/// The warped prediction of a block at a position of the plane. `scales` are present if the
+/// reference has another size than the frame, and `limits` are [`warp_limits`].
+pub fn warped(
+    warp: &Warp,
+    ((left, top), (width, height)): ((usize, usize), (usize, usize)),
+    scales: Option<[i32; 2]>,
+    [rows, cols]: [(i32, i32); 2],
+) -> Vec<i32> {
+    let mut predicted = vec![0; width * height];
+    let is_simple = width >= 8 && height >= 8 && scales.is_none();
+    if let Some(shear) = Shear::new(&warp.params).filter(|_| is_simple) {
+        let shear = [shear.alpha, shear.beta, shear.gamma, shear.delta];
+        for y in (0..height).step_by(8) {
+            for x in (0..width).step_by(8) {
+                let dst = &mut predicted[y * width + x..];
+                warp.block_8x8((left + x, top + y), shear, dst, width);
+            }
+        }
+        return predicted;
+    }
+    let scales = scales.unwrap_or([UNSCALED; 2]);
+    let (w, h) = (width.min(8), height.min(8));
+    for y in (0..height).step_by(4) {
+        for x in (0..width).step_by(4) {
+            // The samples that can be read depend on the motion of 8x8 blocks.
+            let part = (left + (x & !7), top + (y & !7));
+            let center = [(part.1 + h / 2) << warp.ss.1, (part.0 + w / 2) << warp.ss.0];
+            let mv = warp_mv_floor(&warp.params, center[0] as i32, center[1] as i32);
+            let mv = [mv[0].clamp(rows.0, rows.1), mv[1].clamp(cols.0, cols.1)];
+            let position = Position::new(part, inter::displacement(mv, warp.ss), scales);
+            let bounds = Bounds::of(warp.plane).around_long(&position, (w, h));
+            let dst = &mut predicted[y * width + x..];
+            warp.block_4x4((left + x, top + y), &bounds, scales, dst, width);
+        }
+    }
+    predicted
+}
+
+/// The limits of clamp_mv_row() and clamp_mv_col() for the warp of a block. Everything is in
+/// units of 4x4 samples: rows, then columns.
+pub fn warp_limits(
+    (row, col): (usize, usize),
+    (h4, w4): (usize, usize),
+    (rows, cols): (usize, usize),
+) -> [(i32, i32); 2] {
+    let limits = |at: usize, size: usize, end: usize| {
+        let border = 128;
+        (-((at + size) as i32) * 32 - border, (end as i32 - at as i32) * 32 + border)
+    };
+    [limits(row, h4, rows), limits(col, w4, cols)]
 }

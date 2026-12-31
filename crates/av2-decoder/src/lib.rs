@@ -10,7 +10,7 @@ pub mod grain;
 mod inter;
 pub mod recon;
 
-pub use inter::{SubPu, SubPus, copy, plan};
+pub use inter::{SubPu, SubPus, copy, plan, warp_limits, warped};
 
 use av2_bitstream::*;
 use av2_dsp::plane::Plane;

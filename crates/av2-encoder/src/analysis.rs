@@ -5,11 +5,12 @@ use crate::recon::{Levels, Quantizers};
 use crate::transform::satd;
 use av2_bitstream::ref_frame::TIP;
 use av2_bitstream::{
-    BlockPartition, BlockSize, Cfl, Motion, MotionCandidates, UNSCALED, interp_filter,
-    likely_y_modes, tip_part,
+    BlockPartition, BlockSize, Cfl, DEFAULT_WARP_PARAMS, Motion, MotionCandidates, Moved, UNSCALED,
+    WarpParams, interp_filter, likely_y_modes, tip_part,
 };
+use av2_decoder::warp_limits;
 use av2_dsp::cfl::{self, Alpha};
-use av2_dsp::inter::{self, Bounds, Position, Precision};
+use av2_dsp::inter::{self, Bounds, Position, Precision, Warp};
 use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
 use av2_dsp::plane::Plane;
 use av2_dsp::transform::TxSize;
@@ -476,6 +477,27 @@ impl Inter<'_> {
         result
     }
 
+    /// The samples of a block with a warp
+    fn warped(
+        &self,
+        plane: usize,
+        bit_depth: u32,
+        (at, size): ((usize, usize), (usize, usize)),
+        reference: i8,
+        params: WarpParams,
+    ) -> Vec<u16> {
+        let ss = u32::from(plane > 0);
+        let planes = self.sources[reference as usize].planes;
+        let units = |(x, y): (usize, usize)| (y << ss >> 2, x << ss >> 2);
+        let picture = (planes[0].height / 4, planes[0].width / 4);
+        let limits = warp_limits(units(at), units(size), picture);
+        let precision = Precision::Single;
+        let warp = Warp { plane: &planes[plane], params, ss: (ss, ss), precision };
+        let max = (1 << bit_depth) - 1;
+        let samples = av2_decoder::warped(&warp, (at, size), None, limits).into_iter();
+        samples.map(|v| v.clamp(0, max) as u16).collect()
+    }
+
     /// The predicted samples. The position and the size are in samples of the plane.
     pub fn prediction(
         &self,
@@ -487,6 +509,9 @@ impl Inter<'_> {
         let [first, second] = vectors.refs;
         if first == TIP {
             return self.interpolation(plane, bit_depth, (at, size), vectors.mvs[0]);
+        }
+        if let Some(params) = vectors.warp {
+            return self.warped(plane, bit_depth, (at, size), first, params);
         }
         if plane == 0 && second < 0 && vectors.mvs[0].iter().all(|v| v % motion::STEP == 0) {
             let reference = self.sources[first as usize].search.reference;
@@ -532,6 +557,12 @@ struct State {
 }
 
 impl State {
+    fn start_superblock(&mut self, at: (usize, usize)) {
+        if let Some(candidates) = &mut self.candidates {
+            candidates.start_superblock((at.1 / 4, at.0 / 4));
+        }
+    }
+
     /// Forgets the blocks in an area, but not the first `count` of the frame.
     fn forget(&mut self, count: usize, at: (usize, usize), size: BlockSize) {
         self.field.fill(at, size, None);
@@ -548,7 +579,9 @@ impl State {
                 self.field.fill(at, size, Some(choice));
                 if let Some(candidates) = &mut self.candidates {
                     let motion = match choice {
-                        Choice::Inter(vectors, _) => Some((vectors.refs, vectors.mvs)),
+                        Choice::Inter(Vectors { refs, mvs, warp }, _) => {
+                            Some(Moved { refs, mvs, warp })
+                        }
                         Choice::Intra(_) => None,
                     };
                     candidates.push((at.1 / 4, at.0 / 4), size, motion);
@@ -623,6 +656,7 @@ impl<'a> Analysis<'a> {
                 .into_par_iter()
                 .map(|at| {
                     let mut state = state.clone();
+                    state.start_superblock(at);
                     let quant = &self.quants[at.1 / SUPERBLOCK * columns + at.0 / SUPERBLOCK];
                     let tree = Self { quant, ..*self }.superblock(&mut state, at);
                     (at, tree, copy(&state.planes, at, BlockSize::B64X64))
@@ -630,7 +664,11 @@ impl<'a> Analysis<'a> {
                 .collect();
             for (at, tree, samples) in done {
                 paste(&mut state.planes, at, BlockSize::B64X64, &samples);
+                state.start_superblock(at);
                 state.store(&tree);
+                if let Some(candidates) = &mut state.candidates {
+                    candidates.finish_superblock((at.1 / 4, at.0 / 4));
+                }
                 trees[at.1 / SUPERBLOCK * columns + at.0 / SUPERBLOCK] = Some(tree);
             }
         }
@@ -891,9 +929,32 @@ impl<'a> Analysis<'a> {
             let base = reference_bits.single(reference);
             consider(Vectors::single(reference, searches[reference].1), base, OPTIONS);
         }
+        let mut warped: Vec<Block> = Vec::new();
+        for &reference in order.iter().take(2) {
+            let base = reference_bits.single(reference);
+            let warps = candidates.warps((at.1 / 4, at.0 / 4), size, reference as i8);
+            for (i, (mv, params)) in warps.into_iter().enumerate() {
+                // The others are no better than vectors.
+                let is_warp = params[2..] != DEFAULT_WARP_PARAMS[2..];
+                let refs = [reference as i8, -1];
+                let vectors = Vectors { refs, mvs: [mv, [0; 2]], warp: Some(params) };
+                if !is_warp || warped.iter().any(|known| known.vectors == vectors) {
+                    continue;
+                }
+                let trial = self.with_vectors(inter, at, size, &vectors);
+                let cost = trial.cost + self.quant.lambda * (base + motion::WARP_BITS[i]);
+                let motion = Motion {
+                    refs,
+                    candidates: [0; 2],
+                    differences: [None; 2],
+                    warp: Some(i as u8),
+                };
+                warped.push(Block { cost, vectors, motion, trial });
+            }
+        }
         if inter.has_tip {
             let wanted = find([TIP, -1]).into_iter().next().map_or([0; 2], |found| found[0]);
-            let wanted = Vectors { refs: [TIP, -1], mvs: [wanted, [0; 2]] };
+            let wanted = Vectors { refs: [TIP, -1], mvs: [wanted, [0; 2]], warp: None };
             consider(wanted, reference_bits.tip(), OPTIONS);
         }
         // The best one with the best one from the other side in time
@@ -910,11 +971,12 @@ impl<'a> Analysis<'a> {
                     let search = &inter.sources[pair[list]].search;
                     mvs[list] = search.with_other(at, dims, &other, &near[pair[list]], mvs[list]);
                 }
-                Vectors { refs, mvs }
+                Vectors { refs, mvs, warp: None }
             });
             consider(vectors, reference_bits.pair(pair), OPTIONS);
         }
-        best.expect("there is a reference")
+        let blocks = warped.into_iter().chain(best);
+        blocks.min_by(|a, b| a.cost.total_cmp(&b.cost)).expect("there is a reference")
     }
 
     fn with_vectors(

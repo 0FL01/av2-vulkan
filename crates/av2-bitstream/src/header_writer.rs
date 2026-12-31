@@ -642,6 +642,8 @@ impl FrameHeader {
         }
         w.flag(false); // interpolation filter: fixed
         w.f(2, 0); // EIGHTTAP
+        require(!seq.frame_motion_modes_present, "motion modes of a frame")?;
+        require(inter.motion_modes == seq.enabled_motion_modes, "motion modes")?;
         w.flag(self.disable_cdf_update);
 
         require(seq.tile_info.is_none(), "tiles of the sequence")?;
@@ -683,6 +685,9 @@ impl FrameHeader {
         // frame_reference_mode() and skip_mode_params().
         w.flag(inter.reference_select);
         w.flag(false);
+        if inter.motion_modes >> crate::motion_mode::DELTAWARP & 1 != 0 {
+            w.flag(inter.allow_warpmv_mode);
+        }
         w.f(2, self.reduced_tx_set.into());
         require(!seq.film_grain_params_present, "film grain")?;
         if has_many_tiles {

@@ -63,6 +63,8 @@ pub struct Motion {
     /// What is added to the candidate, in units of 1/8 sample: row, column. Without it, the vector
     /// is that of the candidate.
     pub differences: [Option<[i32; 2]>; 2],
+    /// The index of a warp that the block takes over (WARPMV), instead of all but the reference
+    pub warp: Option<u8>,
 }
 
 impl TileSymbols {
@@ -167,10 +169,10 @@ impl TileSymbols {
         }
     }
 
-    /// The references and the motion vectors of a block. Needs a frame without warped motion,
-    /// whose blocks have at least 8x8 samples.
+    /// The references and the motion vectors of a block, which has at least 8x8 samples. Warps can
+    /// only be those of candidates.
     pub fn motion(&mut self, header: &InterHeader, motion: &Motion) {
-        let Motion { refs, candidates, differences } = *motion;
+        let Motion { refs, candidates, differences, warp } = *motion;
         let new = || differences.into_iter().flatten();
         let compound = refs[1] >= 0;
         let is_tip = refs[0] == ref_frame::TIP;
@@ -218,6 +220,20 @@ impl TileSymbols {
             self.push(usize::from(mode - NEAR_NEARMV));
             lists += usize::from(!is_new[0]);
         } else {
+            if header.allow_warpmv_mode {
+                self.push(warp.is_some().into());
+            }
+            if let Some(index) = warp {
+                // WARPMV
+                self.push(1);
+                self.unary(index.into(), 3);
+                if index < 2 {
+                    // Without a difference
+                    self.push(0);
+                }
+                // No inter-intra prediction
+                return self.push(0);
+            }
             self.push(if is_new[0] { usize::from(NEWMV - NEARMV) } else { 0 });
         }
         for &candidate in &candidates[..lists] {
