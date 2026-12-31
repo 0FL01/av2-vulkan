@@ -1,5 +1,6 @@
 //! Integer-pel motion estimation of the encoder, on the GPU: for each 64x64 luma
-//! block, the motion vector with the smallest SAD against the reference plane.
+//! block, the motion vector with the smallest SAD against the reference plane, and the same for
+//! each 16x16 block of smaller pictures.
 use crate::{
     Buffer, Context, Error, MemoryUse, Result,
     context::{ANY_ACCESS, Commands, HOST_READ, Submission, barrier},
@@ -9,6 +10,9 @@ use std::sync::Arc;
 
 /// The search radius in samples.
 pub const RADIUS: u32 = 16;
+
+/// The same for small pictures, where all vectors are tried
+pub const SMALL_RADIUS: u32 = 16;
 
 /// Mirrors `MeBlock` in shaders/me.comp.
 #[repr(C)]
@@ -43,7 +47,12 @@ impl MotionPass {
             return Err(Error::Limit("compute workgroup"));
         }
         Ok(Self {
-            program: Program::new(context, 3, 8, &[(shader!("me"), &[RADIUS, 64])])?,
+            program: Program::new(
+                context,
+                3,
+                8,
+                &[(shader!("me"), &[RADIUS, 64, 2, 0]), (shader!("me"), &[SMALL_RADIUS, 16, 1, 1])],
+            )?,
             context: context.clone(),
             planes: None,
             blocks: None,
@@ -53,9 +62,15 @@ impl MotionPass {
     }
 
     /// `planes` holds the current and reference planes packed as u16, two samples per
-    /// word. `blocks` carry their origins and plane offsets. Results land in `out`
-    /// (three values per block).
-    pub fn run(&mut self, planes: &[u16], blocks: &[MeBlock], out: &mut [i32]) -> Result<()> {
+    /// word. `blocks` carry their origins and plane offsets. Those from `small` on are blocks of
+    /// small pictures. Results land in `out` (three values per block).
+    pub fn run(
+        &mut self,
+        planes: &[u16],
+        blocks: &[MeBlock],
+        small: usize,
+        out: &mut [i32],
+    ) -> Result<()> {
         assert_eq!(out.len(), blocks.len() * 3);
         if blocks.is_empty() {
             return Ok(());
@@ -73,9 +88,10 @@ impl MotionPass {
         let count = blocks.len();
         self.submission.reset()?;
         self.submission.submit(0, [], |commands: Commands| {
-            self.program.bind(commands, 0);
-            self.program.push(commands, 0, &[0, count as i32]);
-            self.program.dispatch(commands, (count, 1));
+            for (shader, blocks) in [0..small, small..count].into_iter().enumerate() {
+                self.program.bind(commands, shader);
+                self.program.dispatch_range(commands, blocks);
+            }
             barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
         })?;
         self.submission.wait()?;

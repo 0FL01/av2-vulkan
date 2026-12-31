@@ -6,7 +6,7 @@ use av2_bitstream::ref_frame::TIP;
 use av2_bitstream::{Motion, WarpParams};
 use av2_dsp::inter::SUBPEL_FILTERS;
 use av2_dsp::plane::Plane;
-use av2_gpu::{MeBlock, MotionPass, RADIUS};
+use av2_gpu::{MeBlock, MotionPass, RADIUS, SMALL_RADIUS};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::sync::{Mutex, OnceLock};
@@ -113,7 +113,7 @@ const BORDER: usize = 80;
 /// Size of the blocks of the picture with a quarter of the width and height, and how far they
 /// are moved
 const COARSE_BLOCK: usize = SUPERBLOCK / 4;
-const COARSE_RADIUS: i32 = 16;
+const COARSE_RADIUS: i32 = SMALL_RADIUS as i32;
 
 /// Samples with a border of copies
 struct Extended {
@@ -192,6 +192,7 @@ pub struct Reference {
     max: i32,
     /// The samples themselves
     whole: Extended,
+    small: OnceLock<Vec<u16>>,
     /// The rows between the samples of each, before the columns are filtered, by the fraction of the
     /// column in units of 1/8
     rows: [OnceLock<Vec<i16>>; PHASES],
@@ -220,7 +221,16 @@ impl Reference {
             out[BORDER + plane.width..].fill(row[plane.width - 1]);
         }
         let max = (1 << bit_depth) - 1;
-        Self { size, max, whole, rows: Default::default(), phases: Vec::new() }
+        let (small, rows) = Default::default();
+        Self { size, max, whole, small, rows, phases: Vec::new() }
+    }
+
+    /// A quarter of the size, with a border
+    fn small(&self) -> &[u16] {
+        self.small.get_or_init(|| {
+            let size = (small_stride(self.size.0), self.size.1 / 4 + 2 * SMALL_BORDER);
+            smaller(&self.whole.data, self.whole.stride, size)
+        })
     }
 
     fn rows(&self, phase: usize) -> &[i16] {
@@ -390,18 +400,16 @@ impl<'a> Search<'a> {
     ) -> Result<Self, Error> {
         let (columns, rows) = (source.width / SUPERBLOCK, source.height / SUPERBLOCK);
         let count = columns * rows;
-        let near = match pass {
-            Some(pass) => near_on_device(pass, reference, source)?,
-            None => (0..count)
-                .into_par_iter()
-                .map(|i| {
+        let starts = match pass {
+            Some(pass) => starts_on_device(pass, reference, source)?,
+            None => {
+                let near = (0..count).into_par_iter().map(|i| {
                     let at = (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
                     near(reference, source, at)
-                })
-                .collect(),
+                });
+                near.zip(far(reference, source)).map(|(near, far)| [near, far]).collect()
+            }
         };
-        let far = far(&reference.whole, source);
-        let starts = near.into_iter().zip(far).map(|(near, far)| [near, far]).collect();
         Ok(Self { reference, source, starts, columns, lambda, step })
     }
 
@@ -585,52 +593,82 @@ fn near(reference: &Reference, source: &Plane, at: (usize, usize)) -> Mv {
     best.1
 }
 
-/// [`near`] for all superblocks
-fn near_on_device(
+/// [`near`] and [`far`] for all superblocks
+fn starts_on_device(
     pass: &Mutex<MotionPass>,
     reference: &Reference,
     source: &Plane,
-) -> Result<Vec<Mv>, Error> {
+) -> Result<Vec<[Mv; 2]>, Error> {
     let samples = &reference.whole;
-    let planes = [&source.data[..], &samples.data[..]].concat();
-    let mut blocks = Vec::new();
-    for by in (0..source.height).step_by(SUPERBLOCK) {
-        for bx in (0..source.width).step_by(SUPERBLOCK) {
-            blocks.push(MeBlock {
-                cur_base: 0,
-                ref_base: (source.data.len() + samples.index(0, 0)) as u32,
-                bx: bx as u32,
-                by: by as u32,
-                cur_stride: source.stride as u32,
-                ref_stride: samples.stride as u32,
-                dst: 3 * blocks.len() as u32,
-            });
+    let (small, small_stride) = (small_source(source), small_stride(source.width));
+    let small_reference = reference.small();
+    let planes = [&source.data[..], &samples.data[..], &small[..], small_reference];
+    let ends = planes.iter().scan(0, |end, plane| {
+        *end += plane.len();
+        Some(*end)
+    });
+    let ends: Vec<usize> = ends.collect();
+    let index = SMALL_BORDER * small_stride + SMALL_BORDER;
+    let mut blocks: Vec<MeBlock> = Vec::new();
+    for (size, cur, reference, strides) in [
+        (SUPERBLOCK, 0, ends[0] + samples.index(0, 0), (source.stride, samples.stride)),
+        (COARSE_BLOCK, ends[1], ends[2] + index, (source.width / 4, small_stride)),
+    ] {
+        for row in 0..source.height / SUPERBLOCK {
+            for column in 0..source.width / SUPERBLOCK {
+                blocks.push(MeBlock {
+                    cur_base: cur as u32,
+                    ref_base: reference as u32,
+                    bx: (column * size) as u32,
+                    by: (row * size) as u32,
+                    cur_stride: strides.0 as u32,
+                    ref_stride: strides.1 as u32,
+                    dst: 3 * blocks.len() as u32,
+                });
+            }
         }
     }
+    let planes = planes.concat();
     let mut results = vec![0; 3 * blocks.len()];
+    let count = blocks.len() / 2;
     // Nothing else happens while this is locked, so that no thread waits for itself.
-    lock(pass).run(&planes, &blocks, &mut results)?;
-    Ok(results.as_chunks::<3>().0.iter().map(|&[row, col, _]| [row * 8, col * 8]).collect())
+    lock(pass).run(&planes, &blocks, count, &mut results)?;
+    let (near, far) = results.as_chunks::<3>().0.split_at(count);
+    let start = |(near, far): (&[i32; 3], &[i32; 3])| {
+        [[near[0] * 8, near[1] * 8], [far[0] * 32, far[1] * 32]]
+    };
+    Ok(near.iter().zip(far).map(start).collect())
+}
+
+/// The averages of squares of 4x4 samples
+fn smaller(data: &[u16], stride: usize, (width, height): (usize, usize)) -> Vec<u16> {
+    let mut small = Vec::with_capacity(width * height);
+    for rows in data.chunks(4 * stride).take(height) {
+        let rows: [&[u16]; 4] = std::array::from_fn(|i| &rows[i * stride..][..4 * width]);
+        let rows = rows.map(|row| row.as_chunks::<4>().0);
+        small.extend((0..width).map(|x| {
+            let sum = |row: &[[u16; 4]]| row[x].iter().map(|&v| u32::from(v)).sum::<u32>();
+            (rows.into_iter().map(sum).sum::<u32>() >> 4) as u16
+        }));
+    }
+    small
+}
+
+const SMALL_BORDER: usize = BORDER / 4;
+
+fn small_stride(width: usize) -> usize {
+    width / 4 + 2 * SMALL_BORDER
+}
+
+fn small_source(source: &Plane) -> Vec<u16> {
+    smaller(&source.data, source.stride, (source.width / 4, source.height / 4))
 }
 
 /// The best vector of each superblock in a wider area, from smaller pictures.
-fn far(reference: &Extended, source: &Plane) -> Vec<Mv> {
-    let small = |data: &[u16], stride: usize, (width, height): (usize, usize)| -> Vec<u16> {
-        let mut small = Vec::with_capacity(width * height);
-        for rows in data.chunks(4 * stride).take(height) {
-            small.extend((0..width).map(|x| {
-                let sum =
-                    |row: &[u16]| row[4 * x..][..4].iter().map(|&v| u32::from(v)).sum::<u32>();
-                (rows.chunks(stride).map(sum).sum::<u32>() >> 4) as u16
-            }));
-        }
-        small
-    };
-    const SMALL_BORDER: usize = BORDER / 4;
+fn far(reference: &Reference, source: &Plane) -> Vec<Mv> {
     let (width, height) = (source.width / 4, source.height / 4);
-    let source = small(&source.data, source.stride, (width, height));
-    let stride = width + 2 * SMALL_BORDER;
-    let reference = small(&reference.data, reference.stride, (stride, height + 2 * SMALL_BORDER));
+    let (source, stride) = (small_source(source), small_stride(source.width));
+    let reference = reference.small();
     let (columns, rows) = (width / COARSE_BLOCK, height / COARSE_BLOCK);
     (0..columns * rows)
         .into_par_iter()
@@ -723,9 +761,10 @@ mod tests {
         flat.data.fill(90);
         for other in [&source, &flat] {
             let reference = Reference::new(other, 8);
-            let expected: Vec<Mv> =
-                (0..6).map(|i| near(&reference, &source, (i % 3 * 64, i / 3 * 64))).collect();
-            assert_eq!(near_on_device(&pass, &reference, &source).unwrap(), expected);
+            let near = (0..6).map(|i| near(&reference, &source, (i % 3 * 64, i / 3 * 64)));
+            let far = far(&reference, &source);
+            let expected: Vec<_> = near.zip(far).map(|(near, far)| [near, far]).collect();
+            assert_eq!(starts_on_device(&pass, &reference, &source).unwrap(), expected);
         }
     }
 }
