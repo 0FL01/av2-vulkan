@@ -34,6 +34,7 @@ pub use grain::GrainPass;
 pub use me::{MeBlock, MotionPass, RADIUS};
 pub use plan::{
     Found, INTRA_MODES, KINDS, Pair, PlanArea, PlanInput, PlanNumbers, PlanOutput, PlanPass,
+    UNKNOWN,
 };
 pub use transform::{RunTimes, TransformBatch, TransformPass};
 pub use trial::{

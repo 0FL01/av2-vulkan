@@ -1471,8 +1471,7 @@ impl<'a> Analysis<'a> {
         let mut residuals = vec![None; found.len()];
         for (i, (vectors, _, bits)) in found.iter().enumerate() {
             let estimate = *rough.entry(((at, size), *vectors)).or_insert_with(|| {
-                let residual =
-                    inter.residual(self.source, self.bit_depth, (at, dims), vectors, 0);
+                let residual = inter.residual(self.source, self.bit_depth, (at, dims), vectors, 0);
                 satd(residuals[i].insert(residual), dims.0)
             });
             order.push((estimate + lambda * bits, i));
@@ -1510,9 +1509,8 @@ impl<'a> Analysis<'a> {
         limit: f32,
     ) -> Trial {
         let dims = (size.width(), size.height());
-        let residual = |plane: usize| {
-            inter.residual(self.source, self.bit_depth, (at, dims), vectors, plane)
-        };
+        let residual =
+            |plane: usize| inter.residual(self.source, self.bit_depth, (at, dims), vectors, plane);
         let luma = luma.unwrap_or_else(|| residual(0));
         let satd = satd(&luma, dims.0);
         let (mut cost, levels) = self.quant.code_luma(tx_of(dims, false), None, &luma);
@@ -1520,8 +1518,7 @@ impl<'a> Analysis<'a> {
         let is_whole = cost < limit;
         if is_whole {
             for plane in 1..3 {
-                let (more, of_plane) =
-                    self.quant.code(plane, tx_of(dims, true), &residual(plane));
+                let (more, of_plane) = self.quant.code(plane, tx_of(dims, true), &residual(plane));
                 cost += more;
                 levels[plane] = of_plane;
             }

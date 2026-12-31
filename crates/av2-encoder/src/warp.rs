@@ -74,6 +74,15 @@ impl Target<'_> {
         let better = |a: Option<(f32, Fitted)>, b: Option<(f32, Fitted)>| {
             a.into_iter().chain(b).min_by(|a, b| a.0.total_cmp(&b.0))
         };
+        if known.is_some() && starts.len() > 1 {
+            // Only the best place to begin is worth the rounds.
+            let costs = starts.iter().enumerate().filter_map(|(i, &(model, moved))| {
+                Some((self.improve(&bases[0].1, near, model, moved, false, 0)?.0, i))
+            });
+            if let Some((_, i)) = costs.min_by(|a, b| a.0.total_cmp(&b.0)) {
+                starts = vec![starts[i]];
+            }
+        }
         let mut similar = None;
         for (model, moved) in starts {
             similar = better(similar, self.improve(&bases[0].1, near, model, moved, false, rounds));
@@ -82,14 +91,16 @@ impl Target<'_> {
         if let (Some(&(_, base)), Some((_, fitted))) = (bases.get(1), &similar)
             && let Some(params) = fitted.vectors.warp
         {
-            let fitted = Some((fitted.vectors.mvs[0], params));
+            let starts = match known {
+                Some(known) => vec![known],
+                None => {
+                    let fitted = Some((fitted.vectors.mvs[0], params));
+                    let starts = fitted.into_iter().chain(warp.copied());
+                    starts.map(|(mv, params)| (deviation(&params), samples(mv))).collect()
+                }
+            };
             let mut affine = None;
-            for (mv, params) in fitted.into_iter().chain(warp.copied()) {
-                let model = deviation(&params);
-                affine =
-                    better(affine, self.improve(&base, near, model, samples(mv), true, rounds));
-            }
-            if let Some((model, moved)) = known {
+            for (model, moved) in starts {
                 affine = better(affine, self.improve(&base, near, model, moved, true, rounds));
             }
             found.extend(affine.map(|(_, fitted)| fitted));
@@ -131,7 +142,10 @@ impl Target<'_> {
             let cost = satd.iter().sum::<f32>() + self.lambda * bits;
             let is_better = best.as_ref().is_none_or(|(known, _)| cost < *known);
             if is_better {
-                best = Some((cost, Fitted { delta, candidate, difference, vectors, bits, satd: satd[0] }));
+                best = Some((
+                    cost,
+                    Fitted { delta, candidate, difference, vectors, bits, satd: satd[0] },
+                ));
             } else if round > 1 {
                 break;
             }

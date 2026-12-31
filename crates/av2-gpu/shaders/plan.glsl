@@ -8,8 +8,9 @@ struct PlaneLayout {
     int height;
 };
 struct Found {
-    int mv;     // row in the low half, column in the high half, in units of 1/8 sample
-    float cost; // without the bits for the reference
+    int mv;      // row in the low half, column in the high half, in units of 1/8 sample
+    float cost;  // without the bits for the reference. At least UNKNOWN if the area was skipped
+    float error; // the squared error of luma
 };
 struct Pair {
     int references; // the first and 16 times the second, or -1
@@ -42,6 +43,7 @@ layout(std430, binding = 4) readonly buffer Numbers {
     float past[8]; // whether the reference is shown before the picture
     float intra_bits; // besides the coefficients
     float intra_most; // compared to the cost of motion
+    float divided_bits; // the fewest that it takes to divide an area
 };
 // For each superblock, area and reference
 layout(std430, binding = 5) buffer Vectors { Found found[]; };
@@ -65,6 +67,8 @@ layout(push_constant) uniform Push {
     int intra_layout;    // the first of what intra modes predict from
 };
 
+const float UNKNOWN = 1e30;
+
 const int MARGIN = 8;
 const int BORDER = 96;
 const float NEAR_BITS[3] = {1.4, 2.4, 3.4};
@@ -82,6 +86,18 @@ float difference_bits(ivec2 d) {
 
 int found_at(uint superblock, uint area, uint reference) {
     return int((superblock * area_count + area) * reference_count + reference);
+}
+
+// Whether no division of the area around this one can be better than the whole
+bool is_hopeless(uint superblock, uint area) {
+    if (area == 0) return false;
+    float least = UNKNOWN;
+    for (int i = 0; i < reference_count; i++) {
+        Found around = found[found_at(superblock, areas[area].y, i)];
+        if (around.cost < UNKNOWN) least = min(least, around.error);
+        else return true;
+    }
+    return weights[0] * least < lambda * divided_bits;
 }
 
 // The vectors that an area begins with: those of the areas around it, then those of the superblock

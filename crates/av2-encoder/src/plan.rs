@@ -7,17 +7,20 @@ use crate::trial::{Schedule, Shape};
 use crate::{Error, SUPERBLOCK};
 use av2_bitstream::{BlockSize, Partition};
 use av2_dsp::plane::Plane;
-use av2_gpu::{INTRA_MODES, PlanArea, PlanInput, PlanOutput, TrialInput, TrialOutput};
+use av2_gpu::{INTRA_MODES, PlanArea, PlanInput, PlanOutput, TrialInput, TrialOutput, UNKNOWN};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
 /// Ways to divide an area whose costs exceed the least by up to this part of it are tried, because
 /// the costs are only estimates.
 const MARGIN: f32 = 0.05;
+/// Areas are not divided if their squared error is worth fewer bits than this, because motion of
+/// parts removes only a part of the error.
+const DIVIDED_BITS: f32 = 160.0;
 /// How many ways to divide an area are tried at most
 const DIVISIONS: usize = 2;
 /// Kinds of motion whose costs exceed the least by up to this part of it are tried.
-const KIND_MARGIN: f32 = 0.3;
+const KIND_MARGIN: f32 = 0.2;
 /// Intra modes are tried in inter frames if their cost exceeds that of motion by up to this part of
 /// it.
 const INTRA_MARGIN: f32 = 0.6;
@@ -258,6 +261,7 @@ pub fn superblocks(
     }
     numbers.tip_bits = bits.tip();
     (numbers.intra_bits, numbers.intra_most) = (INTRA_BITS, 1.0 + INTRA_MARGIN);
+    numbers.divided_bits = DIVIDED_BITS;
     let output = run(&PlanInput {
         pictures: &pictures,
         decoded: None,
@@ -292,6 +296,9 @@ fn known(
     for i in 0..count {
         let (area, at) = (area(i), superblock * count + i);
         let found = &output.found[at * references..][..references];
+        if found[0].cost >= UNKNOWN {
+            continue;
+        }
         let with_bits = found.iter().zip(single_costs).map(|(f, bits)| (f.cost + bits, f.mv()));
         known.searches.insert(area, with_bits.collect());
         if let Some(tip) = found.get(single_costs.len()) {
@@ -310,7 +317,7 @@ fn known(
     }
     let costs = &output.costs[superblock * count..][..count];
     let least = |costs: &[f32; 6]| costs.iter().copied().fold(f32::INFINITY, f32::min);
-    for (i, costs) in costs.iter().enumerate() {
+    for (i, costs) in costs.iter().enumerate().filter(|(_, costs)| least(costs) < UNKNOWN) {
         let most = least(costs) * (1.0 + KIND_MARGIN);
         known.kinds.insert(area(i), costs.map(|cost| cost <= most));
     }

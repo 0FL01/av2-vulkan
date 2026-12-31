@@ -50,9 +50,11 @@ still run on the CPU.
    gets the best vector in each reference and in the interpolation, the best pair of vectors, warps
    in the two best references, and an estimate of what each of these costs, from the number and size
    of the coefficients. It also estimates 13 intra modes from the samples around each area. The estimate is within 5% of the exact cost of the same prediction. No area waits for
-   its neighbors, only parts for the vector of the whole. The CPU then adds up the best way to divide
+   its neighbors, only parts for the vector of the whole. Where the squared error of the whole is
+   worth less than 160 bits, its parts are skipped, which are 70% of the samples of all areas in
+   small film clips. The CPU then adds up the best way to divide
    each area, and the analysis only tries the ways within 5% of the best, up to two
-   divisions, and the kinds of motion within 30% of the best. Of all vectors
+   divisions, and the kinds of motion within 20% of the best. Of all vectors
    and warps that these lead to for a block, only the four with the least transformed luma differences
    are coded to compare them. This takes about 4 to 6% more data in
    groups of 16 pictures. The ways to divide a whole superblock are

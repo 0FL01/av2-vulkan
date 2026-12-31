@@ -13,6 +13,9 @@ use std::sync::Arc;
 /// interpolation, the average of two references, and warps of the two best references.
 pub const KINDS: usize = 6;
 
+/// The costs of areas that were skipped
+pub const UNKNOWN: f32 = 1e30;
+
 /// The intra modes of the specification without fine angles
 pub const INTRA_MODES: usize = 13;
 
@@ -35,8 +38,11 @@ pub struct PlanArea {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Found {
     vector: i32,
-    /// Without the bits for the reference
+    /// Without the bits for the reference. At least [`UNKNOWN`] if the area was skipped, because it
+    /// is not worth it to divide the one around it.
     pub cost: f32,
+    /// The squared error of luma
+    pub error: f32,
 }
 
 impl Found {
@@ -100,6 +106,8 @@ pub struct PlanNumbers {
     /// compared to motion. The costs of others are not found.
     pub intra_bits: f32,
     pub intra_most: f32,
+    /// The fewest bits that it takes to divide an area
+    pub divided_bits: f32,
 }
 
 pub struct PlanInput<'a> {

@@ -119,7 +119,7 @@ void main() {
         for (uint kind = 0; kind < KINDS; kind++) {
             most = min(most, costs[(superblock * area_count + index) * KINDS + kind]);
         }
-        most = intra_most * most - lambda * intra_bits;
+        most = most < UNKNOWN ? intra_most * most - lambda * intra_bits : -1.0;
     }
     float cost[3] = {most < 0.0 ? 1e30 : 0.0, 1e30, 1e30};
     for (uint plane = 0; plane < 3; plane++) {

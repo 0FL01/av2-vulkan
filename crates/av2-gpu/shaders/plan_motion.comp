@@ -27,8 +27,11 @@ ivec2 limited(ivec2 mv, PlaneLayout p) {
     return clamp(mv, (-size - MARGIN - at) * 8, (end + MARGIN - at) * 8);
 }
 
-// The costs of the first `count` candidates without their bits, in `sums`. In units of 1/8.
-void evaluate(int count, uint reference, bool is_exact) {
+const int SAMPLES = 0, TRANSFORMED = 1, SQUARED = 2; // what differences are compared
+
+// The costs of the first `count` candidates without their bits, in `sums`. In units of 1/8, but
+// squared errors are whole.
+void evaluate(int count, uint reference, int kind) {
     uint id = gl_LocalInvocationIndex;
     barrier();
     if (id < MOST) sums[id] = 0;
@@ -49,8 +52,15 @@ void evaluate(int count, uint reference, bool is_exact) {
             if (list == 1) for (int y = 0; y < 4; y++) target[y] = 2.0 * target[y] - unit[y];
         }
         uint sum = 0;
-        if (is_exact) {
+        if (kind == TRANSFORMED) {
             sum = transformed();
+        } else if (kind == SQUARED) {
+            float total = 0.0;
+            [[unroll]] for (int y = 0; y < 4; y++) {
+                vec4 difference = target[y] - unit[y];
+                total += dot(difference, difference);
+            }
+            sum = uint(min(total, 4194304.0));
         } else {
             vec4 total = vec4(0.0);
             [[unroll]] for (int y = 0; y < 4; y++) total += abs(target[y] - unit[y]);
@@ -63,6 +73,7 @@ void evaluate(int count, uint reference, bool is_exact) {
 
 ivec2 best;
 float best_cost;
+float best_error;
 
 // Takes the best candidate if it is better. The bits are those of the difference to `predicted`.
 bool choose(int count, ivec2 predicted) {
@@ -86,7 +97,8 @@ const int STEPS = 6, COARSE_STEPS = 2;
 const int DISTANCES[STEPS] = {16, 8, 8, 4, 2, 1};
 const int ROUNDS[STEPS] = {3, 6, 2, 2, 2, 2};
 
-// Finds the best vector around some, and leaves it in `best`. There is one place in the shader that
+// Finds the best vector around some, and leaves it in `best`. For one reference, `best_error` is
+// its squared error. There is one place in the shader that
 // evaluates candidates, because compilers copy all functions to where they are called.
 void find(uint reference, ivec2 near[3], int step) {
     PlaneLayout picture = layouts[3 * (reference + 1)];
@@ -94,17 +106,24 @@ void find(uint reference, ivec2 near[3], int step) {
     int round = 0;
     best = ivec2(0);
     best_cost = 1e30;
-    while (step < STEPS) {
+    while (true) {
+        bool is_done = step >= STEPS;
+        if (is_done && other >= 0) break;
         bool is_exact = step >= COARSE_STEPS;
-        int count = is_start ? 4 : 8;
-        for (int i = 0; i < count; i++) {
+        int count = is_done ? 1 : is_start ? 4 : 8;
+        if (is_done) candidates[0] = best;
+        else for (int i = 0; i < count; i++) {
             ivec2 mv = best + DISTANCES[step] * AROUND[i];
             if (is_start) mv = i < 3 ? near[i] : best;
             candidates[i] = limited(mv, picture);
             // Whole samples need no filter.
             if (!is_exact) candidates[i] &= ~7;
         }
-        evaluate(count, reference, is_exact);
+        evaluate(count, reference, is_done ? SQUARED : is_exact ? TRANSFORMED : SAMPLES);
+        if (is_done) {
+            best_error = float(sums[0]);
+            break;
+        }
         if (is_start) best_cost = 1e30;
         bool is_better = choose(count, near[0]);
         round = is_start ? 0 : round + 1;
@@ -117,7 +136,7 @@ void find(uint reference, ivec2 near[3], int step) {
         } else {
             is_start = false;
         }
-        if (step < STEPS && DISTANCES[step] < mv_step) break;
+        if (step < STEPS && DISTANCES[step] < mv_step) step = STEPS;
     }
 }
 
@@ -133,6 +152,12 @@ void main() {
     int references[2] = {int(gl_WorkGroupID.x % per_area), -1};
     ivec2 mvs[2];
     uint out_at = superblock * area_count + index;
+    if (PAIRS == 0 && is_hopeless(superblock, index)) {
+        if (gl_LocalInvocationIndex == 0) {
+            found[found_at(superblock, index, references[0])] = Found(0, UNKNOWN, 0.0);
+        }
+        return;
+    }
     if (PAIRS == 1) {
         int count = reference_count - has_tip;
         float costs_of[8];
@@ -146,7 +171,7 @@ void main() {
             if (past[i] != past[first] && (second < 0 || costs_of[i] < costs_of[second])) second = i;
         }
         // The syntax has no pairs that begin with later references.
-        if (second < 0 || min(first, second) >= 3) {
+        if (costs_of[first] >= UNKNOWN || second < 0 || min(first, second) >= 3) {
             if (gl_LocalInvocationIndex == 0) pairs[out_at].references = -1;
             return;
         }
@@ -172,6 +197,7 @@ void main() {
         int vectors[2] = {pack_mv(mvs[0]), pack_mv(mvs[1])};
         pairs[out_at] = Pair(references[0] + 16 * references[1], vectors);
     } else {
-        found[found_at(superblock, index, references[0])] = Found(pack_mv(best), best_cost);
+        found[found_at(superblock, index, references[0])] =
+            Found(pack_mv(best), best_cost, best_error);
     }
 }
