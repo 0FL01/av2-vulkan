@@ -3,12 +3,14 @@
 use crate::analysis::{Area, Inter, Known, PARTITIONS, parts};
 use crate::motion::{Mv, ReferenceBits, Search, Vectors};
 use crate::recon::Quantizers;
+use crate::stages::stage;
 use crate::trial::{Schedule, Shape};
 use crate::{Error, Passes, SUPERBLOCK};
 use av2_bitstream::{BlockSize, Partition};
 use av2_dsp::plane::Plane;
 use av2_gpu::{
-    INTRA_MODES, PlanArea, PlanInput, PlanNumbers, PlanOutput, TrialInput, TrialOutput, UNKNOWN,
+    INTRA_MODES, PLAN_PARTS, PlanArea, PlanInput, PlanNumbers, PlanOutput, TrialInput, TrialOutput,
+    UNKNOWN,
 };
 use rayon::prelude::*;
 use std::sync::OnceLock;
@@ -159,7 +161,7 @@ pub fn key_superblocks(
     // The estimates are much better with decoded samples around the areas. The first ones find an
     // approximation of these.
     loop {
-        let output = run(&PlanInput {
+        let input = PlanInput {
             pictures: &[source],
             decoded: decoded.as_ref().map(|planes| &planes[..]),
             has_tip: false,
@@ -169,7 +171,8 @@ pub fn key_superblocks(
             numbers: &numbers,
             step: 1,
             only_vectors: false,
-        })?;
+        };
+        let output = stage("3k key: intra costs", || run(&input))?;
         let ways = if decoded.is_some() { WAYS } else { [1; 3] };
         let shape = |costs: &[[[f32; 2]; INTRA_MODES]]| {
             let costs = costs.iter().map(|costs| intra_cost(costs, quant.lambda)).collect();
@@ -177,8 +180,8 @@ pub fn key_superblocks(
         };
         let shapes: Vec<Shape> =
             output.intra_costs.par_chunks(areas.list.len()).map(shape).collect();
-        let schedule = Schedule::new(source, &shapes);
-        let output = try_blocks(&TrialInput {
+        let schedule = stage("3k key: schedule", || Schedule::new(source, &shapes));
+        let input = TrialInput {
             source,
             bit_depth,
             numbers: &numbers,
@@ -188,7 +191,8 @@ pub fn key_superblocks(
             items: &schedule.items,
             steps: &schedule.steps,
             places: schedule.places,
-        })?;
+        };
+        let output = stage("3k key: trials", || try_blocks(&input))?;
         if decoded.is_some() {
             return Ok(schedule
                 .planned(&output, quant.lambda)
@@ -312,17 +316,26 @@ pub fn superblocks(
     numbers.tip_bits = bits.tip();
     (numbers.intra_bits, numbers.intra_most) = (INTRA_BITS, 1.0 + INTRA_MARGIN);
     numbers.divided_bits = DIVIDED_BITS;
-    let output = run(&PlanInput {
-        pictures: &pictures,
-        decoded: None,
-        has_tip: tip.is_some(),
-        bit_depth,
-        areas: &list(),
-        starts: &starts,
-        numbers: &numbers,
-        step: inter.step,
-        only_vectors: false,
+    let output = stage("3a plan inter: device", || {
+        run(&PlanInput {
+            pictures: &pictures,
+            decoded: None,
+            has_tip: tip.is_some(),
+            bit_depth,
+            areas: &list(),
+            starts: &starts,
+            numbers: &numbers,
+            step: inter.step,
+            only_vectors: false,
+        })
     })?;
+    for (name, time) in PLAN_PARTS.into_iter().zip(output.times.into_iter().flatten()) {
+        crate::stages::add(name, time);
+    }
+    for (name, time) in ["3c host: prepare", "3c host: results"].into_iter().zip(output.host_times)
+    {
+        crate::stages::add(name, time);
+    }
     let single_costs: Vec<f32> = (0..count).map(|i| numbers.lambda_root * bits.single(i)).collect();
     let known = |i| known(areas, &output, i, position(i), &single_costs, quant.lambda);
     Ok((0..rows * columns).into_par_iter().map(known).collect())

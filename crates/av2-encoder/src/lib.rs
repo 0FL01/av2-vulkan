@@ -21,6 +21,7 @@ mod importance;
 mod motion;
 mod plan;
 mod recon;
+pub mod stages;
 mod transform;
 mod trial;
 mod warp;
@@ -662,7 +663,11 @@ impl Encoder {
             }),
         };
         let done = with_place.iter().zip(coded);
-        done.map(|((task, place), coded)| self.finish_frame(task, place, coded?)).collect()
+        done.map(|((task, place), coded)| {
+            let coded = coded?;
+            stages::stage("8 follow decoder", || self.finish_frame(task, place, coded))
+        })
+        .collect()
     }
 
     /// Finds the best way to code a frame.
@@ -692,7 +697,9 @@ impl Encoder {
                     let slot = self.slots[usize::from(slot)].as_ref();
                     let slot = slot.ok_or(Error::Unsupported("a missing reference"))?;
                     let pass = self.device.as_ref().map(|passes| &passes.motion);
-                    let search = Search::new(&slot.reference, &source[0], lambda, step, pass)?;
+                    let search = stages::stage("1 search references", || {
+                        Search::new(&slot.reference, &source[0], lambda, step, pass)
+                    })?;
                     sources.push(analysis::Source {
                         search,
                         planes: &slot.picture.planes,
@@ -714,43 +721,53 @@ impl Encoder {
 
         if let Some(inter) = inter.as_mut().filter(|inter| inter.has_tip) {
             let interpolated = |i: usize| inter.interpolated(i, &source[i], bit_depth);
-            let luma = interpolated(0);
-            tip_reference = self.motion_reference(&luma);
+            let luma = stages::stage("2 interpolate tip", || interpolated(0));
+            tip_reference = stages::stage("2 tip reference", || self.motion_reference(&luma));
             if self.device.is_some() {
-                tip_planes = Some([luma, interpolated(1), interpolated(2)]);
+                tip_planes = Some(stages::stage("2 interpolate tip", || {
+                    [luma, interpolated(1), interpolated(2)]
+                }));
             }
             let pass = self.device.as_ref().map(|passes| &passes.motion);
-            inter.tip = Some(Search::new(&tip_reference, &source[0], lambda, inter.step, pass)?);
+            inter.tip = Some(stages::stage("1 search tip", || {
+                Search::new(&tip_reference, &source[0], lambda, inter.step, pass)
+            })?);
         }
         let analysis = analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref());
-        let known = match (self.device.as_deref(), &inter) {
-            (Some(device), Some(inter)) => Some(plan::superblocks(
-                |input| Ok(device.plan().run(input)?),
-                inter,
-                source,
-                bit_depth,
-                &quant,
-                tip_planes.as_ref(),
-            )?),
-            (Some(device), None) => Some(plan::key_superblocks(
-                |input| Ok(device.plan().run(input)?),
-                |input| Ok(lock(&device.trial).run(input)?),
-                source,
-                bit_depth,
-                &quant,
-            )?),
-            _ => None,
-        };
-        let (trees, planes) = analysis.frame(known);
+        let known = stages::stage(if is_key { "3 plan key" } else { "3 plan inter" }, || {
+            Ok::<_, Error>(match (self.device.as_deref(), &inter) {
+                (Some(device), Some(inter)) => Some(plan::superblocks(
+                    |input| Ok(device.plan().run(input)?),
+                    inter,
+                    source,
+                    bit_depth,
+                    &quant,
+                    tip_planes.as_ref(),
+                )?),
+                (Some(device), None) => Some(plan::key_superblocks(
+                    |input| Ok(device.plan().run(input)?),
+                    |input| Ok(lock(&device.trial).run(input)?),
+                    source,
+                    bit_depth,
+                    &quant,
+                )?),
+                _ => None,
+            })
+        })?;
+        let name = if is_key { "4 analysis key" } else { "4 analysis inter" };
+        let (trees, planes) = stages::stage(name, || analysis.frame(known));
         let size = (source[0].width, source[0].height);
         let mut coder = coder::Coder::new(size, header.inter.as_ref());
         trees.iter().for_each(|tree| coder.superblock(tree));
         let symbols = coder.finish();
-        let (tile, parsed) = symbols.encode(&seq, &header, self.decoder.refs(), 0)?;
+        let (tile, parsed) =
+            stages::stage("5 symbols", || symbols.encode(&seq, &header, self.decoder.refs(), 0))?;
         let frame = CodedFrame::of_encoder(&seq, &header, parsed);
         let (header, mut filtered, errors) = {
             let mut pass = self.device.as_ref().map(|passes| lock(&passes.filter));
-            filters::choose(pass.as_deref_mut(), &frame, &planes, source)?
+            stages::stage("6 filters", || {
+                filters::choose(pass.as_deref_mut(), &frame, &planes, source)
+            })?
         };
         let mut group =
             if is_key { header.write_key_frame(&seq)? } else { header.write_inter_frame(&seq)? };
@@ -765,7 +782,8 @@ impl Encoder {
         data.extend(write_obu(kind, &group));
         let mut planes = planes;
         if !task.is_reference
-            && let Some((tip, tip_planes, tip_errors)) = self.interpolated(task, &header)?
+            && let Some((tip, tip_planes, tip_errors)) =
+                stages::stage("7 tip output", || self.interpolated(task, &header))?
             && quant.frame_cost(tip_errors, tip.len()) < quant.frame_cost(errors, data.len())
         {
             (data, planes) = (tip, tip_planes);
@@ -839,12 +857,16 @@ fn prepare(
     let mut weights = Vec::new();
     if has_filter {
         let pictures: Vec<&Plane> = sources.iter().map(|planes| &planes[0]).collect();
-        weights = importance::weights(&pictures, &steps.concat(), bit_depth, step, device)?;
+        weights = stages::stage("0 importance", || {
+            importance::weights(&pictures, &steps.concat(), bit_depth, step, device)
+        })?;
     }
     // A picture without noise
     let clean = |picture: usize| {
         let range = if picture == 0 { KEY_FILTER_RANGE } else { FILTER_RANGE };
-        denoise::filter(&sources, picture, range, bit_depth, step, device)
+        stages::stage("0 denoise", || {
+            denoise::filter(&sources, picture, range, bit_depth, step, device)
+        })
     };
     let clean_key = if has_filter && is_key { Some(clean(0)?) } else { None };
     let clean_later = || -> Result<Vec<Option<[Plane; 3]>>> {

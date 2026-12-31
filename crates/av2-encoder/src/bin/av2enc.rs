@@ -101,6 +101,7 @@ fn main() -> Result<(), Error> {
         count += 1;
     }
     output.flush()?;
+    av2_encoder::stages::report();
     println!("{count} pictures, {bytes} bytes, {:.2} s", time.as_secs_f64());
     Ok(())
 }

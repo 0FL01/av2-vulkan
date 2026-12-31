@@ -16,11 +16,12 @@ const ivec2 AROUND[8] = {ivec2(0, -1), ivec2(0, 1), ivec2(-1, 0), ivec2(1, 0),
                          ivec2(-1, -1), ivec2(-1, 1), ivec2(1, -1), ivec2(1, 1)};
 
 shared uint sums[MOST];
+// With PAIRS = 1, what the moving half of a pair should be: twice the source without the fixed half.
+// Two samples per word, and 16 samples after each other for each unit.
+shared uint wanted[PAIRS == 1 ? 2048 : 1];
 
 ivec4 area; // x and y in the picture, width, height
 ivec2 candidates[MOST];
-int other = -1; // the reference of the fixed vector of a pair
-ivec2 other_mv;
 
 ivec2 limited(ivec2 mv, PlaneLayout p) {
     ivec2 at = area.yx, size = area.wz, end = ivec2(p.height, p.width);
@@ -28,6 +29,22 @@ ivec2 limited(ivec2 mv, PlaneLayout p) {
 }
 
 const int SAMPLES = 0, TRANSFORMED = 1, SQUARED = 2; // what differences are compared
+
+// Fills `wanted` for a fixed vector.
+void fix_other(uint reference, ivec2 mv) {
+    barrier();
+    ivec2 units = area.zw / 4;
+    PlaneLayout source = layouts[0], picture = layouts[3 * (reference + 1)];
+    for (int i = int(gl_LocalInvocationIndex); i < units.x * units.y; i += 64) {
+        ivec2 at = area.xy + 4 * ivec2(i % units.x, i / units.x);
+        predict_unit(picture, at * 16 + 2 * mv.yx, 0);
+        [[unroll]] for (int y = 0; y < 4; y++) {
+            ivec4 v = ivec4(2.0 * samples_at(source, at + ivec2(0, y)) - unit[y]);
+            wanted[8 * i + 2 * y] = (v.x & 0xffff) | v.y << 16;
+            wanted[8 * i + 2 * y + 1] = (v.z & 0xffff) | v.w << 16;
+        }
+    }
+}
 
 // The costs of the first `count` candidates without their bits, in `sums`. In units of 1/8, but
 // squared errors are whole.
@@ -42,15 +59,16 @@ void evaluate(int count, uint reference, int kind) {
     for (int i = int(id); i < items; i += 64) {
         int which = i % count, c = i / count;
         ivec2 at = area.xy + 4 * ivec2(c % units.x, c / units.x);
-        [[unroll]] for (int y = 0; y < 4; y++) target[y] = samples_at(source, at + ivec2(0, y));
-        [[dont_unroll]] for (int list = other >= 0 ? 1 : 0; list >= 0; list--) {
-            ivec2 mv = list == 1 ? other_mv : candidates[which];
-            PlaneLayout from = picture;
-            if (list == 1) from = layouts[3 * (other + 1)];
-            predict_unit(from, at * 16 + 2 * mv.yx, 0);
-            // The error is half of the difference to this.
-            if (list == 1) for (int y = 0; y < 4; y++) target[y] = 2.0 * target[y] - unit[y];
+        [[unroll]] for (int y = 0; y < 4; y++) {
+            if (PAIRS == 1) {
+                // The error is half of the difference to this.
+                ivec2 v = ivec2(wanted[8 * c + 2 * y], wanted[8 * c + 2 * y + 1]);
+                target[y] = vec4(bitfieldExtract(v, 0, 16), v >> 16).xzyw;
+            } else {
+                target[y] = samples_at(source, at + ivec2(0, y));
+            }
         }
+        predict_unit(picture, at * 16 + 2 * candidates[which].yx, 0);
         uint sum = 0;
         if (kind == TRANSFORMED) {
             sum = transformed();
@@ -77,7 +95,7 @@ float best_error;
 
 // Takes the best candidate if it is better. The bits are those of the difference to `predicted`.
 bool choose(int count, ivec2 predicted) {
-    float scale = (other >= 0 ? 0.5 : 1.0) / 8.0;
+    float scale = (PAIRS == 1 ? 0.5 : 1.0) / 8.0;
     bool is_better = false;
     for (int i = 0; i < count; i++) {
         float cost = scale * float(sums[i])
@@ -108,7 +126,7 @@ void find(uint reference, ivec2 near[3], int step) {
     best_cost = 1e30;
     while (true) {
         bool is_done = step >= STEPS;
-        if (is_done && other >= 0) break;
+        if (is_done && PAIRS == 1) break;
         bool is_exact = step >= COARSE_STEPS;
         int count = is_done ? 1 : is_start ? 4 : 8;
         if (is_done) candidates[0] = best;
@@ -131,8 +149,8 @@ void find(uint reference, ivec2 near[3], int step) {
             step++;
             round = 0;
             // Pairs begin with larger distances.
-            if (other < 0 && step == COARSE_STEPS) step++;
-            is_start = other < 0 && step == COARSE_STEPS + 1;
+            if (PAIRS == 0 && step == COARSE_STEPS) step++;
+            is_start = PAIRS == 0 && step == COARSE_STEPS + 1;
         } else {
             is_start = false;
         }
@@ -180,11 +198,10 @@ void main() {
             mvs[i] = unpack_mv(found[found_at(superblock, index, references[i])].mv);
         }
     }
-    for (int list = PAIRS == 1 ? 1 : 0; list >= 0; list--) {
+    [[dont_unroll]] for (int list = PAIRS == 1 ? 1 : 0; list >= 0; list--) {
         ivec2 near[3];
         if (PAIRS == 1) {
-            other = references[1 - list];
-            other_mv = mvs[1 - list];
+            fix_other(references[1 - list], mvs[1 - list]);
             near = ivec2[3](mvs[list], mvs[list], mvs[list]);
         } else {
             starts_of(superblock, index, references[0], near);

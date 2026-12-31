@@ -7,7 +7,10 @@ use crate::{
     program::{Program, shader},
 };
 use av2_dsp::plane::Plane;
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// How many kinds of prediction have costs: the best reference, the second best one, the
 /// interpolation, the average of two references, and warps of the two best references.
@@ -140,7 +143,21 @@ pub struct PlanOutput {
     pub warps: Vec<[Warp; 2]>,
     /// Of luma and of chroma
     pub intra_costs: Vec<[[f32; 2]; INTRA_MODES]>,
+    /// How long the device took for each of [`PLAN_PARTS`], if it can tell
+    pub times: Option<[Duration; PLAN_PARTS.len()]>,
+    /// How long the host took to prepare the buffers, and to copy the results
+    pub host_times: [Duration; 2],
 }
+
+/// What the device does for a plan, in this order
+pub const PLAN_PARTS: [&str; 6] = [
+    "3b device: vectors",
+    "3b device: pairs",
+    "3b device: warps",
+    "3b device: costs",
+    "3b device: intra",
+    "3b device: copies",
+];
 
 fn with_border(plane: &Plane) -> Vec<u16> {
     let stride = plane.width + 2 * BORDER;
@@ -166,6 +183,11 @@ struct Buffers {
     costs: Option<Buffer<[f32; KINDS]>>,
     intra_costs: Option<Buffer<[[f32; 2]; INTRA_MODES]>>,
     warps: Option<Buffer<[Warp; 2]>>,
+    host_found: Option<Buffer<Found>>,
+    host_pairs: Option<Buffer<Pair>>,
+    host_costs: Option<Buffer<[f32; KINDS]>>,
+    host_intra_costs: Option<Buffer<[[f32; 2]; INTRA_MODES]>>,
+    host_warps: Option<Buffer<[Warp; 2]>>,
 }
 
 pub struct PlanPass {
@@ -187,6 +209,7 @@ impl PlanPass {
     }
 
     pub fn run(&mut self, input: &PlanInput) -> Result<PlanOutput> {
+        let began = Instant::now();
         let context = self.context.clone();
         let depth = input.bit_depth;
         if self.program.as_ref().is_none_or(|program| program.0 != depth) {
@@ -241,12 +264,24 @@ impl PlanPass {
         start_buffer.write(0, &starts);
         let number_buffer = Buffer::reserve(&mut buffers.numbers, &context, 1, upload)?;
         number_buffer.write(0, &[*input.numbers]);
-        let result = MemoryUse::Readback;
-        let found = Buffer::reserve(&mut buffers.found, &context, count * references, result)?;
-        let pairs = Buffer::reserve(&mut buffers.pairs, &context, count, result)?;
-        let costs = Buffer::reserve(&mut buffers.costs, &context, count, result)?;
-        let modes = Buffer::reserve(&mut buffers.intra_costs, &context, count, result)?;
-        let warps = Buffer::reserve(&mut buffers.warps, &context, count, MemoryUse::Readback)?;
+        // Shaders read these many times, so they are on the device until all is done.
+        let own = MemoryUse::Device;
+        let found = Buffer::reserve(&mut buffers.found, &context, count * references, own)?;
+        let pairs = Buffer::reserve(&mut buffers.pairs, &context, count, own)?;
+        let costs = Buffer::reserve(&mut buffers.costs, &context, count, own)?;
+        let modes = Buffer::reserve(&mut buffers.intra_costs, &context, count, own)?;
+        let warps = Buffer::reserve(&mut buffers.warps, &context, count, own)?;
+        // Without references, only the intra modes have results.
+        let vectors = count * references;
+        let results = if references == 0 || input.only_vectors { 0 } else { count };
+        let intra_results = if input.only_vectors { 0 } else { count };
+        let back = MemoryUse::Readback;
+        let host_found = Buffer::reserve(&mut buffers.host_found, &context, vectors, back)?;
+        let host_pairs = Buffer::reserve(&mut buffers.host_pairs, &context, results, back)?;
+        let host_costs = Buffer::reserve(&mut buffers.host_costs, &context, results, back)?;
+        let host_modes =
+            Buffer::reserve(&mut buffers.host_intra_costs, &context, intra_results, back)?;
+        let host_warps = Buffer::reserve(&mut buffers.host_warps, &context, results, back)?;
         program.set_buffers(&[
             samples.raw,
             layout_buffer.raw,
@@ -266,6 +301,7 @@ impl PlanPass {
             depths.push(if i == 0 { 0 } else { depths[area.parent] + 1 });
         }
         let levels: Vec<usize> = depths.chunk_by(|a, b| a == b).map(|level| level.len()).collect();
+        let prepared = began.elapsed();
         self.submission.reset()?;
         self.submission.submit(0, [], |commands: Commands| {
             let push = [
@@ -278,14 +314,36 @@ impl PlanPass {
                 if input.decoded.is_some() { 3 * input.pictures.len() as i32 } else { 0 },
             ];
             let wait = || barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
+            let time = |index| context.write_timestamp(commands, index);
+            let copy = || {
+                time(5);
+                fn bytes<T>(count: usize) -> u64 {
+                    (count * size_of::<T>()) as u64
+                }
+                let copies = [
+                    (found.raw, host_found.raw, bytes::<Found>(vectors)),
+                    (pairs.raw, host_pairs.raw, bytes::<Pair>(results)),
+                    (costs.raw, host_costs.raw, bytes::<[f32; KINDS]>(results)),
+                    (modes.raw, host_modes.raw, bytes::<[[f32; 2]; INTRA_MODES]>(intra_results)),
+                    (warps.raw, host_warps.raw, bytes::<[Warp; 2]>(results)),
+                ];
+                for (from, to, size) in copies {
+                    context.copy_buffer(commands, from, to, size);
+                }
+                barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
+                time(6);
+            };
             program.push(commands, 0, &push);
             let intra = || {
                 program.bind(commands, 4);
                 program.dispatch(commands, (areas.len() * INTRA_MODES, superblocks));
-                barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
+                wait();
             };
+            time(0);
             if references == 0 {
-                return intra();
+                (1..5).for_each(time);
+                intra();
+                return copy();
             }
             program.bind(commands, 0);
             let mut first = 0;
@@ -295,13 +353,16 @@ impl PlanPass {
                 wait();
                 first += len;
             }
+            time(1);
             if input.only_vectors {
-                return barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
+                (2..5).for_each(time);
+                return copy();
             }
             program.push(commands, 0, &[0]);
             program.bind(commands, 1);
             program.dispatch(commands, (areas.len(), superblocks));
             wait();
+            time(2);
             program.bind(commands, 2);
             let mut first = 0;
             for len in &levels {
@@ -310,21 +371,27 @@ impl PlanPass {
                 wait();
                 first += len;
             }
+            time(3);
             program.push(commands, 0, &[0]);
             program.bind(commands, 3);
             program.dispatch(commands, (areas.len() * KINDS, superblocks));
             wait();
+            time(4);
             intra();
+            copy();
         })?;
         self.submission.wait()?;
-        // Without references, only the intra modes have results.
-        let results = if references == 0 || input.only_vectors { 0 } else { count };
-        Ok(PlanOutput {
-            found: found.slice(count * references)?.to_vec(),
-            pairs: pairs.slice(results)?.to_vec(),
-            costs: costs.slice(results)?.to_vec(),
-            intra_costs: modes.slice(if input.only_vectors { 0 } else { count })?.to_vec(),
-            warps: warps.slice(results)?.to_vec(),
-        })
+        let began = Instant::now();
+        let mut output = PlanOutput {
+            found: host_found.slice(vectors)?.to_vec(),
+            pairs: host_pairs.slice(results)?.to_vec(),
+            costs: host_costs.slice(results)?.to_vec(),
+            intra_costs: host_modes.slice(intra_results)?.to_vec(),
+            warps: host_warps.slice(results)?.to_vec(),
+            times: self.submission.timestamp_deltas()?,
+            host_times: [prepared, Duration::ZERO],
+        };
+        output.host_times[1] = began.elapsed();
+        Ok(output)
     }
 }
