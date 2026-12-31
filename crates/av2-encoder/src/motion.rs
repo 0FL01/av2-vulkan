@@ -183,6 +183,8 @@ fn filter_columns(rows: [&[i16]; 8], taps: &[i32; 8], max: i32, out: &mut [u16])
 pub struct Scratch {
     rows: Vec<i16>,
     samples: Vec<u16>,
+    /// The samples around a block that are not all stored
+    area: Vec<u16>,
 }
 
 /// A luma plane at all positions that motion vectors can have.
@@ -272,19 +274,38 @@ impl Reference {
         scratch: &'b mut Scratch,
     ) -> (&'b [u16], usize) {
         let phase = (PHASES as i32 * (mv[0] & 7) + (mv[1] & 7)) as usize;
-        let start = self.whole.index(x as i32 + (mv[1] >> 3), y as i32 + (mv[0] >> 3));
-        let stride = self.whole.stride;
+        let (left, top) = (x as i32 + (mv[1] >> 3), y as i32 + (mv[0] >> 3));
+        let Scratch { rows, samples, area } = scratch;
+        // The filters read three samples before the block and four after it.
+        let is_stored = |at: i32, size: usize, end: usize| {
+            let border = BORDER as i32;
+            at - 3 >= -border && at + size as i32 + 4 <= end as i32 + border
+        };
+        let is_stored = is_stored(left, w, self.size.0) && is_stored(top, h, self.size.1);
+        let (whole, start, stride) = if is_stored {
+            let (start, stride) = (self.whole.index(left, top), self.whole.stride);
+            if let Some(plane) = self.phases.get(phase).filter(|_| phase != 0) {
+                return (&plane.get_or_init(|| self.interpolate(phase)).data[start..], stride);
+            }
+            (&self.whole.data, start, stride)
+        } else {
+            // Candidates can point farther away, where the samples at the edge go on.
+            let inside = |at: i32, end: usize| at.clamp(0, end as i32 - 1);
+            area.clear();
+            for y in top - 3..top + h as i32 + 4 {
+                let row = &self.whole.data[self.whole.index(0, inside(y, self.size.1))..];
+                let columns = left - 3..left + w as i32 + 4;
+                area.extend(columns.map(|x| row[inside(x, self.size.0) as usize]));
+            }
+            (&*area, 3 * (w + 7) + 3, w + 7)
+        };
         if phase == 0 {
-            return (&self.whole.data[start..], stride);
+            return (&whole[start..], stride);
         }
-        if let Some(plane) = self.phases.get(phase) {
-            return (&plane.get_or_init(|| self.interpolate(phase)).data[start..], stride);
-        }
-        let Scratch { rows, samples } = scratch;
         rows.resize((h + 7) * w, 0);
         let taps = filter(phase % PHASES);
         for (y, out) in rows.chunks_exact_mut(w).enumerate() {
-            filter_row(&self.whole.data[start + y * stride - 3 * stride - 3..], &taps, out);
+            filter_row(&whole[start + y * stride - 3 * stride - 3..], &taps, out);
         }
         let taps = filter(phase / PHASES);
         samples.resize(w * h, 0);
@@ -716,7 +737,23 @@ mod tests {
     fn has_the_predictions_of_the_decoder() {
         let plane = noise(128, 64);
         let references = [Reference::new(&plane, 8), Reference::of_few_blocks(&plane, 8)];
-        for (at, mv) in [((0, 0), [0, 0]), ((64, 32), [-30, 14]), ((112, 48), [70, 190])] {
+        let near = [((0, 0), [0, 0]), ((64, 32), [-30, 14]), ((112, 48), [70, 190])];
+        // At the end of what is stored on each side, and far outside
+        let far = [
+            [0, -76],
+            [0, -80],
+            [0, -77],
+            [0, 188],
+            [0, 192],
+            [-76, 0],
+            [-80, 0],
+            [124, 0],
+            [125, 0],
+            [128, 0],
+            [-300, -400],
+            [500, 600],
+        ];
+        for (at, mv) in near.into_iter().chain(far.map(|mv| ((0, 0), mv.map(|v| v * 8)))) {
             for fraction in 0..64 {
                 let mv = [mv[0] + fraction / 8, mv[1] + fraction % 8];
                 let position = Position::new(at, mv.map(|v| 2 * v), [1 << 14; 2]);
