@@ -1,6 +1,6 @@
 //! Finds out how much the pictures of a group depend on each area of the others.
 use crate::motion::{Mv, Reference, Scratch, Search};
-use crate::transform::satd;
+use crate::transform::{satd, satd_of_samples};
 use crate::{Error, Passes, plan, schedule::Step};
 use av2_dsp::plane::Plane;
 use rayon::prelude::*;
@@ -53,12 +53,10 @@ pub fn weights(
         let future = coded().filter(|&offset| offset > step.offset).min();
         let near: Vec<usize> = past.into_iter().chain(future).collect();
         let source = pictures[step.offset];
-        let searches = near.iter().filter_map(|&i| references[i].as_ref());
-        let searches = searches
-            .map(|reference| {
-                Search::new(reference, source, lambda, 2, device.map(|passes| &passes.motion))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
+        let references = near.iter().filter_map(|&i| references[i].as_ref());
+        let references: Vec<&Reference> = references.collect();
+        let pass = device.map(|passes| &passes.motion);
+        let searches = Search::of_all(&references, source, lambda, 2, pass)?;
         let vectors = match device {
             Some(device) => {
                 let pictures: Vec<&Plane> = near.iter().map(|&i| pictures[i]).collect();
@@ -142,6 +140,12 @@ fn difference(source: &Plane, (x, y): (usize, usize), f: impl Fn(usize, usize) -
     satd(&residual, BLOCK)
 }
 
+/// The same for a prediction with its stride
+fn difference_to(source: &Plane, (x, y): (usize, usize), samples: (&[u16], usize)) -> f32 {
+    let source = (&source.data[y * source.stride + x..], source.stride);
+    satd_of_samples(source, samples, (BLOCK, BLOCK))
+}
+
 /// The least sum of transformed differences to simple intra predictions
 fn intra_cost(source: &Plane, at @ (x, y): (usize, usize)) -> f32 {
     let value = |x: usize, y: usize| f32::from(source.row(y)[x]);
@@ -151,11 +155,13 @@ fn intra_cost(source: &Plane, at @ (x, y): (usize, usize)) -> f32 {
     let count = edges.clone().count();
     let dc = if count > 0 { edges.sum::<f32>() / count as f32 } else { 128.0 };
     let mut best = difference(source, at, |_, _| dc);
-    if let Some(above) = above {
-        best = best.min(difference(source, at, |_, col| above[col]));
+    if above.is_some() {
+        let above = &source.row(y - 1)[x..][..BLOCK];
+        best = best.min(difference_to(source, at, (above, 0)));
     }
     if let Some(left) = left {
-        best = best.min(difference(source, at, |row, _| left[row]));
+        let left: [u16; AREA] = std::array::from_fn(|i| left[i / BLOCK] as u16);
+        best = best.min(difference_to(source, at, (&left, BLOCK)));
     }
     best
 }
@@ -180,7 +186,7 @@ fn origin(
     let mut scratches = vec![Scratch::default(); vectors.len()];
     for (&(picture, search, mv), scratch) in vectors.iter().zip(&mut scratches) {
         let (samples, stride) = search.reference.block(at, mv, (BLOCK, BLOCK), scratch);
-        let cost = difference(source, at, |row, col| f32::from(samples[row * stride + col]));
+        let cost = difference_to(source, at, (samples, stride));
         consider(cost, &[(picture, mv)]);
         found.push((picture, mv, samples, stride));
     }

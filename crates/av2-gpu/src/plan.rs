@@ -147,19 +147,19 @@ pub struct PlanInput<'a> {
 }
 
 /// The results for each superblock and area
-pub struct PlanOutput {
+pub struct PlanOutput<'a> {
     /// For each reference
-    pub found: Vec<Found>,
-    pub pairs: Vec<Pair>,
-    pub costs: Vec<[f32; KINDS]>,
+    pub found: &'a [Found],
+    pub pairs: &'a [Pair],
+    pub costs: &'a [[f32; KINDS]],
     /// For the two best references
-    pub warps: Vec<[Warp; 2]>,
+    pub warps: &'a [[Warp; 2]],
     /// Of luma and of chroma
-    pub intra_costs: Vec<[[f32; 2]; INTRA_MODES]>,
+    pub intra_costs: &'a [[[f32; 2]; INTRA_MODES]],
     /// How long the device took for each of [`PLAN_PARTS`], if it can tell
     pub times: Option<[Duration; PLAN_PARTS.len()]>,
-    /// How long the host took to prepare the buffers, and to copy the results
-    pub host_times: [Duration; 2],
+    /// How long the host took to prepare the buffers
+    pub host_time: Duration,
 }
 
 /// What the device does for a plan, in this order
@@ -172,16 +172,21 @@ pub const PLAN_PARTS: [&str; 6] = [
     "3b device: copies",
 ];
 
-fn with_border(plane: &Plane) -> Vec<u16> {
+fn write_with_border(plane: &Plane, buffer: &mut Buffer<u16>, start: usize) {
     let stride = plane.width + 2 * BORDER;
-    let mut result = vec![0; stride * (plane.height + 2 * BORDER)];
-    for (y, out) in result.chunks_exact_mut(stride).enumerate() {
-        let row = plane.row(y.saturating_sub(BORDER).min(plane.height - 1));
-        out[..BORDER].fill(row[0]);
-        out[BORDER..][..plane.width].copy_from_slice(&row[..plane.width]);
-        out[BORDER + plane.width..].fill(row[plane.width - 1]);
+    let mut line = vec![0; stride];
+    for y in 0..plane.height + 2 * BORDER {
+        // The rows above the first one and below the last one repeat it.
+        if (1..=BORDER).contains(&y) || y >= plane.height + BORDER {
+            buffer.write(start + y * stride, &line);
+            continue;
+        }
+        let row = plane.row(y.saturating_sub(BORDER));
+        line[..BORDER].fill(row[0]);
+        line[BORDER..][..plane.width].copy_from_slice(&row[..plane.width]);
+        line[BORDER + plane.width..].fill(row[plane.width - 1]);
+        buffer.write(start + y * stride, &line);
     }
-    result
 }
 
 #[derive(Default)]
@@ -218,7 +223,7 @@ impl PlanPass {
         })
     }
 
-    pub fn run(&mut self, input: &PlanInput) -> Result<PlanOutput> {
+    pub fn run(&mut self, input: &PlanInput) -> Result<PlanOutput<'_>> {
         let began = Instant::now();
         let context = self.context.clone();
         let depth = input.bit_depth;
@@ -258,7 +263,7 @@ impl PlanPass {
         let mut start = 0;
         for picture in input.pictures.iter().copied().chain(input.decoded) {
             for plane in picture {
-                samples.host.write(start, &with_border(plane));
+                write_with_border(plane, samples.host, start);
                 let stride = plane.width + 2 * BORDER;
                 let offset = start + BORDER * stride + BORDER;
                 layouts.push([offset, stride, plane.width, plane.height].map(|v| v as u32));
@@ -422,19 +427,17 @@ impl PlanPass {
             time_count += TIMES;
         }
         self.submission.wait()?;
-        let began = Instant::now();
         // Without references, only the intra modes have results.
         let results = if references == 0 || input.only_vectors { 0 } else { count };
         let mut output = PlanOutput {
-            found: found.host.slice(count * references)?.to_vec(),
-            pairs: pairs.host.slice(results)?.to_vec(),
-            costs: costs.host.slice(results)?.to_vec(),
-            intra_costs: modes.host.slice(if input.only_vectors { 0 } else { count })?.to_vec(),
-            warps: warps.host.slice(results)?.to_vec(),
+            found: found.host.slice(count * references)?,
+            pairs: pairs.host.slice(results)?,
+            costs: costs.host.slice(results)?,
+            intra_costs: modes.host.slice(if input.only_vectors { 0 } else { count })?,
+            warps: warps.host.slice(results)?,
             times: None,
-            host_times: [prepared, Duration::ZERO],
+            host_time: prepared,
         };
-        output.host_times[1] = began.elapsed();
         if let Some(times) = self.submission.timestamp_list(time_count.max(1) - 1)? {
             let parts = |i| times.iter().skip(i).step_by(TIMES).sum();
             output.times = Some(std::array::from_fn(parts));

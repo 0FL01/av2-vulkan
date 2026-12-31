@@ -65,6 +65,18 @@ fn matrices(kind: Tx1d, n: usize) -> &'static [Vec<f32>; 2] {
     })
 }
 
+/// The sum of the squares of values
+pub fn energy(values: &[f32]) -> f32 {
+    let mut sums = [0.0f32; 16];
+    let (parts, rest) = values.as_chunks::<16>();
+    for part in parts {
+        for (sum, &v) in sums.iter_mut().zip(part) {
+            *sum = add_product(v, v, *sum);
+        }
+    }
+    sums.iter().sum::<f32>() + rest.iter().map(|v| v * v).sum::<f32>()
+}
+
 /// How much larger the coefficients of the decoder are than orthonormal ones.
 pub fn coefficient_scale(size: TxSize) -> f32 {
     let ((w, h), (row_shift, col_shift)) = (size.coded_dims(), size.shifts());
@@ -101,7 +113,6 @@ impl Residual {
                 input[y / step_y * w + x / step_x] += value * scale;
             }
         }
-        let energy = |values: &[f32]| values.iter().map(|v| v * v).sum::<f32>();
         let lost = (energy(residual) - energy(&input)).max(0.0);
         Self { size, input, lost, rows: Vec::new() }
     }
@@ -184,6 +195,85 @@ fn hadamard(rows: [[f32; 8]; 4]) -> (f32, [f32; 2]) {
     (sums.iter().sum(), averages)
 }
 
+/// [`hadamard`] of whole numbers up to 10 bits, for `N / 4` parts. The first coefficients are not
+/// divided.
+#[inline(always)]
+fn hadamard_of_integers<const N: usize>(rows: &[[i16; N]; 4]) -> (u32, [i16; N]) {
+    let pair = |a: &[i16; N], b: &[i16; N]| {
+        let mut result = [[0i16; N]; 2];
+        for i in 0..N {
+            result[0][i] = a[i].wrapping_add(b[i]);
+            result[1][i] = a[i].wrapping_sub(b[i]);
+        }
+        result
+    };
+    let ([a, b], [c, d]) = (pair(&rows[0], &rows[1]), pair(&rows[2], &rows[3]));
+    let ([first, third], [second, fourth]) = (pair(&a, &c), pair(&b, &d));
+    // Four values of up to 14 bits fit.
+    let mut sums = [0u16; N];
+    let mut firsts = [0; N];
+    for (y, m) in [first, second, third, fourth].into_iter().enumerate() {
+        let mut half = [0i16; N];
+        for i in 0..N {
+            half[i] = m[i ^ 1].wrapping_add(if i % 2 == 0 { m[i] } else { m[i].wrapping_neg() });
+        }
+        let mut whole = [0i16; N];
+        for i in 0..N {
+            let own = if i % 4 < 2 { half[i] } else { half[i].wrapping_neg() };
+            whole[i] = half[i ^ 2].wrapping_add(own);
+        }
+        if y == 0 {
+            firsts = whole;
+            for i in 0..N {
+                whole[i] = if i % 4 == 0 { 0 } else { whole[i] };
+            }
+        }
+        for i in 0..N {
+            sums[i] = sums[i].wrapping_add(whole[i].unsigned_abs());
+        }
+    }
+    (sums.iter().map(|&v| u32::from(v)).sum(), firsts)
+}
+
+/// [`satd`] of the difference between samples of up to 10 bits, which come with their strides
+pub fn satd_of_samples(a: (&[u16], usize), b: (&[u16], usize), (w, h): (usize, usize)) -> f32 {
+    type Samples<'a> = (&'a [u16], usize);
+    fn all<const N: usize>(a: Samples, b: Samples, w: usize, averages: &mut [f32]) -> u32 {
+        let mut sum = 0;
+        for (y, averages) in averages.chunks_exact_mut(w / 4).enumerate() {
+            let rows: [_; 4] = std::array::from_fn(|i| {
+                let row = |(data, stride): Samples<'_>| (4 * y + i) * stride..data.len();
+                let (a, b) = (&a.0[row(a)][..w], &b.0[row(b)][..w]);
+                (a.as_chunks::<N>().0, b.as_chunks::<N>().0)
+            });
+            for (part, averages) in averages.chunks_exact_mut(N / 4).enumerate() {
+                let differences = rows.map(|(a, b)| {
+                    let (a, b) = (&a[part], &b[part]);
+                    let mut difference = [0; N];
+                    for i in 0..N {
+                        difference[i] = a[i].wrapping_sub(b[i]) as i16;
+                    }
+                    difference
+                });
+                let (found, firsts) = hadamard_of_integers(&differences);
+                sum += found;
+                for (average, first) in averages.iter_mut().zip(firsts.iter().step_by(4)) {
+                    *average = f32::from(*first) / 4.0;
+                }
+            }
+        }
+        sum
+    }
+    let mut averages = [0.0; 64 * 64 / 16];
+    let averages = &mut averages[..w * h / 16];
+    let sum = match w {
+        4 => all::<4>(a, b, w, averages),
+        8 => all::<8>(a, b, w, averages),
+        _ => all::<16>(a, b, w, averages),
+    };
+    sum as f32 / 4.0 + of_averages(averages, w / 4)
+}
+
 /// The sum of the absolute coefficients of 4x4 Hadamard transforms, about in the scale of a sum
 /// of absolute orthonormal coefficients. The averages of the 4x4 parts are transformed again, so
 /// that a difference of brightness counts as little as in a large transform.
@@ -213,9 +303,13 @@ pub fn satd(residual: &[f32], w: usize) -> f32 {
             averages.push(of_parts[0]);
         }
     }
-    let (w, h) = (w / 4, residual.len() / w / 4);
-    let of_averages = match (w, h) {
-        (4.., 4..) => satd(&averages, w),
+    sum / 4.0 + of_averages(&averages, w / 4)
+}
+
+/// The part of [`satd`] for the averages of 4x4 parts, `w` in a row
+fn of_averages(averages: &[f32], w: usize) -> f32 {
+    match (w, averages.len() / w) {
+        (4.., 4..) => satd(averages, w),
         (2.., 2..) => {
             let mut sum = 0.0;
             for rows in averages.chunks_exact(2 * w) {
@@ -228,14 +322,29 @@ pub fn satd(residual: &[f32], w: usize) -> f32 {
             sum / 2.0
         }
         _ => averages.iter().map(|v| v.abs()).sum(),
-    };
-    sum / 4.0 + of_averages
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use av2_dsp::transform::{TxKind, inverse_add};
+
+    #[test]
+    fn satd_is_the_same_for_samples() {
+        let mut state = 1u32;
+        for size in TxSize::all() {
+            let (w, h) = size.dims();
+            let mut value = |_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 16) as u16 % 1024
+            };
+            let [a, b]: [Vec<u16>; 2] = [0, 1].map(|_| (0..w * h).map(&mut value).collect());
+            let differences = a.iter().zip(&b).map(|(&a, &b)| f32::from(a) - f32::from(b));
+            let expected = satd(&differences.collect::<Vec<_>>(), w);
+            assert_eq!(satd_of_samples((&a, w), (&b, w), (w, h)), expected, "{size:?}");
+        }
+    }
 
     #[test]
     fn the_decoder_undoes_the_transform() {

@@ -419,19 +419,42 @@ impl<'a> Search<'a> {
         step: i32,
         pass: Option<&Mutex<MotionPass>>,
     ) -> Result<Self, Error> {
+        let searches = Self::of_all(&[reference], source, lambda, step, pass)?;
+        Ok(searches.into_iter().next().expect("one for each reference"))
+    }
+
+    /// The same for several references, which takes a device less time.
+    pub fn of_all(
+        references: &[&'a Reference],
+        source: &'a Plane,
+        lambda: f32,
+        step: i32,
+        pass: Option<&Mutex<MotionPass>>,
+    ) -> Result<Vec<Self>, Error> {
         let (columns, rows) = (source.width / SUPERBLOCK, source.height / SUPERBLOCK);
         let count = columns * rows;
         let starts = match pass {
-            Some(pass) => starts_on_device(pass, reference, source)?,
+            Some(pass) => starts_on_device(pass, references, source)?,
             None => {
-                let near = (0..count).into_par_iter().map(|i| {
-                    let at = (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
-                    near(reference, source, at)
-                });
-                near.zip(far(reference, source)).map(|(near, far)| [near, far]).collect()
+                let starts = |reference: &&Reference| {
+                    let near = (0..count).into_par_iter().map(|i| {
+                        let at = (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
+                        near(reference, source, at)
+                    });
+                    near.zip(far(reference, source)).map(|(near, far)| [near, far]).collect()
+                };
+                references.iter().map(starts).collect()
             }
         };
-        Ok(Self { reference, source, starts, columns, lambda, step })
+        let search = |(&reference, starts): (&&'a Reference, _)| Self {
+            reference,
+            source,
+            starts,
+            columns,
+            lambda,
+            step,
+        };
+        Ok(references.iter().zip(starts).map(search).collect())
     }
 
     /// The vectors to begin with in a superblock
@@ -619,39 +642,47 @@ fn near(reference: &Reference, source: &Plane, at: (usize, usize)) -> Mv {
 /// [`near`] and [`far`] for all superblocks
 fn starts_on_device(
     pass: &Mutex<MotionPass>,
-    reference: &Reference,
+    references: &[&Reference],
     source: &Plane,
-) -> Result<Vec<[Mv; 2]>, Error> {
-    let samples = &reference.whole;
-    let (small, small_stride) = (small_source(source), small_stride(source.width));
-    let small_reference = reference.small();
-    let planes = [&source.data[..], &samples.data[..], &small[..], small_reference];
-    let ends = planes.iter().scan(0, |end, plane| {
-        *end += plane.len();
-        Some(*end)
-    });
-    let ends: Vec<usize> = ends.collect();
+) -> Result<Vec<Vec<[Mv; 2]>>, Error> {
+    let small_stride = small_stride(source.width);
+    let small = small_source(source);
+    let mut planes = vec![&source.data[..], &small[..]];
+    // Where the planes of each reference begin
+    let mut starts = Vec::new();
+    let mut end = source.data.len() + small.len();
+    for reference in references {
+        let of_reference = [&reference.whole.data[..], reference.small()];
+        starts.push(end);
+        end += of_reference.iter().map(|plane| plane.len()).sum::<usize>();
+        planes.extend(of_reference);
+    }
     let index = SMALL_BORDER * small_stride + SMALL_BORDER;
     let mut blocks: Vec<MeBlock> = Vec::new();
-    for (size, cur, reference, strides) in [
-        (SUPERBLOCK, 0, ends[0] + samples.index(0, 0), (source.stride, samples.stride)),
-        (COARSE_BLOCK, ends[1], ends[2] + index, (source.width / 4, small_stride)),
-    ] {
-        for row in 0..source.height / SUPERBLOCK {
-            for column in 0..source.width / SUPERBLOCK {
-                blocks.push(MeBlock {
-                    cur_base: cur as u32,
-                    ref_base: reference as u32,
-                    bx: (column * size) as u32,
-                    by: (row * size) as u32,
-                    cur_stride: strides.0 as u32,
-                    ref_stride: strides.1 as u32,
-                    dst: 3 * blocks.len() as u32,
-                });
+    for is_small in [false, true] {
+        for (reference, start) in references.iter().zip(&starts) {
+            let samples = &reference.whole;
+            let (size, cur, reference, strides) = if is_small {
+                let start = start + samples.data.len() + index;
+                (COARSE_BLOCK, source.data.len(), start, (source.width / 4, small_stride))
+            } else {
+                (SUPERBLOCK, 0, start + samples.index(0, 0), (source.stride, samples.stride))
+            };
+            for row in 0..source.height / SUPERBLOCK {
+                for column in 0..source.width / SUPERBLOCK {
+                    blocks.push(MeBlock {
+                        cur_base: cur as u32,
+                        ref_base: reference as u32,
+                        bx: (column * size) as u32,
+                        by: (row * size) as u32,
+                        cur_stride: strides.0 as u32,
+                        ref_stride: strides.1 as u32,
+                        dst: 3 * blocks.len() as u32,
+                    });
+                }
             }
         }
     }
-    let planes = planes.concat();
     let mut results = vec![0; 3 * blocks.len()];
     let count = blocks.len() / 2;
     // Nothing else happens while this is locked, so that no thread waits for itself.
@@ -660,19 +691,22 @@ fn starts_on_device(
     let start = |(near, far): (&[i32; 3], &[i32; 3])| {
         [[near[0] * 8, near[1] * 8], [far[0] * 32, far[1] * 32]]
     };
-    Ok(near.iter().zip(far).map(start).collect())
+    let of_reference = (count / references.len().max(1)).max(1);
+    let near = near.chunks(of_reference).zip(far.chunks(of_reference));
+    Ok(near.map(|(near, far)| near.iter().zip(far).map(start).collect()).collect())
 }
 
 /// The averages of squares of 4x4 samples
 fn smaller(data: &[u16], stride: usize, (width, height): (usize, usize)) -> Vec<u16> {
     let mut small = Vec::with_capacity(width * height);
+    let mut sums = vec![0u16; 4 * width];
     for rows in data.chunks(4 * stride).take(height) {
-        let rows: [&[u16]; 4] = std::array::from_fn(|i| &rows[i * stride..][..4 * width]);
-        let rows = rows.map(|row| row.as_chunks::<4>().0);
-        small.extend((0..width).map(|x| {
-            let sum = |row: &[[u16; 4]]| row[x].iter().map(|&v| u32::from(v)).sum::<u32>();
-            (rows.into_iter().map(sum).sum::<u32>() >> 4) as u16
-        }));
+        let [a, b, c, d]: [&[u16]; 4] = std::array::from_fn(|i| &rows[i * stride..][..4 * width]);
+        // Samples have up to 10 bits.
+        for (i, sum) in sums.iter_mut().enumerate() {
+            *sum = a[i] + b[i] + c[i] + d[i];
+        }
+        small.extend(sums.as_chunks::<4>().0.iter().map(|[a, b, c, d]| (a + b + c + d) >> 4));
     }
     small
 }
@@ -798,12 +832,11 @@ mod tests {
         let pass = Mutex::new(MotionPass::new(&context).unwrap());
         let [source, mut flat] = [(); 2].map(|_| noise(192, 128));
         flat.data.fill(90);
-        for other in [&source, &flat] {
-            let reference = Reference::new(other, 8);
-            let near = (0..6).map(|i| near(&reference, &source, (i % 3 * 64, i / 3 * 64)));
-            let far = far(&reference, &source);
-            let expected: Vec<_> = near.zip(far).map(|(near, far)| [near, far]).collect();
-            assert_eq!(starts_on_device(&pass, &reference, &source).unwrap(), expected);
-        }
+        let references = [&source, &flat].map(|other| Reference::new(other, 8));
+        let expected = references.each_ref().map(|reference| {
+            let near = (0..6).map(|i| near(reference, &source, (i % 3 * 64, i / 3 * 64)));
+            near.zip(far(reference, &source)).map(|(near, far)| [near, far]).collect::<Vec<_>>()
+        });
+        assert_eq!(starts_on_device(&pass, &references.each_ref(), &source).unwrap(), expected);
     }
 }

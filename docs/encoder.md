@@ -175,7 +175,9 @@ With a faster GPU, the CPU is the limit. It now relies more on the plan: the bes
 the best way to divide an area without intra modes, warps as the device fitted them, two instead of
 four trials, and other transform types than DCTs only for the best vector. An inter frame needs 9.9
 instead of 17.9 billion instructions of the CPU (the average of the three clips), for 1.0 to 2.6% more
-data. Count instructions (`perf stat -e instructions:u`) to compare such changes: times of the CPU vary
+data. That is 7.1 billion
+since searches for the state of a superblock only look at its neighbours, the device searches all references of
+a picture at once, and the CPU tries fewer angles after a plan (0.4% more data). Count instructions (`perf stat -e instructions:u`) to compare such changes: times of the CPU vary
 by 10% and more with its clock. The streams are the same each time, also when several encoders run.
 
 `av2enc` encodes several files at the same time if they have commas between them, with one device

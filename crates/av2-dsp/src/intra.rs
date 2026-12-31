@@ -3,6 +3,7 @@ use crate::math::*;
 use crate::plane::Plane;
 use crate::tables::intra::{DIP_WEIGHTS, DR_INTRA_DERIVATIVE};
 use std::ops::{Index, IndexMut};
+use std::sync::OnceLock;
 
 /// Values of YMode and UVMode.
 pub mod mode {
@@ -91,6 +92,13 @@ impl Edge {
     }
 }
 
+impl Edge {
+    /// The first `n` samples after the corner
+    fn first(&self, n: usize) -> &[i32] {
+        &self.0[Self::START as usize..][..n]
+    }
+}
+
 impl Index<isize> for Edge {
     type Output = i32;
 
@@ -156,9 +164,13 @@ impl Site {
         }
         if self.have_above {
             let limit = (plane.width - 1).min(x + w + self.above_right - 1);
-            for i in 0..count {
-                above[i] = plane.at(limit.min(x + i as usize), y - 1 - line_above);
+            let row = &plane.data[(y - 1 - line_above) * plane.stride + x..][..limit + 1 - x];
+            let out = &mut above.0[Edge::START as usize..][..count as usize];
+            let (inside, outside) = out.split_at_mut(row.len().min(count as usize));
+            for (out, &v) in inside.iter_mut().zip(row) {
+                *out = v.into();
             }
+            outside.fill(row[row.len() - 1].into());
         }
         if self.have_left {
             let limit = (plane.height - 1).min(y + h + self.below_left - 1);
@@ -231,8 +243,21 @@ impl Predicted {
         Self { w: site.w, data }
     }
 
+    /// `f` writes a row.
+    fn of_rows(site: &Site, mut f: impl FnMut(usize, &mut [i32])) -> Self {
+        let mut data = vec![0; site.w * site.h];
+        for (i, row) in data.chunks_exact_mut(site.w).enumerate() {
+            f(i, row);
+        }
+        Self { w: site.w, data }
+    }
+
     fn at(&self, i: usize, j: usize) -> i32 {
         self.data[i * self.w + j]
+    }
+
+    fn row(&self, i: usize) -> &[i32] {
+        &self.data[i * self.w..][..self.w]
     }
 }
 
@@ -269,17 +294,15 @@ pub fn predict(plane: &mut Plane, site: &Site, prediction: &Prediction) {
 
 fn paeth(site: &Site, Edges { above, left }: &Edges) -> Predicted {
     let corner = above[-1];
-    Predicted::new(site, |i, j| {
-        let (above, left) = (above[j as isize], left[i as isize]);
-        let base = above + left - corner;
-        let (d_left, d_above) = ((base - left).abs(), (base - above).abs());
-        let d_corner = (base - corner).abs();
-        if d_left <= d_above && d_left <= d_corner {
-            left
-        } else if d_above <= d_corner {
-            above
-        } else {
-            corner
+    let above = above.first(site.w);
+    Predicted::of_rows(site, |i, row| {
+        let left = left[i as isize];
+        for (out, &above) in row.iter_mut().zip(above) {
+            let base = above + left - corner;
+            let (d_left, d_above) = ((base - left).abs(), (base - above).abs());
+            let d_corner = (base - corner).abs();
+            let other = if d_above <= d_corner { above } else { corner };
+            *out = if d_left <= d_above && d_left <= d_corner { left } else { other };
         }
     })
 }
@@ -351,17 +374,26 @@ fn smooth(site: &Site, Edges { above, left }: &Edges, mode: u8) -> Predicted {
     let (below_left, above_right) = (left[h as isize], above[w as isize]);
     let scale = (log2_w + log2_h - 4 + 2) >> 2;
     let weight = |i: i32| 32 >> ((i << 1) >> scale).min(6);
-    Predicted::new(site, |i, j| {
-        let (top, side) = (above[j as isize], left[i as isize]);
-        let (i, j) = (i as i32, j as i32);
-        let horz = above_right + round2((side - above_right) * (w - 1 - j), log2_w);
-        let vert = below_left + round2((top - below_left) * (h - 1 - i), log2_h);
-        let horz = horz + round2((side - horz) * weight(j), 6);
-        let vert = vert + round2((top - vert) * weight(i), 6);
-        match mode {
-            mode::SMOOTH_H => horz,
-            mode::SMOOTH_V => vert,
-            _ => round2(vert + horz, 1),
+    // What depends on the column alone
+    let mut columns = [[0; 2]; 64];
+    for (j, column) in (0..).zip(&mut columns[..site.w]) {
+        *column = [w - 1 - j, weight(j)];
+    }
+    let (above, columns) = (above.first(site.w), &columns[..site.w]);
+    Predicted::of_rows(site, |i, row| {
+        let side = left[i as isize];
+        let i = i as i32;
+        let (from_below, near_top) = (h - 1 - i, weight(i));
+        for ((out, &top), [from_right, near_side]) in row.iter_mut().zip(above).zip(columns) {
+            let horz = above_right + round2((side - above_right) * from_right, log2_w);
+            let vert = below_left + round2((top - below_left) * from_below, log2_h);
+            let horz = horz + round2((side - horz) * near_side, 6);
+            let vert = vert + round2((top - vert) * near_top, 6);
+            *out = match mode {
+                mode::SMOOTH_H => horz,
+                mode::SMOOTH_V => vert,
+                _ => round2(vert + horz, 1),
+            };
         }
     })
 }
@@ -517,21 +549,33 @@ fn directional(site: &Site, plane: &Plane, d: &Directional) -> Predicted {
     let other = if steep { angle + 180 } else { angle - 180 };
     let other = single_directional(site, &mut edges, other, line, d.luma);
     let (c_shift, r_shift) = (w >> (IBP_WEIGHT_SIZE_LOG2 + 1), h >> (IBP_WEIGHT_SIZE_LOG2 + 1));
-    Predicted::new(site, |r, c| {
-        let (i, j) = (r >> r_shift, c >> c_shift);
-        let s = if steep { weights[i][j] } else { weights[j][i] };
-        let sum = pred.at(r, c) * s + other.at(r, c) * (IBP_WEIGHT_MAX - s);
-        round2(sum, IBP_WEIGHT_SHIFT)
+    Predicted::of_rows(site, |r, row| {
+        let i = r >> r_shift;
+        let mut factors = [0; 64];
+        let factors = &mut factors[..w];
+        for (c, factor) in factors.iter_mut().enumerate() {
+            let j = c >> c_shift;
+            *factor = if steep { weights[i][j] } else { weights[j][i] };
+        }
+        let samples = pred.row(r).iter().zip(other.row(r)).zip(&*factors);
+        for (out, ((a, b), s)) in row.iter_mut().zip(samples) {
+            *out = round2(a * s + b * (IBP_WEIGHT_MAX - s), IBP_WEIGHT_SHIFT);
+        }
     })
 }
 
-fn ibp_weights(angle: i32) -> [[i32; 16]; 16] {
-    let dy = i32::from(DR_INTRA_DERIVATIVE[(90 - angle.max(39)) as usize]);
-    std::array::from_fn(|r| {
-        std::array::from_fn(|c| {
-            let y = dy * (c as i32 + 1);
-            let (shift, factor) = resolve_divisor((((r as i32 + 1) << 6) + y) as u32);
-            round2(y * factor, shift - 7)
+/// For angles below 90
+fn ibp_weights(angle: i32) -> &'static [[i32; 16]; 16] {
+    static WEIGHTS: [OnceLock<[[i32; 16]; 16]>; 52] = [const { OnceLock::new() }; 52];
+    let index = (90 - angle.max(39)) as usize;
+    WEIGHTS[index].get_or_init(|| {
+        let dy = i32::from(DR_INTRA_DERIVATIVE[index]);
+        std::array::from_fn(|r| {
+            std::array::from_fn(|c| {
+                let y = dy * (c as i32 + 1);
+                let (shift, factor) = resolve_divisor((((r as i32 + 1) << 6) + y) as u32);
+                round2(y * factor, shift - 7)
+            })
         })
     })
 }

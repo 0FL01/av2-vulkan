@@ -43,8 +43,8 @@ pub fn filter(
     let reference = |&other: &usize| Reference::of_few_blocks(&pictures[other][0], bit_depth);
     let references: Vec<Reference> = others.par_iter().map(reference).collect();
     let pass = device.map(|passes| &passes.motion);
-    let search = |reference| Search::new(reference, &source[0], 0.3 * step, 1, pass);
-    let searches: Vec<Search> = references.iter().map(search).collect::<Result<_, Error>>()?;
+    let references: Vec<&Reference> = references.iter().collect();
+    let searches = Search::of_all(&references, &source[0], 0.3 * step, 1, pass)?;
     let vectors: Vec<Vec<Mv>> = match device {
         Some(device) => {
             let pictures: Vec<&Plane> = others.iter().map(|&other| &pictures[other][0]).collect();
@@ -79,24 +79,38 @@ pub fn filter(
         let (width, height, stride) = (plane.width, plane.height, plane.stride);
         let rows = plane.block_mut(0, 0).par_chunks_mut(stride).take(height);
         rows.enumerate().for_each(|(y, row)| {
-            let mut sums: Vec<[f32; 2]> = row[..width].iter().map(|&v| [v.into(), 1.0]).collect();
+            let row = &mut row[..width];
+            let mut sums: Vec<f32> = row.iter().map(|&v| v.into()).collect();
+            let mut weights = vec![1.0f32; width];
             for planes in &moved {
                 let [values, differences] =
                     [&planes[i].0, &planes[i].1].map(|samples| &samples[y * width..][..width]);
-                for ((sum, value), difference) in sums.iter_mut().zip(values).zip(differences) {
+                let sums = sums.iter_mut().zip(&mut weights);
+                for ((sum, value), difference) in sums.zip(values).zip(differences) {
                     // Differences like those of noise do not matter.
                     let excess = (difference * scale - 1.0).max(0.0);
-                    let weight = SHARE * (-excess / TOLERANCE).exp();
-                    sum[0] += weight * value;
-                    sum[1] += weight;
+                    let weight = SHARE * decay(excess / TOLERANCE);
+                    *sum.0 += weight * value;
+                    *sum.1 += weight;
                 }
             }
-            for (out, [sum, weight]) in row.iter_mut().zip(sums) {
+            for ((out, sum), weight) in row.iter_mut().zip(sums).zip(weights) {
                 *out = (sum / weight + 0.5) as u16;
             }
         });
         plane
     }))
+}
+
+/// About e to the power of `-x`, for `x` from 0 on. This is much faster than an exact one.
+#[inline(always)]
+fn decay(x: f32) -> f32 {
+    let x = (1.0 - x.min(16.0) / 32.0).max(0.0);
+    let x = x * x;
+    let x = x * x;
+    let x = x * x;
+    let x = x * x;
+    x * x
 }
 
 /// A picture with its blocks moved to where another one has them
@@ -131,10 +145,14 @@ fn around_each(source: &Plane, predicted: &[f32]) -> Vec<f32> {
         line.clear();
         let pairs = source.row(y)[..width].iter().zip(predicted);
         line.extend(pairs.map(|(&a, b)| (f32::from(a) - b).powi(2)));
-        rows.extend((0..width).map(|x| {
+        let at_edge = |x: usize| {
             let near = &line[x.saturating_sub(RADIUS)..(x + RADIUS + 1).min(width)];
             near.iter().sum::<f32>() / near.len() as f32
-        }));
+        };
+        rows.extend((0..RADIUS).map(at_edge));
+        let [a, b, c, d, e] = std::array::from_fn(|i| &line[i..][..width - 2 * RADIUS]);
+        rows.extend((0..width - 2 * RADIUS).map(|i| (a[i] + b[i] + c[i] + d[i] + e[i]) / 5.0));
+        rows.extend((width - RADIUS..width).map(at_edge));
     }
     let mut result = vec![0.0f32; width * height];
     for (y, out) in result.chunks_mut(width).enumerate() {

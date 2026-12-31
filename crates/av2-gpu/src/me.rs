@@ -60,12 +60,12 @@ impl MotionPass {
         })
     }
 
-    /// `planes` holds the current and reference planes packed as u16, two samples per
-    /// word. `blocks` carry their origins and plane offsets. Those from `small` on are blocks of
+    /// `planes` are the current and reference planes, which come one after another for `blocks`.
+    /// `blocks` carry their origins and plane offsets. Those from `small` on are blocks of
     /// small pictures. Results land in `out` (three values per block).
     pub fn run(
         &mut self,
-        planes: &[u16],
+        planes: &[&[u16]],
         blocks: &[MeBlock],
         small: usize,
         out: &mut [i32],
@@ -75,7 +75,13 @@ impl MotionPass {
             return Ok(());
         }
         let context = self.context.clone();
-        let samples = self.planes.upload(&context, planes)?;
+        let count = planes.iter().map(|plane| plane.len()).sum();
+        let samples = self.planes.reserve(&context, count, MemoryUse::Upload)?;
+        let mut start = 0;
+        for plane in planes {
+            samples.host.write(start, plane);
+            start += plane.len();
+        }
         let inputs = self.blocks.upload(&context, blocks)?;
         let vectors = self.out.reserve(&context, out.len(), MemoryUse::Readback)?;
         self.program.set_buffers(&[samples.device, inputs.device, vectors.device]);

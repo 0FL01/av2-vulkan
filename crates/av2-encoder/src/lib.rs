@@ -210,6 +210,7 @@ struct Past {
     /// Has the pictures that later frames refer to
     decoder: Decoder,
     slots: [Option<Arc<Slot>>; SLOTS],
+    unused: Arc<analysis::Unused>,
 }
 
 /// Encodes pictures of the same size.
@@ -298,6 +299,7 @@ impl Encoder {
                 device: None,
                 decoder: Decoder::default(),
                 slots: Default::default(),
+                unused: Default::default(),
             }),
         })
     }
@@ -483,20 +485,24 @@ impl Past {
         let mut inter = match &header.inter {
             Some(inter) => {
                 let step = if inter.mv_precision > QUARTER_SAMPLE { 1 } else { 2 };
-                let mut sources = Vec::new();
-                for (&slot, distance) in inter.ref_frame_idx.iter().zip(inter.frame_distance) {
+                let slots = inter.ref_frame_idx.iter().map(|&slot| {
                     let slot = self.slots[usize::from(slot)].as_ref();
-                    let slot = slot.ok_or(Error::Unsupported("a missing reference"))?;
-                    let pass = self.device.as_ref().map(|passes| &passes.motion);
-                    let search = stage("1 search references", || {
-                        Search::new(&slot.reference, &source[0], lambda, step, pass)
-                    })?;
-                    sources.push(analysis::Source {
-                        search,
-                        planes: &slot.picture.planes,
-                        distance,
-                    });
-                }
+                    slot.ok_or(Error::Unsupported("a missing reference"))
+                });
+                let slots = slots.collect::<Result<Vec<_>>>()?;
+                let references: Vec<&Reference> =
+                    slots.iter().map(|slot| &slot.reference).collect();
+                let pass = self.device.as_ref().map(|passes| &passes.motion);
+                let searches = stage("1 search references", || {
+                    Search::of_all(&references, &source[0], lambda, step, pass)
+                })?;
+                let sources = searches.into_iter().zip(slots).zip(inter.frame_distance);
+                let sources = sources.map(|((search, slot), distance)| analysis::Source {
+                    search,
+                    planes: &slot.picture.planes,
+                    distance,
+                });
+                let sources: Vec<_> = sources.collect();
                 let saved = |i: usize| {
                     let slot = *inter.ref_frame_idx.get(i)?;
                     Some(&*self.decoder.reference(slot.into())?.motion)
@@ -523,24 +529,21 @@ impl Past {
                 Search::new(&tip_reference, &source[0], lambda, inter.step, pass)
             })?);
         }
-        let analysis = analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref());
+        let analysis =
+            analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref(), &self.unused);
         let plan = || -> Result<_> {
             Ok(match (self.device.as_deref(), &inter) {
                 (Some(device), Some(inter)) => Some(plan::superblocks(
-                    |input| Ok(device.plan().run(input)?),
+                    device,
                     inter,
                     source,
                     bit_depth,
                     &quant,
                     tip_planes.as_ref(),
                 )?),
-                (Some(device), None) => Some(plan::key_superblocks(
-                    |input| Ok(device.plan().run(input)?),
-                    |input| Ok(lock(&device.trial).run(input)?),
-                    source,
-                    bit_depth,
-                    &quant,
-                )?),
+                (Some(device), None) => {
+                    Some(plan::key_superblocks(device, source, bit_depth, &quant)?)
+                }
                 _ => None,
             })
         };

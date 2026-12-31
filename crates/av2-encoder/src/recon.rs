@@ -1,11 +1,12 @@
 //! Quantizes the difference between a prediction and the source.
-use crate::transform::{Residual, coefficient_scale};
+use crate::transform::{Residual, coefficient_scale, energy};
 use av2_bitstream::{FrameHeader, LumaTransform, transform_types};
 use av2_dsp::intra::mode;
 use av2_dsp::plane::Plane;
 use av2_dsp::secondary::{self, Secondary};
 use av2_dsp::transform::{Tx1d, TxKind, TxSize, inverse_add};
 use av2_gpu::PlanNumbers;
+use std::sync::OnceLock;
 
 /// The quantizers of a frame.
 pub struct Quantizers {
@@ -205,23 +206,29 @@ impl Quantizers {
         limit: f32,
     ) -> (f32, Option<Vec<i32>>) {
         let steps = self.orthonormal_steps(plane, size);
-        // Each coefficient costs at least its square or the bits of a level.
         let weight = self.weights[plane];
+        let (w, h) = size.coded_dims();
+        // Without coefficients, and how much those of each diagonal and the ones before it can save:
+        // each costs at least its square or the bits of a level.
+        let distortion = weight * (energy(coefs) + lost);
+        let without = distortion + self.lambda * EMPTY_BITS;
         let most = LEAST_LEVEL_BITS * self.lambda;
-        let mut sums = [0.0f32; 8];
-        let (parts, rest) = coefs.as_chunks::<8>();
-        for part in parts {
-            for (sum, v) in sums.iter_mut().zip(part) {
-                *sum += (weight * v * v).min(most);
+        let mut savings = [0.0f32; 64];
+        for (y, row) in coefs.chunks_exact(w).enumerate() {
+            for (saving, v) in savings[y..][..w].iter_mut().zip(row) {
+                *saving += (weight * v * v - most).max(0.0);
             }
         }
-        debug_assert!(rest.is_empty());
-        let least = sums.iter().sum::<f32>() + weight * lost + self.lambda * EMPTY_BITS;
-        if 0.9999 * least >= limit {
+        let mut sum = 0.0;
+        for saving in &mut savings {
+            sum += *saving;
+            *saving = sum;
+        }
+        let without_error = without - 1e-4 * distortion;
+        if without_error - sum >= limit {
             return (f32::INFINITY, None);
         }
         // The last diagonal with a level
-        let (w, h) = size.coded_dims();
         let mut last = (coefs[0].abs() >= 0.5 * steps[0]).then_some(0);
         for (y, row) in coefs.chunks_exact(w).enumerate() {
             for (part, coefs) in row.as_chunks::<4>().0.iter().enumerate().rev() {
@@ -238,40 +245,49 @@ impl Quantizers {
         let Some(last) = last else { return (f32::INFINITY, None) };
         // Two more columns and rows make sure that there are neighbours.
         let stride = w + 2;
-        let mut levels = vec![0i32; stride * (h + 2)];
+        let mut levels = [0i32; 34 * 34];
+        // Where there are levels
+        let mut places = [0u16; 32 * 32];
+        let mut count = 0;
+        let logarithms = logarithms();
+        let [first, more] = POSITION_BITS[plane.min(1)];
         // Relative to a residual without coefficients
         let mut cost = 0.0f32;
-        let mut has_levels = false;
         for diagonal in (0..=last).rev() {
+            // The next one may be the last coefficient, and then the ones so far cost nothing.
+            if without_error + cost.min(0.0) - savings[diagonal] >= limit {
+                return (f32::INFINITY, None);
+            }
+            let step = steps[usize::from(diagonal > 0)];
+            let classes = &LEVEL_BITS[usize::from(diagonal >= 4)];
             for y in (diagonal + 1).saturating_sub(w)..h.min(diagonal + 1) {
                 let x = diagonal - y;
                 let coef = coefs[y * w + x].abs();
-                let step = steps[usize::from(x + y > 0)];
-                let scaled = coef / step;
-                if !has_levels && scaled < 0.5 {
+                let is_small = coef < 0.5 * step;
+                if count == 0 && is_small {
                     continue;
                 }
                 let at = y * stride + x;
-                let near = 2 * (levels[at + 1] + levels[at + stride])
-                    + levels[at + stride + 1]
-                    + levels[at + 2]
-                    + levels[at + 2 * stride];
-                let costs = LevelCosts::new(diagonal, near);
+                let near = &levels[at..at + 2 * stride + 1];
+                let near =
+                    2 * (near[1] + near[stride]) + near[stride + 1] + near[2] + near[2 * stride];
+                let bits = &classes[usize::from(CLASSES[near.min(33) as usize])];
                 // One is farther away, and takes more bits.
-                if scaled < 0.5 {
-                    cost += self.lambda * costs.bits(0.0);
+                if is_small {
+                    cost += self.lambda * bits[0];
                     continue;
                 }
+                let scaled = coef / step;
                 let price = |level: f32, bits: f32| {
                     let error = (scaled - level) * step;
                     weight * (error * error - coef * coef) + self.lambda * bits
                 };
                 let floor = scaled.floor();
-                let zero = price(0.0, costs.bits(0.0));
-                let mut best = if has_levels { (zero, 0.0) } else { (f32::INFINITY, 0.0) };
+                let zero = price(0.0, bits[0]);
+                let mut best = if count > 0 { (zero, 0.0) } else { (f32::INFINITY, 0.0) };
                 for level in [floor, floor + 1.0] {
                     if level > 0.0 && (level <= floor || scaled - floor > 0.3) {
-                        let price = price(level, costs.bits(level));
+                        let price = price(level, level_bits(bits, level, logarithms));
                         if price < best.0 {
                             best = (price, level);
                         }
@@ -282,21 +298,22 @@ impl Quantizers {
                     continue;
                 }
                 // This may be better as the last coefficient, with zeros behind it.
-                let position = (diagonal as f32 + 1.0).log2();
-                let [first, more] = POSITION_BITS[plane.min(1)];
+                let position = logarithms[diagonal + 1];
                 let level = LAST_BITS[0] + LAST_BITS[1] * (best.1 - 1.0).min(6.0);
                 let alone = price(best.1, first + more * position + level);
-                if !has_levels || alone < cost + best.0 {
-                    levels.fill(0);
+                if count == 0 || alone < cost + best.0 {
+                    places[..count].iter().for_each(|&at| levels[usize::from(at)] = 0);
+                    count = 0;
                     cost = alone;
-                    has_levels = true;
                 } else {
                     cost += best.0;
                 }
                 levels[at] = best.1 as i32;
+                places[count] = at as u16;
+                count += 1;
             }
         }
-        if !has_levels || cost >= 0.0 {
+        if count == 0 || cost >= 0.0 {
             return (f32::INFINITY, None);
         }
         let mut result = Vec::with_capacity(w * h);
@@ -304,7 +321,6 @@ impl Quantizers {
             let signed = |(&level, &coef): (&i32, &f32)| if coef < 0.0 { -level } else { level };
             result.extend(levels.iter().zip(coefs).map(signed));
         }
-        let distortion = weight * (coefs.iter().map(|v| v * v).sum::<f32>() + lost);
         (distortion + cost + self.lambda * EMPTY_BITS, Some(result))
     }
 
@@ -337,7 +353,7 @@ impl Quantizers {
 
     /// The cost of a block without coefficients.
     fn empty_cost(&self, plane: usize, residual: &[f32]) -> f32 {
-        self.weights[plane] * residual.iter().map(|v| v * v).sum::<f32>() + self.lambda * EMPTY_BITS
+        self.weights[plane] * energy(residual) + self.lambda * EMPTY_BITS
     }
 
     /// The dequantization of section 7.14.4.
@@ -382,23 +398,33 @@ const LEVEL_BITS: [[[f32; 4]; 8]; 2] = [
     ],
 ];
 
-struct LevelCosts(&'static [f32; 4]);
-
-impl LevelCosts {
-    fn new(diagonal: usize, near: i32) -> Self {
-        let class = match near {
-            0..=2 => near as usize,
-            _ => ((near - 1).ilog2() as usize + 2).min(7),
-        };
-        Self(&LEVEL_BITS[usize::from(diagonal >= 4)][class])
+/// The second index of [`LEVEL_BITS`] by the sum of the levels near a coefficient. More than the
+/// last one count like that.
+const CLASSES: [u8; 34] = {
+    let mut classes = [
+        0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0,
+    ];
+    let mut near = 3;
+    while near < classes.len() {
+        classes[near] = (near - 1).ilog2() as u8 + 2;
+        near += 1;
     }
+    classes
+};
 
-    fn bits(&self, level: f32) -> f32 {
-        let [zero, one, two, more] = *self.0;
-        match level {
-            0.0 => zero,
-            1.0 => one,
-            _ => two + more * (level - 2.0).min(4.0) + (level - 5.0).max(1.0).log2() * 1.5,
-        }
+/// Logarithms to base 2 of the first numbers, and that of 1 for 0
+fn logarithms() -> &'static [f32; 128] {
+    static LOGARITHMS: OnceLock<[f32; 128]> = OnceLock::new();
+    LOGARITHMS.get_or_init(|| std::array::from_fn(|i| (i as f32).max(1.0).log2()))
+}
+
+/// The bits of a level other than 0. `bits` are from [`LEVEL_BITS`].
+fn level_bits([_, one, two, more]: &[f32; 4], level: f32, logarithms: &[f32; 128]) -> f32 {
+    if level == 1.0 {
+        return *one;
     }
+    let far = (level - 5.0).max(1.0);
+    let far = logarithms.get(far as usize).copied().unwrap_or_else(|| far.log2());
+    two + more * (level - 2.0).min(4.0) + far * 1.5
 }
