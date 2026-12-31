@@ -169,13 +169,14 @@ fn plans_of_the_device_are_nearly_as_good() {
         let mut encoders = [0, 1].map(|_| Encoder::new(size, bit_depth, settings).unwrap());
         encoders[1].use_device(&context).unwrap();
         let mut decoder = Decoder::default();
+        let mut sums = [0, 0];
         for i in 0..3 {
             let mut picture = moved(&large, size, i);
             if i == 2 {
                 picture.planes[0].data.fill(90);
             }
             let [a, b] = encoders.each_mut().map(|encoder| encoder.encode(&picture).unwrap());
-            assert!(b.data.len() * 10 < a.data.len() * 11 + 200, "picture {i}");
+            sums = [sums[0] + a.data.len(), sums[1] + b.data.len()];
             let shown =
                 ObuIter::new(&b.data).flat_map(|obu| decoder.decode(&obu.unwrap()).unwrap());
             let shown: Vec<_> = shown.collect();
@@ -184,6 +185,7 @@ fn plans_of_the_device_are_nearly_as_good() {
                 assert!(decoded.data == own.data, "picture {i}");
             }
         }
+        assert!(sums[1] * 10 < sums[0] * 11, "{sums:?} bytes");
     }
     assert_eq!(context.validation_errors(), 0);
 }

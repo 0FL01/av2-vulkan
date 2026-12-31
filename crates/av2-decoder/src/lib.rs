@@ -61,6 +61,22 @@ pub struct Frame {
 }
 
 impl Frame {
+    fn new(frame: &CodedFrame, planes: Vec<Plane>) -> Self {
+        let CodedFrame { sequence: seq, header, .. } = frame;
+        Self {
+            width: header.width,
+            height: header.height,
+            cropping: header.cropping(seq),
+            bit_depth: seq.bit_depth,
+            chroma_format: seq.chroma_format,
+            order_hint: header.order_hint,
+            color: frame.color,
+            timing: frame.timing,
+            sar: frame.sar,
+            planes,
+        }
+    }
+
     /// Appends the visible samples in raster order, with one byte per sample or,
     /// if `wide`, two in little endian order.
     pub fn write_raw(&self, wide: bool, out: &mut Vec<u8>) {
@@ -141,18 +157,7 @@ pub fn filter(
     inspect(Stage::Ccso, &planes);
     let planes = filters.restore(&deblocked, planes);
     inspect(Stage::Restoration, &planes);
-    Frame {
-        width: header.width,
-        height: header.height,
-        cropping: header.cropping(seq),
-        bit_depth: seq.bit_depth,
-        chroma_format: seq.chroma_format,
-        order_hint: header.order_hint,
-        color: frame.color,
-        timing: frame.timing,
-        sar: frame.sar,
-        planes,
-    }
+    Frame::new(frame, planes)
 }
 
 /// What later frames need of a decoded frame.
@@ -369,6 +374,21 @@ impl Decoder {
     /// Reads one OBU. Returns the frames that can be shown now.
     pub fn decode(&mut self, obu: &Obu) -> Result<Vec<Arc<Frame>>> {
         self.decode_with(obu, &mut |_, _, _| ())
+    }
+
+    /// Like [`Decoder::decode`] for an encoder, which knows the samples: `planes` returns those of a
+    /// frame. The prediction must not refine motion vectors.
+    pub fn decode_known(
+        &mut self,
+        obu: &Obu,
+        mut planes: impl FnMut() -> Vec<Plane>,
+    ) -> Result<Vec<Arc<Frame>>> {
+        let shown = self.store.decode(Some(obu), |frame, refs| {
+            let motion = save_motion(frame, &motion(frame, refs)?, |_, _| [[0; 2]; 2]);
+            let picture = Arc::new(Frame::new(frame, planes()));
+            Ok::<_, Error>(Reference { picture, motion: Arc::new(motion) })
+        })?;
+        Ok(shown.into_iter().map(finished_picture).collect())
     }
 
     /// Like [`Decoder::decode`], but preserves [`PacketMeta`] across reordering.

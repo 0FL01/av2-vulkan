@@ -534,6 +534,7 @@ impl Encoder {
                 &quant,
                 tip_planes.as_ref(),
             )?),
+            (Some(pass), None) => Some(plan::key_superblocks(pass, source, bit_depth, &quant)?),
             _ => None,
         };
         let (trees, planes) = analysis.frame(known);
@@ -543,7 +544,7 @@ impl Encoder {
         let symbols = coder.finish();
         let (tile, parsed) = symbols.encode(&seq, &header, self.decoder.refs(), 0)?;
         let frame = CodedFrame::of_encoder(&seq, &header, parsed);
-        let (header, errors) = filters::choose(&frame, &planes, source);
+        let (header, mut filtered, errors) = filters::choose(&frame, &planes, source);
         let mut group =
             if is_key { header.write_key_frame(&seq)? } else { header.write_inter_frame(&seq)? };
 
@@ -561,12 +562,14 @@ impl Encoder {
             && quant.frame_cost(tip_errors, tip.len()) < quant.frame_cost(errors, data.len())
         {
             (data, planes) = (tip, tip_planes);
+            filtered = planes.clone();
         }
 
         let slot = if is_key { 0 } else { self.oldest_slot() };
         let mut shown = Vec::new();
         for obu in ObuIter::new(&data) {
-            shown.extend(self.decoder.decode(&obu?)?);
+            let planes = || std::mem::take(&mut filtered).into();
+            shown.extend(self.decoder.decode_known(&obu?, planes)?);
         }
         let own = |picture: &Arc<Frame>| picture.order_hint == task.order_hint;
         let stored = || {

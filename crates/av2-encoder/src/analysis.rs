@@ -18,7 +18,7 @@ use av2_dsp::transform::TxSize;
 use rayon::prelude::*;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// The modes of a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -350,6 +350,9 @@ pub struct Known {
     pub plans: HashMap<Area, (Partition, f32)>,
     /// The ways to divide areas that are worth a trial, if not all are
     pub allowed: HashMap<Area, Vec<Partition>>,
+    /// Which kinds of motion are worth a trial, if not all are: the best reference and the second
+    /// one, the interpolation, a pair, and warps of the best and the second reference
+    pub kinds: HashMap<Area, [bool; 6]>,
     /// The best vector for each reference, with its cost
     pub searches: HashMap<Area, Vec<(f32, Mv)>>,
     pub pairs: HashMap<(Area, [i8; 2]), Vectors>,
@@ -663,6 +666,11 @@ struct State {
 }
 
 impl State {
+    /// How many blocks it has, if it is for an inter frame
+    fn count(&self) -> usize {
+        self.candidates.as_ref().map_or(0, |candidates| candidates.count())
+    }
+
     fn start_superblock(&mut self, at: (usize, usize)) {
         if let Some(candidates) = &mut self.candidates {
             candidates.start_superblock((at.1 / 4, at.0 / 4));
@@ -746,11 +754,15 @@ impl<'a> Analysis<'a> {
     pub fn frame(&self, known: Option<Vec<Known>>) -> (Vec<Tree>, [Plane; 3]) {
         let (columns, rows) =
             (self.source[0].width / SUPERBLOCK, self.source[0].height / SUPERBLOCK);
-        let mut state = State {
+        let state = State {
             planes: self.source.clone(),
             field: Field::new(&self.source[0]),
             candidates: self.inter.map(|inter| inter.candidates.clone()),
         };
+        // Threads would spend most of their time on copies of the state if each superblock had its
+        // own. These all get the results of all superblocks.
+        let most = rows.min(columns.div_ceil(2)).min(rayon::current_num_threads());
+        let mut states = vec![state; most];
         let mut trees = vec![None; rows * columns];
         let mut known = known.unwrap_or_default();
         known.resize_with(rows * columns, Known::default);
@@ -761,27 +773,38 @@ impl<'a> Analysis<'a> {
                 let known = std::mem::take(&mut known[row * columns + column]);
                 Some(((column * SUPERBLOCK, row * SUPERBLOCK), known))
             });
-            let on_diagonal: Vec<_> = on_diagonal.collect();
-            let done: Vec<_> = on_diagonal
-                .into_par_iter()
-                .map(|(at, mut known)| {
-                    let mut state = state.clone();
+            let left = Mutex::new(on_diagonal);
+            let next = || left.lock().unwrap_or_else(|e| e.into_inner()).next();
+            let work = |state: &mut State| {
+                let mut done = Vec::new();
+                while let Some((at, mut known)) = next() {
+                    let count = state.count();
                     state.start_superblock(at);
-                    let tree = self.superblock(&mut state, &mut known, at);
-                    (at, tree, copy(&state.planes, at, BlockSize::B64X64))
-                })
-                .collect();
-            for (at, tree, samples) in done {
-                paste(&mut state.planes, at, BlockSize::B64X64, &samples);
-                state.start_superblock(at);
-                state.store(&tree);
-                if let Some(candidates) = &mut state.candidates {
-                    candidates.finish_superblock((at.1 / 4, at.0 / 4));
+                    let tree = self.superblock(state, &mut known, at);
+                    done.push((at, tree, copy(&state.planes, at, BlockSize::B64X64)));
+                    state.forget(count, at, BlockSize::B64X64);
                 }
-                trees[at.1 / SUPERBLOCK * columns + at.0 / SUPERBLOCK] = Some(tree);
+                done
+            };
+            let mut done: Vec<_> = states.par_iter_mut().flat_map_iter(work).collect();
+            // The candidates depend on the order.
+            done.sort_by_key(|((x, y), ..)| (*y, *x));
+            states.par_iter_mut().for_each(|state| {
+                for (at, tree, samples) in &done {
+                    paste(&mut state.planes, *at, BlockSize::B64X64, samples);
+                    state.start_superblock(*at);
+                    state.store(tree);
+                    if let Some(candidates) = &mut state.candidates {
+                        candidates.finish_superblock((at.1 / 4, at.0 / 4));
+                    }
+                }
+            });
+            for ((x, y), tree, _) in done {
+                trees[y / SUPERBLOCK * columns + x / SUPERBLOCK] = Some(tree);
             }
         }
-        (trees.into_iter().flatten().collect(), state.planes)
+        let planes = states.swap_remove(0).planes;
+        (trees.into_iter().flatten().collect(), planes)
     }
 
     fn superblock(&self, state: &mut State, known: &mut Known, at: (usize, usize)) -> Tree {
@@ -800,7 +823,7 @@ impl<'a> Analysis<'a> {
         size: BlockSize,
         starts: &[Vec<Mv>],
     ) -> (f32, Tree) {
-        let count = state.candidates.as_ref().map_or(0, |candidates| candidates.count());
+        let count = state.count();
         state.forget(count, at, size);
         let key = ((at, size), state.field.superblock(at).collect());
         if let Some((cost, tree, samples)) = known.trees.get(&key) {
@@ -823,7 +846,7 @@ impl<'a> Analysis<'a> {
         size: BlockSize,
         starts: &[Vec<Mv>],
     ) -> (f32, Tree) {
-        let count = state.candidates.as_ref().map_or(0, |candidates| candidates.count());
+        let count = state.count();
         // Other blocks around it seldom change how an area is best divided.
         let plan = known.plans.get(&((x, y), size)).copied();
         if let Some((plan, bits)) = plan.filter(|(plan, _)| *plan != Partition::None) {
@@ -1014,7 +1037,8 @@ impl<'a> Analysis<'a> {
         let has_both = (1..count).any(|reference| is_past(reference) != is_past(0));
         let reference_bits = ReferenceBits::new(around, count, has_both, inter.has_tip);
         let find = |refs: [i8; 2]| candidates.find((at.1 / 4, at.0 / 4), size, refs);
-        let Known { searches, pairs, tips, trials, fits, .. } = known;
+        let Known { searches, pairs, tips, trials, fits, kinds, .. } = known;
+        let kinds = kinds.get(&(at, size)).copied().unwrap_or([true; 6]);
         let coarse = |mv: Mv| mv.map(|v| v / inter.step * inter.step);
         let near: Vec<[Mv; 2]> = (0..count as i8)
             .map(|reference| {
@@ -1052,11 +1076,11 @@ impl<'a> Analysis<'a> {
                 }
             }
         };
-        for &reference in order.iter().take(2) {
+        for (&reference, _) in order.iter().zip(&kinds[..2]).filter(|(_, kind)| **kind) {
             let base = reference_bits.single(reference);
             consider(Vectors::single(reference, searches[reference].1), base, OPTIONS);
         }
-        if let Some(search) = &inter.tip {
+        if let Some(search) = inter.tip.as_ref().filter(|_| kinds[2]) {
             let mv = *tips.entry((at, size)).or_insert_with(|| {
                 let near = find([TIP, -1]).into_iter().take(2).map(|found| coarse(found[0]));
                 search.block(at, dims, &near.chain(search.starts(at)).collect::<Vec<_>>()).1
@@ -1067,7 +1091,7 @@ impl<'a> Analysis<'a> {
         // The best one with the best one from the other side in time
         let other = order[1..].iter().find(|&&other| is_past(other) != is_past(order[0]));
         // The syntax has no pairs that begin with later references.
-        if let Some(&other) = other.filter(|&&other| other.min(order[0]) < 3) {
+        if let Some(&other) = other.filter(|&&other| other.min(order[0]) < 3 && kinds[3]) {
             let pair = [other.min(order[0]), other.max(order[0])];
             let refs = pair.map(|reference| reference as i8);
             let vectors = *pairs.entry(((at, size), refs)).or_insert_with(|| {
@@ -1087,7 +1111,7 @@ impl<'a> Analysis<'a> {
             *trials.entry(((at, size), vectors)).or_insert_with(new)
         };
         let mut warped: Vec<Block> = Vec::new();
-        for &reference in order.iter().take(2) {
+        for (&reference, _) in order.iter().zip(&kinds[4..]).filter(|(_, kind)| **kind) {
             let base = reference_bits.single(reference);
             let warps = candidates.warps((at.1 / 4, at.0 / 4), size, reference as i8);
             let target = warp::Target {

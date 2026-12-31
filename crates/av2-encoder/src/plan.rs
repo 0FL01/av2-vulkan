@@ -6,13 +6,19 @@ use crate::recon::Quantizers;
 use crate::{Error, SUPERBLOCK};
 use av2_bitstream::{BlockSize, Partition};
 use av2_dsp::plane::Plane;
-use av2_gpu::{PlanArea, PlanInput, PlanOutput, PlanPass};
+use av2_gpu::{INTRA_MODES, PlanArea, PlanInput, PlanOutput, PlanPass};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
 /// Ways to divide an area whose costs exceed the least by up to this part of it are tried, because
 /// the costs are only estimates.
 const MARGIN: f32 = 0.05;
+/// The same for key frames, where the estimates are worse
+const KEY_MARGIN: f32 = 0.15;
+/// How many ways to divide an area of a key frame are tried at most
+const KEY_DIVISIONS: usize = 2;
+/// Kinds of motion whose costs exceed the least by up to this part of it are tried.
+const KIND_MARGIN: f32 = 0.3;
 
 /// All areas that a superblock can be divided into
 struct Areas {
@@ -57,6 +63,53 @@ impl Areas {
     }
 }
 
+/// About how many bits the modes of an intra block take
+const INTRA_BITS: f32 = 14.0;
+
+/// The areas for a device
+fn list() -> Vec<PlanArea> {
+    let areas = Areas::get();
+    let list = areas.list.iter().zip(&areas.parents);
+    let area = |(&(at, size), &parent): (&Area, &usize)| {
+        let size: BlockSize = size;
+        PlanArea { at, size: (size.width(), size.height()), parent }
+    };
+    list.map(area).collect()
+}
+
+/// What a device finds out about each superblock of a key frame
+pub fn key_superblocks(
+    pass: &mut PlanPass,
+    source: &[Plane; 3],
+    bit_depth: u32,
+    quant: &Quantizers,
+) -> Result<Vec<Known>, Error> {
+    let areas = Areas::get();
+    let output = pass.run(&PlanInput {
+        pictures: &[source],
+        has_tip: false,
+        bit_depth,
+        areas: &list(),
+        starts: &[],
+        numbers: &quant.numbers(),
+        step: 1,
+    })?;
+    let columns = source[0].width / SUPERBLOCK;
+    let known = |(i, costs): (usize, &[[[f32; 2]; INTRA_MODES]])| {
+        let least = |costs: &[[f32; 2]; INTRA_MODES], i: usize| {
+            costs.iter().map(|cost| cost[i]).fold(f32::INFINITY, f32::min)
+        };
+        let bits = quant.lambda * INTRA_BITS;
+        let costs = costs.iter().map(|costs| least(costs, 0) + least(costs, 1) + bits);
+        let mut known = Known::default();
+        let at = (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
+        let limits = (KEY_MARGIN, KEY_DIVISIONS);
+        divide(areas, &mut known, at, costs.collect(), quant.lambda, limits);
+        known
+    };
+    Ok(output.intra_costs.par_chunks(areas.list.len()).enumerate().map(known).collect())
+}
+
 /// What a device finds out about each superblock. `tip` is the interpolation of the frame.
 pub fn superblocks(
     pass: &mut PlanPass,
@@ -67,13 +120,6 @@ pub fn superblocks(
     tip: Option<&[Plane; 3]>,
 ) -> Result<Vec<Known>, Error> {
     let areas = Areas::get();
-    let list = areas.list.iter().zip(&areas.parents);
-    let list = list.map(|(&(at, size), &parent)| PlanArea {
-        at,
-        size: (size.width(), size.height()),
-        parent,
-    });
-    let list: Vec<_> = list.collect();
     let (columns, rows) = (source[0].width / SUPERBLOCK, source[0].height / SUPERBLOCK);
     let position = |i: usize| (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
     let planes = inter.sources.iter().map(|source| source.planes);
@@ -100,7 +146,7 @@ pub fn superblocks(
         pictures: &pictures,
         has_tip: tip.is_some(),
         bit_depth,
-        areas: &list,
+        areas: &list(),
         starts: &starts,
         numbers: &numbers,
         step: inter.step,
@@ -140,8 +186,30 @@ fn known(
         }
     }
     let costs = &output.costs[superblock * count..][..count];
-    let least = |costs: &[f32; _]| costs.iter().copied().fold(f32::INFINITY, f32::min) + lambda;
-    let mut costs: Vec<f32> = costs.iter().map(least).collect();
+    let least = |costs: &[f32; 6]| costs.iter().copied().fold(f32::INFINITY, f32::min);
+    for (i, costs) in costs.iter().enumerate() {
+        let most = least(costs) * (1.0 + KIND_MARGIN);
+        known.kinds.insert(area(i), costs.map(|cost| cost <= most));
+    }
+    let costs = costs.iter().map(|costs| least(costs) + lambda).collect();
+    divide(areas, &mut known, (x, y), costs, lambda, (MARGIN, usize::MAX));
+    known
+}
+
+/// Finds good ways to divide each area. `costs` are those of whole areas. The others exceed the
+/// best by up to `margin`, and there are up to `most` that do divide the area.
+fn divide(
+    areas: &Areas,
+    known: &mut Known,
+    (x, y): (usize, usize),
+    mut costs: Vec<f32>,
+    lambda: f32,
+    (margin, most): (f32, usize),
+) {
+    let area = |i: usize| {
+        let (at, size) = areas.list[i];
+        ((x + at.0, y + at.1), size)
+    };
     for &i in &areas.order {
         let whole = (costs[i], Partition::None, 0.0);
         let divided = areas.ways[i].iter().map(|(partition, bits, parts)| {
@@ -151,13 +219,15 @@ fn known(
         let ways: Vec<_> = [whole].into_iter().chain(divided).collect();
         let best = *ways.iter().min_by(|a, b| a.0.total_cmp(&b.0)).expect("there is one");
         costs[i] = best.0;
-        let good = ways.iter().filter(|way| way.0 <= best.0 * (1.0 + MARGIN));
-        let good: Vec<Partition> = good.map(|way| way.1).collect();
+        let mut good: Vec<_> = ways.iter().filter(|way| way.0 <= best.0 * (1.0 + margin)).collect();
+        good.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (whole, divided): (Vec<_>, Vec<Partition>) =
+            good.iter().map(|way| way.1).partition(|way| *way == Partition::None);
+        let good: Vec<Partition> = divided.into_iter().take(most).chain(whole).collect();
         if good.len() == 1 {
             known.plans.insert(area(i), (best.1, best.2));
         } else {
             known.allowed.insert(area(i), good);
         }
     }
-    known
 }

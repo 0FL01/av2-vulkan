@@ -1010,51 +1010,53 @@ fn encoder_roundtrip_cpu_and_gpu() {
             packets
         };
 
-        let cpu_pkts = encode_all(0);
-        if has_gpu {
-            let gpu_pkts = encode_all(2);
-            assert_eq!(cpu_pkts, gpu_pkts, "CPU vs GPU mismatch for {width}x{height}");
-        }
+        // The GPU plans the blocks, so the streams differ.
+        for use_gpu in [0, 2] {
+            if use_gpu == 2 && !has_gpu {
+                continue;
+            }
+            let packets = encode_all(use_gpu);
 
-        // Decode through Av2Decoder (packed 8-bit) and check count, dimensions, and PTS.
-        let dec = open_packed(0).unwrap();
-        let mut pts_list = Vec::new();
-        for (i, pkt) in cpu_pkts.iter().enumerate() {
-            let pts = (i as i64) * 1000;
-            assert_eq!(
-                unsafe {
-                    av2_send_data_with_pts(dec, pkt.as_ptr(), pkt.len(), pts, ptr::null_mut())
-                },
-                AV2_OK
-            );
+            // Decode through Av2Decoder (packed 8-bit) and check count, dimensions, and PTS.
+            let dec = open_packed(0).unwrap();
+            let mut pts_list = Vec::new();
+            for (i, pkt) in packets.iter().enumerate() {
+                let pts = (i as i64) * 1000;
+                assert_eq!(
+                    unsafe {
+                        av2_send_data_with_pts(dec, pkt.as_ptr(), pkt.len(), pts, ptr::null_mut())
+                    },
+                    AV2_OK
+                );
+                loop {
+                    let mut pic = empty_picture();
+                    let r = unsafe { av2_get_picture(dec, &mut pic) };
+                    if r == AV2_EAGAIN {
+                        break;
+                    }
+                    assert_eq!(r, AV2_OK, "decode: {}", err(dec));
+                    assert_eq!((pic.width as usize, pic.height as usize), (width, height));
+                    assert_eq!(pic.sample_bytes, 1);
+                    pts_list.push(pic.pts);
+                    unsafe { av2_picture_unref(&mut pic) };
+                }
+            }
+            assert_eq!(unsafe { av2_send_data(dec, ptr::null(), 0) }, AV2_OK);
             loop {
                 let mut pic = empty_picture();
                 let r = unsafe { av2_get_picture(dec, &mut pic) };
                 if r == AV2_EAGAIN {
                     break;
                 }
-                assert_eq!(r, AV2_OK, "decode: {}", err(dec));
+                assert_eq!(r, AV2_OK);
                 assert_eq!((pic.width as usize, pic.height as usize), (width, height));
                 assert_eq!(pic.sample_bytes, 1);
                 pts_list.push(pic.pts);
                 unsafe { av2_picture_unref(&mut pic) };
             }
+            unsafe { av2_decoder_close(dec) };
+            assert_eq!(pts_list, vec![0, 1000, 2000, 3000], "PTS mismatch for {width}x{height}");
         }
-        assert_eq!(unsafe { av2_send_data(dec, ptr::null(), 0) }, AV2_OK);
-        loop {
-            let mut pic = empty_picture();
-            let r = unsafe { av2_get_picture(dec, &mut pic) };
-            if r == AV2_EAGAIN {
-                break;
-            }
-            assert_eq!(r, AV2_OK);
-            assert_eq!((pic.width as usize, pic.height as usize), (width, height));
-            assert_eq!(pic.sample_bytes, 1);
-            pts_list.push(pic.pts);
-            unsafe { av2_picture_unref(&mut pic) };
-        }
-        unsafe { av2_decoder_close(dec) };
-        assert_eq!(pts_list, vec![0, 1000, 2000, 3000], "PTS mismatch for {width}x{height}");
     }
 }
 

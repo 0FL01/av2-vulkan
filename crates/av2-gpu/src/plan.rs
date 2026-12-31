@@ -6,15 +6,20 @@ use crate::{
     context::{ANY_ACCESS, Commands, HOST_READ, SHADER_ACCESS, SHADER_WRITE, Submission, barrier},
     program::{Program, shader},
 };
-use av2_dsp::inter::SUBPEL_FILTERS;
 use av2_dsp::plane::Plane;
 use std::sync::Arc;
 
 /// How many kinds of prediction have costs: the best reference, the second best one, the
-/// interpolation, and the average of two references.
-pub const KINDS: usize = 4;
+/// interpolation, the average of two references, and warps of the two best references.
+pub const KINDS: usize = 6;
+
+/// The intra modes of the specification without fine angles
+pub const INTRA_MODES: usize = 13;
 
 const SUPERBLOCK: usize = 64;
+
+/// How many samples around each plane are copies of the nearest ones, as in shaders/plan.glsl
+const BORDER: usize = 96;
 
 /// A block in a superblock
 #[derive(Clone, Copy, Debug)]
@@ -64,6 +69,16 @@ fn pack([row, column]: [i32; 2]) -> i32 {
     row & 0xffff | column << 16
 }
 
+/// Mirrors `Warp` in shaders/plan.glsl.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct Warp {
+    reference: i32,
+    bits: f32,
+    moved: [f32; 2],
+    model: [f32; 4],
+}
+
 /// Mirrors `Numbers` in shaders/plan.glsl.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -84,7 +99,8 @@ pub struct PlanNumbers {
 }
 
 pub struct PlanInput<'a> {
-    /// The source, the references, and the interpolation between them if there is one
+    /// The source, the references, and the interpolation between them if there is one. Without
+    /// references, the costs are those of intra modes.
     pub pictures: &'a [&'a [Plane]],
     pub has_tip: bool,
     pub bit_depth: u32,
@@ -103,35 +119,20 @@ pub struct PlanOutput {
     pub found: Vec<Found>,
     pub pairs: Vec<Pair>,
     pub costs: Vec<[f32; KINDS]>,
+    /// Of luma and of chroma, for frames without references
+    pub intra_costs: Vec<[[f32; 2]; INTRA_MODES]>,
 }
 
-/// The numbers of the frame and the constants of the shaders
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Numbers {
-    frame: PlanNumbers,
-    taps: [[[i32; 8]; 16]; 2],
-    dct: [f32; 16 + 64 + 256 + 1024],
-}
-
-fn numbers(frame: PlanNumbers) -> Numbers {
-    let mut dct = [0.0; 16 + 64 + 256 + 1024];
-    let mut values = dct.iter_mut();
-    for n in [4usize, 8, 16, 32] {
-        for frequency in 0..n {
-            for x in 0..n {
-                let angle =
-                    std::f32::consts::PI * ((2 * x + 1) * frequency) as f32 / (2 * n) as f32;
-                let scale = if frequency == 0 { 1.0 } else { 2.0 } / n as f32;
-                *values.next().expect("one for each") = scale.sqrt() * angle.cos();
-            }
-        }
+fn with_border(plane: &Plane) -> Vec<u16> {
+    let stride = plane.width + 2 * BORDER;
+    let mut result = vec![0; stride * (plane.height + 2 * BORDER)];
+    for (y, out) in result.chunks_exact_mut(stride).enumerate() {
+        let row = plane.row(y.saturating_sub(BORDER).min(plane.height - 1));
+        out[..BORDER].fill(row[0]);
+        out[BORDER..][..plane.width].copy_from_slice(&row[..plane.width]);
+        out[BORDER + plane.width..].fill(row[plane.width - 1]);
     }
-    Numbers {
-        frame,
-        taps: [0, 4].map(|set| SUBPEL_FILTERS[set].map(|taps| taps.map(i32::from))),
-        dct,
-    }
+    result
 }
 
 #[derive(Default)]
@@ -140,10 +141,11 @@ struct Buffers {
     layouts: Option<Buffer<[u32; 4]>>,
     areas: Option<Buffer<[u32; 2]>>,
     starts: Option<Buffer<i32>>,
-    numbers: Option<Buffer<Numbers>>,
+    numbers: Option<Buffer<PlanNumbers>>,
     found: Option<Buffer<Found>>,
     pairs: Option<Buffer<Pair>>,
-    costs: Option<Buffer<[f32; KINDS]>>,
+    costs: Option<Buffer<f32>>,
+    warps: Option<Buffer<[Warp; 2]>>,
 }
 
 pub struct PlanPass {
@@ -168,12 +170,14 @@ impl PlanPass {
         let context = self.context.clone();
         let depth = input.bit_depth;
         if self.program.as_ref().is_none_or(|program| program.0 != depth) {
-            let shaders: [(_, &[u32]); 3] = [
+            let shaders: [(_, &[u32]); 5] = [
                 (shader!("plan_motion"), &[0, depth]),
                 (shader!("plan_motion"), &[1, depth]),
+                (shader!("plan_warp"), &[depth]),
                 (shader!("plan_cost"), &[KINDS as u32, depth]),
+                (shader!("plan_intra"), &[INTRA_MODES as u32, depth]),
             ];
-            self.program = Some((depth, Program::new(&context, 8, 24, &shaders)?));
+            self.program = Some((depth, Program::new(&context, 9, 24, &shaders)?));
         }
         let program = &self.program.as_ref().expect("just made").1;
 
@@ -183,19 +187,20 @@ impl PlanPass {
         let references = input.pictures.len() - 1;
         let count = superblocks * input.areas.len();
         let planes = || input.pictures.iter().flat_map(|planes| planes.iter());
-        // Planes start at whole words.
-        let len = |plane: &Plane| plane.data.len().next_multiple_of(2);
+        let len = |plane: &Plane| (plane.width + 2 * BORDER) * (plane.height + 2 * BORDER);
 
         let upload = MemoryUse::Upload;
         let buffers = &mut self.buffers;
         let samples = planes().map(len).sum();
         let samples = Buffer::reserve(&mut buffers.samples, &context, samples, upload)?;
         let mut layouts = Vec::new();
-        let mut offset = 0;
+        let mut start = 0;
         for plane in planes() {
-            samples.write(offset, &plane.data);
-            layouts.push([offset, plane.stride, plane.width, plane.height].map(|v| v as u32));
-            offset += len(plane);
+            samples.write(start, &with_border(plane));
+            let stride = plane.width + 2 * BORDER;
+            let offset = start + BORDER * stride + BORDER;
+            layouts.push([offset, stride, plane.width, plane.height].map(|v| v as u32));
+            start += len(plane);
         }
         let layout_buffer = Buffer::reserve(&mut buffers.layouts, &context, layouts.len(), upload)?;
         layout_buffer.write(0, &layouts);
@@ -211,11 +216,13 @@ impl PlanPass {
         let start_buffer = Buffer::reserve(&mut buffers.starts, &context, starts.len(), upload)?;
         start_buffer.write(0, &starts);
         let number_buffer = Buffer::reserve(&mut buffers.numbers, &context, 1, upload)?;
-        number_buffer.write(0, &[numbers(*input.numbers)]);
+        number_buffer.write(0, &[*input.numbers]);
         let result = MemoryUse::Readback;
         let found = Buffer::reserve(&mut buffers.found, &context, count * references, result)?;
         let pairs = Buffer::reserve(&mut buffers.pairs, &context, count, result)?;
-        let costs = Buffer::reserve(&mut buffers.costs, &context, count, result)?;
+        let kinds = if references == 0 { 2 * INTRA_MODES } else { KINDS };
+        let costs = Buffer::reserve(&mut buffers.costs, &context, count * kinds, result)?;
+        let warps = Buffer::reserve(&mut buffers.warps, &context, count, MemoryUse::Device)?;
         program.set_buffers(&[
             samples.raw,
             layout_buffer.raw,
@@ -225,6 +232,7 @@ impl PlanPass {
             found.raw,
             pairs.raw,
             costs.raw,
+            warps.raw,
         ]);
 
         // The areas with the same number of areas around them do not need each other.
@@ -246,6 +254,12 @@ impl PlanPass {
             let wait = || barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
             program.bind(commands, 0);
             program.push(commands, 0, &push);
+            if references == 0 {
+                program.bind(commands, 4);
+                program.dispatch(commands, (areas.len() * INTRA_MODES, superblocks));
+                barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
+                return;
+            }
             let mut first = 0;
             for len in levels {
                 program.push(commands, 0, &[first as i32]);
@@ -258,14 +272,24 @@ impl PlanPass {
             program.dispatch(commands, (areas.len(), superblocks));
             wait();
             program.bind(commands, 2);
+            program.dispatch(commands, (areas.len() * 2, superblocks));
+            wait();
+            program.bind(commands, 3);
             program.dispatch(commands, (areas.len() * KINDS, superblocks));
             barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
         })?;
         self.submission.wait()?;
+        let costs = costs.slice(count * kinds)?;
+        if references == 0 {
+            let intra_costs = costs.as_chunks::<2>().0.as_chunks().0.to_vec();
+            let (found, pairs, costs) = Default::default();
+            return Ok(PlanOutput { found, pairs, costs, intra_costs });
+        }
         Ok(PlanOutput {
             found: found.slice(count * references)?.to_vec(),
             pairs: pairs.slice(count)?.to_vec(),
-            costs: costs.slice(count)?.to_vec(),
+            costs: costs.as_chunks().0.to_vec(),
+            intra_costs: Vec::new(),
         })
     }
 }

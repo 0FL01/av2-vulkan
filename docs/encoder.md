@@ -44,12 +44,15 @@ still run on the CPU.
    source samples instead, which would need no order, key frames took about 25% more data.
    With a GPU, `plan.rs` first lets it look at all blocks that a frame can have at once
    (`PlanPass` in `crates/av2-gpu`): each of the 434 areas that a superblock can be divided into
-   gets the best vector in each reference and in the interpolation, the best pair of vectors, and an
-   estimate of what each of these costs, from the number and size of the coefficients. The estimate is
-   within 5% of the exact cost. No area waits for its neighbors, only parts for the vector of the
-   whole. The CPU then adds up the best way to divide each area, and the analysis only tries the ways
-   within 5% of the best. This leaves it about a seventh of the work, for 3% more data. Trying only the
-   best way leaves a thirtieth, for about 5% more data.
+   gets the best vector in each reference and in the interpolation, the best pair of vectors, warps
+   in the two best references, and an estimate of what each of these costs, from the number and size
+   of the coefficients. In key frames it estimates 13 intra modes from the source samples around
+   each area. The estimate is within 5% of the exact cost of the same prediction. No area waits for
+   its neighbors, only parts for the vector of the whole. The CPU then adds up the best way to divide
+   each area, and the analysis only tries the ways within 5% of the best (in key frames 15%, and up
+   to two divisions), and the kinds of motion within 30% of the best. This takes about 4 to 6% more
+   data in groups of 16 pictures. Trying only the best way takes about 10% more, for a small part of
+   the work. The streams therefore differ from those without a GPU.
 3. `recon.rs` transforms and quantizes. Each level is the one with the least cost, by a table of
    bits that was measured with streams of this encoder. The squared errors of chroma count more,
    because its quantizer is finer.
@@ -58,7 +61,8 @@ still run on the CPU.
    (`tile_writer.rs`, `symbol_writer.rs`).
 5. `filters.rs` tries parameters of the deblocking filter and CDEF for the whole frame, and
    keeps the best ones.
-6. The CPU decoder decodes the frame, and the next ones refer to its output.
+6. The next frames refer to the filtered samples. The CPU decoder only follows the headers and the
+   motion of the frame.
 
 Used of AV2: all angles and smooth modes of intra prediction with edge filters and IBP, chroma
 from luma of all kinds, a quantizer of its own for chroma, CDFs from the last frame, up
@@ -103,7 +107,7 @@ luma to about 34 dB on key frames of the same film.
 - warps that are fitted to neighbors or continue them, and compound types other than averages
 - no gain in the comparison with AVM: brightness of blocks from their neighbors (BAWP), and data
   driven transforms (DDT)
-- on the GPU: warps in the plan, intra blocks, the filters, and the reconstruction
+- on the GPU: intra blocks in the plan of inter frames, the filters, and the reconstruction
 - speed: the analysis of a 320x192 picture takes about a second of CPU time
 
 ## Tests

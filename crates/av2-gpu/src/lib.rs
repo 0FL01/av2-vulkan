@@ -31,7 +31,9 @@ pub use forward::{ForwardBlock, ForwardPass, LOG2_SIZES, coded, dct_shifts};
 pub use frame::{DecodedFrame, FramePass, FrameTimes, Picture};
 pub use grain::GrainPass;
 pub use me::{MeBlock, MotionPass, RADIUS};
-pub use plan::{Found, KINDS, Pair, PlanArea, PlanInput, PlanNumbers, PlanOutput, PlanPass};
+pub use plan::{
+    Found, INTRA_MODES, KINDS, Pair, PlanArea, PlanInput, PlanNumbers, PlanOutput, PlanPass,
+};
 pub use transform::{RunTimes, TransformBatch, TransformPass};
 
 use av2_dsp::plane::Plane;

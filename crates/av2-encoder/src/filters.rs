@@ -6,12 +6,12 @@ use rayon::prelude::*;
 use std::sync::Arc;
 
 /// Adds the filters to the header of a frame. `planes` are its samples without them. Also returns
-/// the squared errors of each plane.
+/// the filtered samples and the squared errors of each plane.
 pub fn choose(
     frame: &CodedFrame,
     planes: &[Plane; 3],
     source: &[Plane; 3],
-) -> (FrameHeader, [u64; 3]) {
+) -> (FrameHeader, [Plane; 3], [u64; 3]) {
     let mut header = FrameHeader::clone(&frame.header);
     // Filters the planes for each header, and returns the squared errors of each plane.
     let run = |planes: &[Plane], headers: Vec<FrameHeader>| -> Vec<(Vec<Plane>, [u64; 3])> {
@@ -55,7 +55,7 @@ pub fn choose(
     strength.y_pri = PRIMARY[best(&results, 0..1)];
     strength.uv_pri = PRIMARY[best(&results, 1..3)];
     let secondary = [0, 1, 2, 4].map(|v| CdefStrength { y_sec: v, uv_sec: v, ..strength });
-    let results = run(&deblocked, secondary.map(with_cdef).to_vec());
+    let mut results = run(&deblocked, secondary.map(with_cdef).to_vec());
     let (luma, chroma) = (best(&results, 0..1), best(&results, 1..3));
     strength.y_sec = secondary[luma].y_sec;
     strength.uv_sec = secondary[chroma].uv_sec;
@@ -66,7 +66,10 @@ pub fn choose(
     let has_cdef = [strength.y_pri, strength.y_sec, strength.uv_pri, strength.uv_sec] != [0; 4];
     header.cdef =
         has_cdef.then(|| CdefParams { damping, on_skip_txfm: true, strengths: vec![strength] });
-    (header, errors)
+    // The strengths of luma do not change chroma.
+    let mut filtered = |i: usize, plane: usize| std::mem::take(&mut results[i].0[plane]);
+    let filtered = [filtered(luma, 0), filtered(chroma, 1), filtered(chroma, 2)];
+    (header, filtered, errors)
 }
 
 pub fn squared_errors(a: &Plane, b: &Plane) -> u64 {
