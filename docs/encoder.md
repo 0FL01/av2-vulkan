@@ -20,15 +20,19 @@ still run on the CPU, with one task per superblock.
 2. `analysis.rs` divides each superblock into blocks of 64x64 to 8x8 samples, by halves in
    both directions, and chooses intra modes or a motion vector. Intra prediction uses the
    source instead of decoded samples, so that superblocks do not depend on each other.
-   Costs are squared errors plus an estimate of the bits.
+   Costs are squared errors plus an estimate of the bits. Inter frames get two passes: in the
+   second one, blocks can take over the vectors that the first found around each superblock.
 3. `recon.rs` goes through the blocks in order, predicts them from decoded samples, quantizes
    the residual, and chooses how to code each motion vector now that its neighbors are known.
+   Each level is the one with the least cost, by a table of bits that was measured with streams
+   of this encoder. The squared errors of chroma count more, because its quantizer is finer.
 4. `TileSymbols` in the bitstream crate turns the decisions into symbols. The tile parser of
    the decoder runs on these to find their contexts, while an arithmetic encoder writes them
    (`tile_writer.rs`, `symbol_writer.rs`).
 5. The CPU decoder decodes the frame, and the next one refers to its output.
 
-Used of AV2: all angles and smooth modes of intra prediction with edge filters and IBP, one
+Used of AV2: all angles and smooth modes of intra prediction with edge filters and IBP, chroma
+from luma of all kinds, a quantizer of its own for chroma, CDFs from the last frame, one
 reference frame, vectors of 1/4 sample, the DCT with 4 to 64 samples, deblocking, and CDEF
 with one strength per frame. The sequence turns all other tools off.
 
@@ -37,25 +41,24 @@ that the decoder expects, but the encoder does not use it yet.
 
 ## Quality
 
-Measured on 2026-12-30 with three parts of the film Tears of Steel (`q` 60 to 200, no
+Measured on 2026-12-31 with three parts of the film Tears of Steel (`q` 80 to 200, no
 frames ahead of time for both). The numbers say how much more data than AVM v1.0.0
 (`avmenc --cpu-used=9 --end-usage=q --lag-in-frames=0`) is needed for the same PSNR, over the
 range that both reach. The clips are small and short, because this build of AVM has no SIMD.
 
 | 320x192, 6 frames | luma | chroma |
 | --- | --- | --- |
-| a | 13% | 48% |
-| b | 8% | 84% |
-| c | 6% | 92% |
+| a | 6% | -20% |
+| b | 2% | 7% |
+| c | -2% | 2% |
 
 Earlier versions of this encoder had a wrong scale of the forward transform, which limited
 luma to about 34 dB on key frames of the same film.
 
 ## What is missing
 
-- CDFs from the last frame, instead of the defaults, at the start of each inter frame
-- better chroma: chroma from luma, and quantizers of its own
 - transform types besides the DCT, and transform partitions
+- blocks with three or four parts, or with sides of 4 samples
 - more reference frames, compound prediction, and warped motion
 - the analysis and the reconstruction on the GPU
 

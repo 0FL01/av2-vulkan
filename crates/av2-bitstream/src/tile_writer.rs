@@ -1,6 +1,6 @@
 //! Turns the decisions of an encoder into the symbols of a tile, and these into its data.
 use crate::block::{
-    BlockSize,
+    BlockSize, Cfl,
     inter_mode::{NEARMV, NEWMV},
 };
 use crate::symbol_writer::Replay;
@@ -80,9 +80,10 @@ impl TileSymbols {
         }
     }
 
-    /// The mode of the chroma planes, for a sequence without chroma from luma. A directional
-    /// mode has the angle of the luma mode if it is the same.
+    /// The mode of the chroma planes, for a sequence with chroma from luma of both kinds. A
+    /// directional mode has the angle of the luma mode if it is the same.
     pub fn uv_mode(&mut self, uv_mode: u8, y_mode: u8) {
+        self.push(0);
         let first = Some(y_mode).filter(|&mode| mode::is_directional(mode));
         let rest = DEFAULT_MODE_LIST_UV.into_iter().filter(|&m| Some(m) != first);
         let index = first.into_iter().chain(rest).position(|m| m == uv_mode);
@@ -90,6 +91,28 @@ impl TileSymbols {
         self.push(index.min(7));
         if index >= 7 {
             self.literal(3, index as u32 - 7);
+        }
+    }
+
+    /// Chroma planes that are predicted from luma. `size` is that of the luma block, with at
+    /// most 64x64 samples.
+    pub fn cfl(&mut self, size: BlockSize, cfl: Cfl) {
+        self.push(1);
+        let allows_multi = (size.width(), size.height()) != (8, 8);
+        if allows_multi {
+            self.push(matches!(cfl, Cfl::Multi(_)).into());
+        }
+        match cfl {
+            Cfl::Multi(direction) => self.push(direction.into()),
+            Cfl::Derived => self.push(1),
+            Cfl::Explicit(u, v) => {
+                self.push(0);
+                let sign = |alpha: i8| if alpha == 0 { 0 } else { 1 + usize::from(alpha > 0) };
+                self.push(3 * sign(u) + sign(v) - 1);
+                for alpha in [u, v].into_iter().filter(|&alpha| alpha != 0) {
+                    self.push(usize::from(alpha.unsigned_abs()) - 1);
+                }
+            }
         }
     }
 
@@ -281,19 +304,19 @@ impl TileSymbols {
         self.literal(length, rest - (1 << length));
     }
 
-    /// Returns the data of a tile of a frame that depends on no CDFs of others, and what a decoder reads from it. `tile`
-    /// counts in raster order.
+    /// Returns the data of a tile, and what a decoder reads from it. `refs` are the reference
+    /// frames that a decoder has before this frame. `tile` counts in raster order.
     pub fn encode(
         &self,
         seq: &Arc<SequenceHeader>,
         header: &Arc<FrameHeader>,
+        refs: &RefSlots,
         tile: usize,
     ) -> Result<(Vec<u8>, ParsedFrame)> {
-        let refs = RefSlots::default();
         let cx = TileContext {
             seq: seq.clone(),
             header: header.clone(),
-            cdfs: header.initial_cdfs(seq, &refs)?,
+            cdfs: header.initial_cdfs(seq, refs)?,
             previous_segment_ids: None,
             ccso_blocks: Default::default(),
         };

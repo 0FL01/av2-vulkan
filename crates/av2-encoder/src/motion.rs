@@ -124,11 +124,15 @@ impl Reference {
     }
 }
 
+/// How many bits it takes to say that a vector is new, or which candidate it is
+pub const NEW_BITS: f32 = 2.1;
+pub const NEAR_BITS: [f32; 2] = [1.4, 2.2];
+
 /// About how many bits a difference of motion vectors takes.
 pub fn bits(difference: Mv) -> f32 {
     match difference.map(|v| (v / STEP).abs()).iter().sum::<i32>() {
         0 => 1.0,
-        sum => 4.0 + 2.0 * (sum as f32).log2(),
+        sum => 4.0 + 2.5 * (sum as f32).log2(),
     }
 }
 

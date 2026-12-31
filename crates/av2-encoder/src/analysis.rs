@@ -2,8 +2,9 @@
 use crate::SUPERBLOCK;
 use crate::motion::{self, Mv, Search};
 use crate::recon::Quantizers;
-use crate::transform::{forward_dct, satd};
-use av2_bitstream::{BlockPartition, BlockSize, UNSCALED};
+use crate::transform::satd;
+use av2_bitstream::{BlockPartition, BlockSize, Cfl, UNSCALED};
+use av2_dsp::cfl::{self, Alpha};
 use av2_dsp::inter::{self, Bounds, Position, Precision};
 use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
 use av2_dsp::plane::Plane;
@@ -16,7 +17,14 @@ pub struct Modes {
     pub y_mode: u8,
     /// -3 to 3
     pub angle_delta: i8,
-    pub uv_mode: u8,
+    pub chroma: Chroma,
+}
+
+/// How the chroma planes of an intra block are predicted.
+#[derive(Clone, Copy, Debug)]
+pub enum Chroma {
+    Mode(u8),
+    FromLuma(Cfl),
 }
 
 /// How a block is predicted.
@@ -134,6 +142,73 @@ pub fn prediction(
     })
 }
 
+/// Predicts one of the two chroma planes from the luma plane.
+pub fn predict_from_luma(luma: &Plane, chroma: &mut Plane, plane: usize, site: &Site, choice: Cfl) {
+    let context = cfl::Context {
+        ss: (1, 1),
+        filter: 0,
+        superblock_top: site.y * 2 / SUPERBLOCK * SUPERBLOCK,
+        tile_right: luma.width,
+        tile_bottom: luma.height,
+    };
+    let alpha = match choice {
+        Cfl::Multi(direction) => {
+            return cfl::predict_multi(luma, chroma, site, &context, direction);
+        }
+        Cfl::Derived => Alpha::Derived,
+        Cfl::Explicit(u, v) => Alpha::Explicit(if plane == 1 { u } else { v }),
+    };
+    intra::predict(chroma, site, &Prediction::CflDc);
+    cfl::predict(luma, chroma, site, &context, alpha);
+}
+
+/// The best explicit factor from luma to a chroma plane, in units of 1/8. This writes to the
+/// area of the block in `chroma`.
+fn luma_factor(source: &Plane, luma: &Plane, chroma: &mut Plane, plane: usize, site: &Site) -> i8 {
+    predict_from_luma(luma, chroma, plane, site, Cfl::Explicit(0, 0));
+    let without = residual(source, chroma, site);
+    predict_from_luma(luma, chroma, plane, site, Cfl::Explicit(8, 8));
+    let with = residual(source, chroma, site);
+    let (mut product, mut square) = (0.0, 0.0);
+    for (without, with) in without.into_iter().zip(with) {
+        let detail = without - with;
+        product += detail * without;
+        square += detail * detail;
+    }
+    if square > 0.0 { (8.0 * product / square).round().clamp(-8.0, 8.0) as i8 } else { 0 }
+}
+
+/// Finds the best way to predict chroma from luma, and returns it with its cost. This writes
+/// to the area of the block in the chroma planes, whose surroundings must be decoded.
+pub fn best_from_luma(
+    source: &[Plane; 3],
+    planes: &mut [Plane; 3],
+    quant: &Quantizers,
+    size: BlockSize,
+    site: &Site,
+) -> (f32, Cfl) {
+    let [luma, chroma @ ..] = planes;
+    let [u, v] = [0, 1].map(|i| luma_factor(&source[i + 1], luma, &mut chroma[i], i + 1, site));
+    let mut choices = vec![(Cfl::Derived, 1.5)];
+    if (size.width(), size.height()) != (8, 8) {
+        choices.extend((0..3).map(|direction| (Cfl::Multi(direction), 2.5)));
+    }
+    if (u, v) != (0, 0) {
+        let bits = [u, v].iter().filter(|&&alpha| alpha != 0).count() as f32;
+        choices.push((Cfl::Explicit(u, v), 3.5 + 2.0 * bits));
+    }
+    let tx = tx_size(site);
+    let cost = |(choice, bits): (Cfl, f32)| {
+        let mut cost = quant.lambda * bits;
+        for (i, chroma) in chroma.iter_mut().enumerate() {
+            predict_from_luma(luma, chroma, i + 1, site, choice);
+            cost += quant.code(i + 1, tx, &residual(&source[i + 1], chroma, site)).0;
+        }
+        (cost, choice)
+    };
+    choices.into_iter().map(cost).min_by(|a, b| a.0.total_cmp(&b.0)).expect("there are choices")
+}
+
 /// The difference between the source and a prediction in `plane`.
 pub fn residual(source: &Plane, plane: &Plane, site: &Site) -> Vec<f32> {
     let mut residual = Vec::with_capacity(site.w * site.h);
@@ -184,6 +259,55 @@ fn extract(known: &Known, at: (usize, usize), size: BlockSize) -> Tree {
             let parts = Box::new([at, second].map(|at| extract(known, at, half)));
             Tree::Halves { size, partition, parts }
         }
+    }
+}
+
+/// The motion vectors of a picture, as far as they are known, for each 8x8 luma samples
+#[derive(Clone)]
+pub struct Field {
+    columns: usize,
+    vectors: Vec<Option<Mv>>,
+}
+
+impl Field {
+    pub fn new(plane: &Plane) -> Self {
+        let columns = plane.width / 8;
+        Self { columns, vectors: vec![None; columns * (plane.height / 8)] }
+    }
+
+    /// Stores the vectors of the blocks of a tree.
+    pub fn store(&mut self, tree: &Tree) {
+        match tree {
+            Tree::Halves { parts, .. } => parts.iter().for_each(|part| self.store(part)),
+            &Tree::Block { at, size, choice } => {
+                let mv = if let Choice::Inter(mv) = choice { Some(mv) } else { None };
+                let rows = self.vectors.chunks_mut(self.columns).skip(at.1 / 8);
+                for row in rows.take(size.height() / 8) {
+                    row[at.0 / 8..][..size.width() / 8].fill(mv);
+                }
+            }
+        }
+    }
+
+    /// About what [`recon::Coder`](crate::recon::Coder) will find as candidates.
+    fn candidates(&self, (x, y): (usize, usize), size: BlockSize) -> [Mv; 2] {
+        let (w, h) = (size.width(), size.height());
+        let (left, above) = (x.wrapping_sub(1), y.wrapping_sub(1));
+        let mut near = [
+            Some((left, y + h - 1)),
+            Some((x + w - 1, above)),
+            Some((left, y)),
+            Some((x, above)),
+            (y % SUPERBLOCK == 0).then_some((x + w, above)),
+            Some((left, above)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|&(x, y)| x / 8 < self.columns && y / 8 < self.vectors.len() / self.columns)
+        .filter_map(|(x, y)| self.vectors[y / 8 * self.columns + x / 8])
+        .chain([[0; 2]]);
+        let first = near.next().unwrap_or_default();
+        [first, near.find(|mv| *mv != first).unwrap_or(first)]
     }
 }
 
@@ -252,6 +376,14 @@ impl Inter<'_> {
     }
 }
 
+/// Copies the area of a block from `source` to `scratch`.
+fn restore(source: &Plane, scratch: &mut Plane, site: &Site) {
+    for y in site.y..site.y + site.h {
+        let row = y * source.stride + site.x..y * source.stride + site.x + site.w;
+        scratch.data[row.clone()].copy_from_slice(&source.data[row]);
+    }
+}
+
 impl<'a> Analysis<'a> {
     pub fn new(
         source: &'a [Plane; 3],
@@ -263,10 +395,16 @@ impl<'a> Analysis<'a> {
     }
 
     /// `scratch` is a copy of the source, which stays the same.
-    pub fn superblock(&self, scratch: &mut [Plane; 3], at: (usize, usize)) -> Tree {
+    /// `field` has the vectors of the superblocks around, and gets those of this one.
+    pub fn superblock(
+        &self,
+        scratch: &mut [Plane; 3],
+        field: &mut Field,
+        at: (usize, usize),
+    ) -> Tree {
         let mut known = HashMap::new();
         let starts = self.inter.map_or(Vec::new(), |inter| inter.search.starts(at).to_vec());
-        self.tree(scratch, &mut known, at, BlockSize::B64X64, &starts);
+        self.tree(scratch, field, &mut known, at, BlockSize::B64X64, &starts);
         extract(&known, at, BlockSize::B64X64)
     }
 
@@ -274,16 +412,21 @@ impl<'a> Analysis<'a> {
     fn tree(
         &self,
         scratch: &mut [Plane; 3],
+        field: &mut Field,
         known: &mut Known,
         (x, y): (usize, usize),
         size: BlockSize,
         starts: &[Mv],
     ) -> f32 {
         if let Some((cost, ..)) = known.get(&(x, y, size.index())) {
+            field.store(&extract(known, (x, y), size));
             return *cost;
         }
         let lambda = self.quant.lambda;
-        let inter = self.inter.map(|inter| self.inter_block(inter, (x, y), size, starts));
+        let inter = self.inter.map(|inter| {
+            let candidates = field.candidates((x, y), size);
+            self.inter_block(inter, (x, y), size, candidates, starts)
+        });
         let (whole, choice, mv) = match inter {
             // Nothing is left to code.
             Some(Block { cost, mv, skip: true }) => (cost, Choice::Inter(mv), Some(mv)),
@@ -306,13 +449,14 @@ impl<'a> Analysis<'a> {
         for partition in [BlockPartition::Horz, BlockPartition::Vert] {
             let Some((half, offset)) = halves(size, partition) else { continue };
             let cost = 2.0 * lambda
-                + self.tree(scratch, known, (x, y), half, &starts)
-                + self.tree(scratch, known, (x + offset.0, y + offset.1), half, &starts);
+                + self.tree(scratch, field, known, (x, y), half, &starts)
+                + self.tree(scratch, field, known, (x + offset.0, y + offset.1), half, &starts);
             if cost < best.0 {
                 best = (cost, partition, choice);
             }
         }
         known.insert((x, y, size.index()), best);
+        field.store(&extract(known, (x, y), size));
         best.0
     }
 
@@ -322,20 +466,44 @@ impl<'a> Analysis<'a> {
         inter: &Inter,
         at: (usize, usize),
         size: BlockSize,
+        candidates: [Mv; 2],
         starts: &[Mv],
     ) -> Block {
         let dims = (size.width(), size.height());
-        let mv = inter.search.block(at, dims, starts);
-        let difference = [mv[0] - starts[0][0], mv[1] - starts[0][1]];
+        let starts: Vec<Mv> = candidates.into_iter().chain(starts.iter().copied()).collect();
+        let mv = inter.search.block(at, dims, &starts);
+        let bits = |candidate: Mv| motion::bits([0, 1].map(|c| mv[c] - candidate[c]));
+        let new = motion::NEW_BITS + bits(candidates[0]).min(bits(candidates[1]));
+        let mut choices = vec![(mv, new)];
+        for (i, candidate) in candidates.into_iter().enumerate() {
+            let bits = motion::NEAR_BITS[i];
+            match choices.iter_mut().find(|(mv, _)| *mv == candidate) {
+                Some(choice) => choice.1 = choice.1.min(bits),
+                None => choices.push((candidate, bits)),
+            }
+        }
+        let cost = |(mv, bits): (Mv, f32)| self.with_vector(inter, at, size, mv, bits);
+        let blocks = choices.into_iter().map(cost);
+        blocks.min_by(|a, b| a.cost.total_cmp(&b.cost)).expect("there are choices")
+    }
+
+    fn with_vector(
+        &self,
+        inter: &Inter,
+        at: (usize, usize),
+        size: BlockSize,
+        mv: Mv,
+        bits: f32,
+    ) -> Block {
+        let dims = (size.width(), size.height());
         let residuals = inter.residuals(self.source, self.bit_depth, (at, dims), mv);
         let (mut cost, mut skip) = (0.0, true);
         for (plane, residual) in residuals.iter().enumerate() {
             let tx = tx_of(dims, plane > 0);
-            let (plane_cost, is_zero) = self.quant.coded_cost(plane, tx, residual);
+            let (plane_cost, levels) = self.quant.code(plane, tx, residual);
             cost += plane_cost;
-            skip &= is_zero;
+            skip &= levels.is_none();
         }
-        let bits = 1.0 + motion::bits(difference);
         Block { cost: cost + self.quant.lambda * bits, mv, skip }
     }
 
@@ -353,10 +521,7 @@ impl<'a> Analysis<'a> {
         let prediction = prediction(site, plane > 0, mode, delta, (false, false));
         intra::predict(scratch, site, &prediction);
         let result = f(&residual(source, scratch, site));
-        for y in site.y..site.y + site.h {
-            let row = y * source.stride + site.x..y * source.stride + site.x + site.w;
-            scratch.data[row.clone()].copy_from_slice(&source.data[row]);
-        }
+        restore(source, scratch, site);
         result
     }
 
@@ -407,7 +572,7 @@ impl<'a> Analysis<'a> {
             .map(|&(_, mode)| {
                 let bits = if mode::is_directional(mode.0) { 6.0 } else { 3.0 };
                 let cost = self.with_mode(&mut scratch[0], 0, &luma, mode, |residual| {
-                    quant.cost(0, tx, residual, &forward_dct(tx, residual))
+                    quant.code(0, tx, residual).0
                 });
                 (cost + quant.lambda * bits, mode)
             })
@@ -441,10 +606,21 @@ impl<'a> Analysis<'a> {
             .map(|plane| {
                 let scratch = &mut scratch[plane];
                 self.with_mode(scratch, plane, &chroma, (uv_mode, delta), |residual| {
-                    quant.cost(plane, tx, residual, &forward_dct(tx, residual))
+                    quant.code(plane, tx, residual).0
                 })
             })
             .sum();
-        (luma_cost + chroma_cost + quant.lambda * 2.0, Modes { y_mode, angle_delta, uv_mode })
+        let mut best = (
+            chroma_cost + quant.lambda * if uv_mode == y_mode { 2.5 } else { 5.4 },
+            Chroma::Mode(uv_mode),
+        );
+        let (cost, choice) = best_from_luma(self.source, scratch, quant, size, &chroma);
+        for (source, scratch) in self.source.iter().zip(scratch).skip(1) {
+            restore(source, scratch, &chroma);
+        }
+        if cost < best.0 {
+            best = (cost, Chroma::FromLuma(choice));
+        }
+        (luma_cost + best.0, Modes { y_mode, angle_delta, chroma: best.1 })
     }
 }

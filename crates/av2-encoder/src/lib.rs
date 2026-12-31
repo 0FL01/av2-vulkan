@@ -105,6 +105,9 @@ pub struct Settings {
 /// Key frames get a finer quantizer if other frames follow, because these copy from them.
 const KEY_FRAME_BOOST: i32 = 18;
 
+/// Added to the quantizer index for chroma.
+const CHROMA_DELTA_Q: i32 = -14;
+
 /// One strength of the constrained directional enhancement filter for the whole frame, if the
 /// distance between levels is large enough. Chosen by measurements with film.
 fn cdef(step: f32) -> Option<CdefParams> {
@@ -161,6 +164,10 @@ impl Encoder {
         sequence.cropping_window = [0, crop(width), 0, crop(height)];
         sequence.enable_intra_edge_filter = true;
         sequence.enable_ibp = true;
+        sequence.enable_cfl_intra = true;
+        sequence.enable_mhccp = true;
+        sequence.base_uv_ac_delta_q = CHROMA_DELTA_Q;
+        sequence.base_uv_dc_delta_q = CHROMA_DELTA_Q;
         sequence.enable_chroma_dctonly = true;
         Ok(Self {
             sequence: Arc::new(sequence),
@@ -191,7 +198,14 @@ impl Encoder {
             FrameHeader::simple_key_frame(seq, (settings.q_index - boost).max(1))?
         } else {
             let order_hint = (self.position % (1 << seq.order_hint_bits)) as i32;
-            FrameHeader::simple_inter_frame(seq, settings.q_index, order_hint)?
+            let mut header = FrameHeader::simple_inter_frame(seq, settings.q_index, order_hint)?;
+            // The symbol statistics go on from the last frame.
+            if let Some(inter) = &mut header.inter {
+                inter.primary_ref_frame = Some(0);
+                inter.derived_primary_ref_frame = Some(0);
+                inter.disable_cross_frame_cdf_init = false;
+            }
+            header
         };
         header.deblock = [true; 4];
         header.cdef = cdef(recon::Quantizers::new(&header).step());
@@ -224,23 +238,32 @@ impl Encoder {
 
         let (columns, rows) = (source[0].width / SUPERBLOCK, source[0].height / SUPERBLOCK);
         let analysis = analysis::Analysis::new(&source, bit_depth, &quant, inter.as_ref());
-        let blocks: Vec<_> = (0..rows * columns)
-            .into_par_iter()
-            .map_init(
-                || source.clone(),
-                |scratch, i| {
-                    let at = (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
-                    analysis.superblock(scratch, at)
-                },
-            )
-            .collect();
+        let mut field = analysis::Field::new(&source[0]);
+        let mut blocks: Vec<analysis::Tree> = Vec::new();
+        // The second pass knows about the motion around each superblock from the first.
+        for _ in 0..if is_key { 1 } else { 2 } {
+            blocks = (0..rows * columns)
+                .into_par_iter()
+                .map_init(
+                    || (source.clone(), field.clone()),
+                    |(scratch, field), i| {
+                        let at = (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
+                        let blocks_before = field.clone();
+                        let tree = analysis.superblock(scratch, field, at);
+                        *field = blocks_before;
+                        tree
+                    },
+                )
+                .collect();
+            blocks.iter().for_each(|tree| field.store(tree));
+        }
 
         let mut coder = recon::Coder::new(&source, bit_depth, &quant, inter.as_ref(), &header);
         for superblock in &blocks {
             coder.superblock(superblock);
         }
         let (symbols, planes) = coder.finish();
-        let (tile, _) = symbols.encode(&seq, &header, 0)?;
+        let (tile, _) = symbols.encode(&seq, &header, self.decoder.refs(), 0)?;
 
         let mut data = write_obu(ObuType::TemporalDelimiter, &[]);
         let mut group;

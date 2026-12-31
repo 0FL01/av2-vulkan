@@ -346,6 +346,11 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    /// What the headers and symbols of the next frame can refer to.
+    pub fn refs(&self) -> &RefSlots {
+        self.store.parser.refs()
+    }
+
     /// Sets the maximum allowed frame area in luma pixels. `0` resets to the default.
     pub fn set_max_frame_pixels(&mut self, max_pixels: u64) {
         self.store.set_max_frame_pixels(max_pixels);
