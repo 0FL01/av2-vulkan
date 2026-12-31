@@ -613,8 +613,7 @@ fn single_directional(
         }
         181.. => {
             let dy = slope(270 - angle);
-            let mut columns = [0; 64 * 64];
-            let columns = &mut columns[..site.w * site.h];
+            let mut columns = vec![0; site.w * site.h];
             for (j, column) in columns.chunks_exact_mut(site.h).enumerate() {
                 along(left, (j as isize + 1 + line) * dy, column);
             }

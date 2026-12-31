@@ -3,7 +3,7 @@ use crate::SUPERBLOCK;
 use crate::motion::{self, Mv, ReferenceBits, Search, Vectors};
 use crate::recon::{Levels, Quantizers};
 use crate::transform::satd;
-use crate::warp;
+use crate::warp::{self, Fitted};
 use av2_bitstream::ref_frame::TIP;
 use av2_bitstream::{
     BlockSize, Cfl, DEFAULT_WARP_PARAMS, Motion, MotionCandidates, Moved, Partition, UNSCALED,
@@ -16,7 +16,7 @@ use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
 use av2_dsp::plane::Plane;
 use av2_dsp::transform::TxSize;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -302,6 +302,45 @@ type Area = ((usize, usize), BlockSize);
 /// The best tree of an area, with its cost and decoded samples
 type Best = (f32, Tree, [Vec<u16>; 3]);
 
+/// An area, a reference, and the candidates for the warp and the vector
+type FitKey = (Area, usize, Vec<(Mv, WarpParams)>, Vec<[Mv; 2]>);
+
+/// A fast hash for the maps of [`Known`]
+#[derive(Default)]
+struct Mixer(u64);
+
+impl Hasher for Mixer {
+    fn write(&mut self, bytes: &[u8]) {
+        for bytes in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..bytes.len()].copy_from_slice(bytes);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.write_u64(value.into());
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(value.into());
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+}
+
+type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Mixer>>;
+
 /// What is known about the areas of a superblock, which are reached in many ways
 #[derive(Default)]
 struct Known {
@@ -315,6 +354,8 @@ struct Known {
     /// The best vector in the interpolation
     tips: HashMap<Area, Mv>,
     trials: HashMap<(Area, Vectors), Trial>,
+    /// The warps that were fitted for a reference, by what they started from
+    fits: HashMap<FitKey, Vec<Fitted>>,
 }
 
 /// The block that covers an 8x8 area
@@ -964,7 +1005,7 @@ impl<'a> Analysis<'a> {
         let has_both = (1..count).any(|reference| is_past(reference) != is_past(0));
         let reference_bits = ReferenceBits::new(around, count, has_both, inter.has_tip);
         let find = |refs: [i8; 2]| candidates.find((at.1 / 4, at.0 / 4), size, refs);
-        let Known { searches, pairs, tips, trials, .. } = known;
+        let Known { searches, pairs, tips, trials, fits, .. } = known;
         let coarse = |mv: Mv| mv.map(|v| v / inter.step * inter.step);
         let near: Vec<[Mv; 2]> = (0..count as i8)
             .map(|reference| {
@@ -1032,6 +1073,10 @@ impl<'a> Analysis<'a> {
             });
             consider(vectors, reference_bits.pair(pair), OPTIONS);
         }
+        let mut trial = |vectors: Vectors| {
+            let new = || self.with_vectors(inter, at, size, &vectors);
+            *trials.entry(((at, size), vectors)).or_insert_with(new)
+        };
         let mut warped: Vec<Block> = Vec::new();
         for &reference in order.iter().take(2) {
             let base = reference_bits.single(reference);
@@ -1046,9 +1091,13 @@ impl<'a> Analysis<'a> {
                 lambda,
             };
             let refs = [reference as i8, -1];
-            for fitted in target.fit(&warps, &find(refs), searches[reference].1) {
+            let key = ((at, size), reference, warps.clone(), find(refs));
+            let fitted = fits.entry(key).or_insert_with_key(|(_, _, warps, near)| {
+                target.fit(warps, near, searches[reference].1)
+            });
+            for fitted in fitted {
                 let vectors = fitted.vectors;
-                let trial = self.with_vectors(inter, at, size, &vectors);
+                let trial = trial(vectors);
                 let bits = base + motion::NEW_WARP_BITS + fitted.bits;
                 let cost = trial.cost + self.quant.lambda * bits;
                 let motion = Motion {
@@ -1066,7 +1115,7 @@ impl<'a> Analysis<'a> {
                 if !is_warp || warped.iter().any(|known| known.vectors == vectors) {
                     continue;
                 }
-                let trial = self.with_vectors(inter, at, size, &vectors);
+                let trial = trial(vectors);
                 let cost = trial.cost + self.quant.lambda * (base + motion::WARP_BITS[i]);
                 let motion = Motion {
                     refs,

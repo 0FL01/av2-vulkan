@@ -1,5 +1,5 @@
 //! Quantizes the difference between a prediction and the source.
-use crate::transform::{coefficient_scale, forward};
+use crate::transform::{Residual, coefficient_scale};
 use av2_bitstream::{FrameHeader, LumaTransform, transform_types};
 use av2_dsp::intra::mode;
 use av2_dsp::plane::Plane;
@@ -79,8 +79,14 @@ impl Quantizers {
     /// which `lambda` is the exchange rate, cost least. Returns no levels if zeros are best.
     pub fn code(&self, plane: usize, size: TxSize, residual: &[f32]) -> (f32, Option<Levels>) {
         let empty = self.empty_cost(plane, residual);
-        let (coefs, lost) = forward(size, (Tx1d::Dct, Tx1d::Dct), residual);
-        let (cost, levels) = self.levels(plane, size, &coefs, lost);
+        // One coefficient takes this many bits.
+        let least = POSITION_BITS[plane.min(1)][0] + LAST_BITS[0] + EMPTY_BITS;
+        if empty < least * self.lambda {
+            return (empty, None);
+        }
+        let mut residual = Residual::new(size, residual);
+        let coefs = residual.forward((Tx1d::Dct, Tx1d::Dct));
+        let (cost, levels) = self.levels(plane, size, &coefs, residual.lost);
         let levels =
             levels.map(|values| Levels { values, tx_type: DCT, secondary: None, luma: None });
         if cost < empty { (cost, levels) } else { (empty, None) }
@@ -101,12 +107,14 @@ impl Quantizers {
             return best;
         }
         let steps = self.orthonormal_steps(0, size);
+        let mut residual = Residual::new(size, residual);
+        let lost = residual.lost;
         for (tx_type, symbols) in transform_types(size, intra) {
             let kind = TxKind::from_tx_type(tx_type.into(), size, false);
             let Some(TxKind::Lossy { row, col }) = kind.filter(|_| tx_type <= LAST_TX_TYPE) else {
                 continue;
             };
-            let (coefs, lost) = forward(size, (row, col), residual);
+            let coefs = residual.forward((row, col));
             let type_bits = if tx_type == DCT { 1.0 } else { 4.0 };
             let mut consider =
                 |coefs: &[f32], lost: f32, secondary: Option<Secondary>, has: Option<usize>| {

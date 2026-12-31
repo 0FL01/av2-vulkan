@@ -51,34 +51,59 @@ pub fn coefficient_scale(size: TxSize) -> f32 {
     1.0 / (gain * ((full_w * full_h / (w * h)) as f32).sqrt())
 }
 
-/// Transforms a residual of `size.dims()`. The result has `size.coded_dims()`. Also returns the
-/// sum of the squares of what is lost, because large blocks lose the high frequencies.
-pub fn forward(size: TxSize, (row_kind, col): (Tx1d, Tx1d), residual: &[f32]) -> (Vec<f32>, f32) {
-    let ((full_w, full_h), (w, h)) = (size.dims(), size.coded_dims());
-    debug_assert_eq!(residual.len(), full_w * full_h);
-    let (step_x, step_y) = (full_w / w, full_h / h);
-    let mut input = vec![0.0; w * h];
-    let scale = 1.0 / ((step_x * step_y) as f32).sqrt();
-    for (y, row) in residual.chunks_exact(full_w).enumerate() {
-        for (x, value) in row.iter().enumerate() {
-            input[y / step_y * w + x / step_x] += value * scale;
+/// A residual of `size.dims()` for transforms of several kinds
+pub struct Residual {
+    size: TxSize,
+    input: Vec<f32>,
+    /// The sum of the squares of what is lost, because large blocks lose the high frequencies
+    pub lost: f32,
+    /// With each row transformed, for the kinds that were needed
+    rows: Vec<(Tx1d, Vec<f32>)>,
+}
+
+impl Residual {
+    pub fn new(size: TxSize, residual: &[f32]) -> Self {
+        let ((full_w, full_h), (w, h)) = (size.dims(), size.coded_dims());
+        debug_assert_eq!(residual.len(), full_w * full_h);
+        let (step_x, step_y) = (full_w / w, full_h / h);
+        if step_x * step_y == 1 {
+            return Self { size, input: residual.to_vec(), lost: 0.0, rows: Vec::new() };
         }
-    }
-    let energy = |values: &[f32]| values.iter().map(|v| v * v).sum::<f32>();
-    let lost = if step_x * step_y > 1 { energy(residual) - energy(&input) } else { 0.0 };
-    let mut rows = vec![0.0; w * h];
-    for (row, out) in input.chunks_exact(w).zip(rows.chunks_exact_mut(w)) {
-        for (value, factors) in row.iter().zip(transposed(row_kind, w)) {
-            add_scaled(out, factors, *value);
+        let mut input = vec![0.0; w * h];
+        let scale = 1.0 / ((step_x * step_y) as f32).sqrt();
+        for (y, row) in residual.chunks_exact(full_w).enumerate() {
+            for (x, value) in row.iter().enumerate() {
+                input[y / step_y * w + x / step_x] += value * scale;
+            }
         }
+        let energy = |values: &[f32]| values.iter().map(|v| v * v).sum::<f32>();
+        let lost = (energy(residual) - energy(&input)).max(0.0);
+        Self { size, input, lost, rows: Vec::new() }
     }
-    let mut result = vec![0.0; w * h];
-    for (out, basis) in result.chunks_exact_mut(w).zip(self::matrix(col, h).chunks_exact(h)) {
-        for (row, factor) in rows.chunks_exact(w).zip(basis) {
-            add_scaled(out, row, *factor);
+
+    /// The coefficients with `size.coded_dims()`
+    pub fn forward(&mut self, (row_kind, col): (Tx1d, Tx1d)) -> Vec<f32> {
+        let (w, h) = self.size.coded_dims();
+        let known = self.rows.iter().position(|(kind, _)| *kind == row_kind);
+        let known = known.unwrap_or_else(|| {
+            let mut rows = vec![0.0; w * h];
+            for (row, out) in self.input.chunks_exact(w).zip(rows.chunks_exact_mut(w)) {
+                for (value, factors) in row.iter().zip(transposed(row_kind, w)) {
+                    add_scaled(out, factors, *value);
+                }
+            }
+            self.rows.push((row_kind, rows));
+            self.rows.len() - 1
+        });
+        let rows = &self.rows[known].1;
+        let mut result = vec![0.0; w * h];
+        for (out, basis) in result.chunks_exact_mut(w).zip(self::matrix(col, h).chunks_exact(h)) {
+            for (row, factor) in rows.chunks_exact(w).zip(basis) {
+                add_scaled(out, row, *factor);
+            }
         }
+        result
     }
-    (result, lost.max(0.0))
 }
 
 /// The sum of the absolute coefficients of 4x4 Hadamard transforms, about in the scale of a sum
@@ -144,7 +169,7 @@ mod tests {
             for tx_type in 0..9 {
                 let Some(kind) = TxKind::from_tx_type(tx_type, size, false) else { continue };
                 let TxKind::Lossy { row, col } = kind else { unreachable!() };
-                let (coefs, _) = forward(size, (row, col), &residual);
+                let coefs = Residual::new(size, &residual).forward((row, col));
                 let coefs: Vec<i32> = coefs.iter().map(|c| (c * scale).round() as i32).collect();
                 let mut samples = vec![500; w * h];
                 inverse_add(size, kind, 10, &coefs, &mut samples, w);
