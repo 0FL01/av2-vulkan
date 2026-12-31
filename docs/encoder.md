@@ -57,9 +57,13 @@ still run on the CPU.
    the 5 most useful ones in others. The estimate is within 5% of the exact cost of the same prediction. No area waits for
    its neighbors, only parts for the vector of the whole. Where the squared error of the whole is
    worth less than 160 bits, its parts are skipped, which are 70% of the samples of all areas in
-   small film clips. The CPU then adds up the best way to divide
-   each area, and the analysis only tries the ways within 5% of the best, up to two
-   divisions, and the kinds of motion within 20% of the best. Of all vectors
+   small film clips. Between the passes, `plan_select.comp` lists the areas and references that are
+   left, so that the skipped ones take no workgroups. Small areas share a workgroup: up to 8 units
+   of 4x4 samples get 8 of its 64 invocations, and up to 16 units get 16. Chroma comes after luma,
+   and only for the kinds that can still be among the best.
+   The CPU then adds up the best way to divide
+   each area, and the analysis only tries the ways within 5% of the best (not the whole area if it
+   is not one of them), up to two divisions, and the kinds of motion within 20% of the best. Of all vectors
    and warps that these lead to for a block, only the four with the least transformed luma differences
    are coded to compare them. This takes about 4 to 6% more data in
    groups of 16 pictures. The ways to divide a whole superblock are
@@ -150,6 +154,20 @@ cost more than twice the best one in the whole, the last steps of the search loo
 instead of eight, and warps need an error that is worth 20 bits. The device needs about a quarter less
 time for an inter frame, and the clips above 10 to 15% less in total with the key frame, for -0.6 to
 +0.5% data.
+
+Then the plans got lists of what is worth a workgroup, small areas share workgroups, the search does
+not try vectors again that it knows, and warps keep the sums of the best model instead of measuring
+it again. The device needs 240 instead of 370 ms for the plan of an inter frame on the 780M, and the
+clips above with the key frame:
+
+| Clip | Before | After | Data at the same luma PSNR |
+|---|---|---|---|
+| cartoon 1 | 17.6 s | 14.5 s | +0.9% |
+| cartoon 2 | 20.4 s | 14.3 s | +1.0% |
+| film | 24.9 s | 20.0 s | 0.0% |
+
+With `q` 130 these took 0.2 to 0.6% more data. The three clips at the same time, 33 pictures each:
+2.0 instead of 1.5 pictures per second.
 
 `av2enc` encodes several files at the same time if they have commas between them, with one device
 for all. Use that instead of several processes. `AV2_ENC_TRACE=1` prints how long each stage takes.

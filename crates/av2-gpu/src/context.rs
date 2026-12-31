@@ -69,7 +69,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Timestamps that a submission can write, see [`Context::write_timestamp`].
-const TIMESTAMPS: usize = 16;
+const TIMESTAMPS: usize = 128;
 // The 7900 XT's compute family has 8 queues; using all of them lets the urgent
 // refined-MV submissions run beside more band-submission queues (small motion-wait cut
 // at unchanged fps in interleaved thr benches).
@@ -824,20 +824,25 @@ impl Submission {
     /// The times between the timestamps 0 to `N` since the last reset, which must have
     /// been written, if the queue supports timestamps.
     pub fn timestamp_deltas<const N: usize>(&self) -> Result<Option<[Duration; N]>> {
-        if self.queries == vk::QueryPool::null() || N == 0 {
+        Ok(self.timestamp_list(N)?.and_then(|list| list.try_into().ok()))
+    }
+
+    /// Like [`Self::timestamp_deltas`] for a number that is not a constant
+    pub fn timestamp_list(&self, n: usize) -> Result<Option<Vec<Duration>>> {
+        if self.queries == vk::QueryPool::null() || n == 0 {
             return Ok(None);
         }
         let context = &self.context;
-        let mut ticks = vec![0u64; N + 1];
+        let mut ticks = vec![0u64; n + 1];
         let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
         unsafe { context.device.get_query_pool_results(self.queries, 0, &mut ticks[..], flags)? };
         // Timestamps wrap at their number of valid bits.
         let mask = u64::MAX >> (64 - context.timestamp_bits);
-        Ok(Some(std::array::from_fn(|i| {
+        Ok(Some(Vec::from_iter((0..n).map(|i| {
             let elapsed = ticks[i + 1].wrapping_sub(ticks[i]) & mask;
             let nanos = elapsed as f64 * f64::from(context.limits.timestamp_period);
             Duration::from_nanos(nanos as u64)
-        })))
+        }))))
     }
 }
 
@@ -1008,6 +1013,17 @@ pub(crate) const ALL_WRITES: Access = (
 );
 pub(crate) const HOST_READ: Access = (vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ);
 
+/// Shaders, and the counts of workgroups for [`crate::program::Program::dispatch_indirect`].
+pub(crate) const SHADER_OR_INDIRECT: Access = (
+    vk::PipelineStageFlags2::from_raw(
+        vk::PipelineStageFlags2::COMPUTE_SHADER.as_raw()
+            | vk::PipelineStageFlags2::DRAW_INDIRECT.as_raw(),
+    ),
+    vk::AccessFlags2::from_raw(
+        SHADER_ACCESS.1.as_raw() | vk::AccessFlags2::INDIRECT_COMMAND_READ.as_raw(),
+    ),
+);
+
 /// Makes writes of earlier commands visible to later ones.
 pub(crate) fn barrier(device: &ash::Device, commands: Commands, from: Access, to: Access) {
     let memory = [vk::MemoryBarrier2::default()
@@ -1147,6 +1163,7 @@ impl<T: Copy> Buffer<T> {
             .size(size)
             .usage(
                 vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::INDIRECT_BUFFER
                     | vk::BufferUsageFlags::TRANSFER_SRC
                     | vk::BufferUsageFlags::TRANSFER_DST
                     | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,

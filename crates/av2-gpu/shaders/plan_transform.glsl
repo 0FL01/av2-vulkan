@@ -1,6 +1,8 @@
 // What it costs about to code a residual: the squared errors that quantization leaves and the bits.
 // Included after atomics.glsl and the buffers of plan.glsl.
+#include "lanes.glsl"
 
+// Each slot has as many as its lanes can have samples.
 shared float values[1024];
 shared float energy[64];
 
@@ -163,6 +165,7 @@ void store_unit(ivec2 size, ivec2 offset, vec4 residual[4]) {
     ivec2 coded = min(size, ivec2(32)), averaged = size / coded;
     float scale = averaged == ivec2(1) ? 1.0 : averaged == ivec2(2) ? 0.5 : HALF_ROOT;
     ivec2 to = offset / averaged;
+    int base = slot() * int(LANES) * 16;
     vec4 before = vec4(0.0);
     [[unroll]] for (int y = 0; y < 4; y++) {
         vec4 row = residual[y];
@@ -176,7 +179,7 @@ void store_unit(ivec2 size, ivec2 offset, vec4 residual[4]) {
             row += before;
         }
         row *= scale;
-        int first_value = (to.y + y / averaged.y) * coded.x + to.x;
+        int first_value = base + (to.y + y / averaged.y) * coded.x + to.x;
         values[first_value] = row.x;
         values[first_value + 1] = row.y;
         if (averaged.x == 1) {
@@ -188,30 +191,32 @@ void store_unit(ivec2 size, ivec2 offset, vec4 residual[4]) {
 
 // The transform of the residual that all invocations stored
 void forward_transform(ivec2 size) {
-    uint id = gl_LocalInvocationIndex;
+    int base = slot() * int(LANES) * 16;
     ivec2 coded = min(size, ivec2(32));
     // The rows, then the columns
     [[dont_unroll]] for (int pass = 0; pass < 2; pass++) {
         barrier();
         int lines = pass == 0 ? coded.y : coded.x, count = pass == 0 ? coded.x : coded.y;
-        int step = pass == 0 ? 1 : coded.x, first_value = int(id) * (pass == 0 ? coded.x : 1);
-        if (id >= lines) continue;
-        vec4 v[8];
-        [[unroll]] for (int i = 0; i < 8; i++) {
-            if (4 * i < count) {
-                int from = first_value + 4 * i * step;
-                v[i] = vec4(values[from], values[from + step], values[from + 2 * step],
-                            values[from + 3 * step]);
+        int step = pass == 0 ? 1 : coded.x;
+        for (int line = lane(); line < lines; line += int(LANES)) {
+            int first_value = base + line * (pass == 0 ? coded.x : 1);
+            vec4 v[8];
+            [[unroll]] for (int i = 0; i < 8; i++) {
+                if (4 * i < count) {
+                    int from = first_value + 4 * i * step;
+                    v[i] = vec4(values[from], values[from + step], values[from + 2 * step],
+                                values[from + 3 * step]);
+                }
             }
-        }
-        dct(count, v);
-        [[unroll]] for (int i = 0; i < 8; i++) {
-            if (4 * i >= count) break;
-            int to = first_value + 4 * i * step;
-            values[to] = v[i].x;
-            values[to + step] = v[i].y;
-            values[to + 2 * step] = v[i].z;
-            values[to + 3 * step] = v[i].w;
+            dct(count, v);
+            [[unroll]] for (int i = 0; i < 8; i++) {
+                if (4 * i >= count) break;
+                int to = first_value + 4 * i * step;
+                values[to] = v[i].x;
+                values[to + step] = v[i].y;
+                values[to + 2 * step] = v[i].z;
+                values[to + 3 * step] = v[i].w;
+            }
         }
     }
     barrier();
@@ -231,11 +236,12 @@ const vec4 LEVEL_BITS[16] = {
 // Two guesses at the level of each coefficient, in 16 bits each
 shared uint levels[1024];
 // The costs of the coefficients on each diagonal, in units of 1/16 bit
-shared int diagonal_costs[64];
+const uint DIAGONALS = LANES == 64 ? 64 : 40;
+shared int diagonal_costs[SLOTS * DIAGONALS];
 
 int level_at(ivec2 coded, ivec2 at, int guess) {
     if (at.x >= coded.x || at.y >= coded.y) return 0;
-    return int(levels[at.y * coded.x + at.x] >> (16 * guess) & 0xffff);
+    return int(levels[slot() * int(LANES) * 16 + at.y * coded.x + at.x] >> (16 * guess) & 0xffff);
 }
 
 vec4 level_costs(ivec2 coded, ivec2 at, int guess) {
@@ -254,9 +260,9 @@ float level_bits(vec4 costs, float level) {
 // The cost of the residual that all invocations stored. With KEEP_COEFFICIENTS, `values` then has
 // the coefficients after quantization.
 float coded_cost(uint plane, ivec2 size) {
-    uint id = gl_LocalInvocationIndex;
+    int id = lane(), base = slot() * int(LANES) * 16, first_diagonal = slot() * int(DIAGONALS);
     ivec2 coded = min(size, ivec2(32));
-    energy[id] = own_energy;
+    energy[gl_LocalInvocationIndex] = own_energy;
     forward_transform(size);
     ivec2 full = findMSB(size) - 2;
     int step_at = ((full.x * 5 + full.y) * 3 + int(plane)) * 2, count = coded.x * coded.y;
@@ -265,14 +271,16 @@ float coded_cost(uint plane, ivec2 size) {
 
     // Levels by rounding, then the best ones next to those, then what these cost
     [[dont_unroll]] for (int pass = 0; pass < 3; pass++) {
-        if (pass == 0) diagonal_costs[id] = 0;
+        if (pass == 0) {
+            for (int i = id; i < DIAGONALS; i += int(LANES)) diagonal_costs[first_diagonal + i] = 0;
+        }
         if (pass == 2) barrier();
-        for (int i = int(id); i < count; i += 64) {
+        for (int i = id; i < count; i += int(LANES)) {
             ivec2 at = ivec2(i % coded.x, i / coded.x);
             float quantizer = i == 0 ? quantizers.x : quantizers.y;
-            float scaled = abs(values[i]) / quantizer;
+            float scaled = abs(values[base + i]) / quantizer;
             if (pass == 0) {
-                levels[i] = uint(scaled + 0.4);
+                levels[base + i] = uint(scaled + 0.4);
                 continue;
             }
             float error = unit * quantizer * quantizer;
@@ -289,13 +297,13 @@ float coded_cost(uint plane, ivec2 size) {
                         best = level;
                     }
                 }
-                ADD(levels[i], uint(best) << 16);
+                ADD(levels[base + i], uint(best) << 16);
                 continue;
             }
-            float level = float(levels[i] >> 16);
+            float level = float(levels[base + i] >> 16);
             float cost = level_bits(level_costs(coded, at, 1), level)
                 + error * ((scaled - level) * (scaled - level) - scaled * scaled);
-            ADD(diagonal_costs[at.x + at.y], int(round(16.0 * cost)));
+            ADD(diagonal_costs[first_diagonal + at.x + at.y], int(round(16.0 * cost)));
         }
         barrier();
     }
@@ -304,10 +312,9 @@ float coded_cost(uint plane, ivec2 size) {
     float total = 0.0, sum = 0.0, least = 1e30;
     int last = 0;
     vec2 position_bits = plane == 0 ? vec2(3.1, 1.25) : vec2(1.2, 2.0);
-    for (int i = 0; i < 64; i++) {
-        total += energy[i];
-        if (i >= coded.x + coded.y - 1) continue;
-        sum += float(diagonal_costs[i]) / 16.0;
+    for (int i = 0; i < LANES; i++) total += energy[slot() * LANES + i];
+    for (int i = 0; i < coded.x + coded.y - 1; i++) {
+        sum += float(diagonal_costs[first_diagonal + i]) / 16.0;
         // The last coefficient has other bits for its level.
         float cost = sum + position_bits.x + position_bits.y * log2(float(i + 1)) - 1.5;
         if (cost < least) {
@@ -319,9 +326,9 @@ float coded_cost(uint plane, ivec2 size) {
     float empty = weights[plane] * total + 0.5 * lambda;
 #ifdef KEEP_COEFFICIENTS
     has_coefficients = least < 0.0;
-    for (int i = int(id); i < count; i += 64) {
-        float level = i % coded.x + i / coded.x <= last ? float(levels[i] >> 16) : 0.0;
-        values[i] = level * (i == 0 ? quantizers.x : quantizers.y) * sign(values[i]);
+    for (int i = id; i < count; i += int(LANES)) {
+        float level = i % coded.x + i / coded.x <= last ? float(levels[base + i] >> 16) : 0.0;
+        values[base + i] = level * (i == 0 ? quantizers.x : quantizers.y) * sign(values[base + i]);
     }
     barrier();
 #endif
@@ -380,7 +387,7 @@ void inverse_dct(int count, inout vec4 v[8]) {
     }
 }
 
-// Turns the coefficients in `values` into a residual.
+// Turns the coefficients in `values` into a residual. Only for 64 lanes.
 void inverse_transform(ivec2 size) {
     uint id = gl_LocalInvocationIndex;
     ivec2 coded = min(size, ivec2(32));

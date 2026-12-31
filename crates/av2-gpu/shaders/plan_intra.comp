@@ -2,28 +2,25 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
 // What it costs about to code each area of each superblock with each intra mode, if the source
-// or another picture was what is decoded around it. A workgroup looks at one area and mode, and finds the costs of luma
-// and of chroma. Edges are not filtered, and chroma is not predicted from luma.
+// or another picture was what is decoded around it. An item is an area and mode. Luma comes first,
+// and then chroma. Edges are not filtered, and chroma is not predicted from luma.
 #include "atomics.glsl"
 #include "plan.glsl"
 #include "plan_transform.glsl"
 
 layout(local_size_x = 64) in;
-layout(constant_id = 0) const uint MODES = 13;
+layout(constant_id = 0) const uint IS_CHROMA = 0;
 layout(constant_id = 1) const uint BIT_DEPTH = 8;
-// How many of FIRST_MODES to look at, or all modes if it is MODES
-layout(constant_id = 2) const uint TRIED = 13;
-const uint KINDS = 6; // of motion
+const uint MODES = 13;
 
 // The first ones have the numbers of the specification.
 const uint DC = 0, V = 1, H = 2, SMOOTH = 9, SMOOTH_V = 10, SMOOTH_H = 11, PAETH = 12;
-const uint FIRST_MODES[5] = {DC, V, H, PAETH, SMOOTH};
 const float ANGLES[13] = {0, 90, 180, 45, 135, 113, 157, 203, 67, 0, 0, 0, 0};
 
 // The samples above and to the left, beginning with the corner
-shared float above[130];
-shared float left[130];
-shared vec2 averages[64];
+const uint EDGE = LANES == 64 ? 130 : 66;
+shared float above[SLOTS * EDGE];
+shared float left[SLOTS * EDGE];
 
 // Whether the area at `at` in the superblock comes before the one at `own`: areas are ordered by
 // quarters.
@@ -40,27 +37,28 @@ void load_edges(PlaneLayout source, ivec2 at, ivec2 size, ivec2 inner, int ss) {
     ivec2 known = size;
     if (is_before(ivec2(inner.x + (size.x << ss), inner.y - 1), inner)) known.x += size.x;
     if (is_before(ivec2(inner.x - 1, inner.y + (size.y << ss)), inner)) known.y += size.y;
-    [[unroll]] for (int part = 0; part < 3; part++) {
-        int i = int(gl_LocalInvocationIndex) + 64 * part;
-        if (i >= 130) break;
+    for (int i = lane(); i < EDGE; i += int(LANES)) {
         ivec2 from = min(ivec2(i), known) - 1;
-        above[i] = samples_at(source, at + ivec2(from.x, -1)).x;
-        left[i] = samples_at(source, at + ivec2(-1, from.y)).x;
+        above[slot() * EDGE + i] = samples_at(source, at + ivec2(from.x, -1)).x;
+        left[slot() * EDGE + i] = samples_at(source, at + ivec2(-1, from.y)).x;
     }
 }
 
 float between(bool is_left, float at) {
-    int whole = clamp(int(floor(at)), -1, 127);
+    int whole = clamp(int(floor(at)), -1, int(EDGE) - 3);
     float part = clamp(at - float(whole), 0.0, 1.0);
-    return is_left ? mix(left[whole + 1], left[whole + 2], part)
-                   : mix(above[whole + 1], above[whole + 2], part);
+    uint i = slot() * EDGE + whole + 1;
+    return is_left ? mix(left[i], left[i + 1], part) : mix(above[i], above[i + 1], part);
 }
 
 float predicted(uint mode, vec2 slope, float average, ivec2 at, ivec2 size) {
     vec2 weights = 1.0 - (vec2(at) + 0.5) / vec2(size);
     weights *= weights;
-    float a = above[at.x + 1], l = left[at.y + 1], corner = above[0];
-    float vertical = mix(left[size.y], a, weights.y), horizontal = mix(above[size.x], l, weights.x);
+    uint first_edge = slot() * EDGE;
+    float a = above[first_edge + at.x + 1], l = left[first_edge + at.y + 1];
+    float corner = above[first_edge];
+    float vertical = mix(left[first_edge + size.y], a, weights.y);
+    float horizontal = mix(above[first_edge + size.x], l, weights.x);
     switch (mode) {
     case DC: return average;
     case SMOOTH: return 0.5 * (vertical + horizontal);
@@ -78,15 +76,13 @@ float predicted(uint mode, vec2 slope, float average, ivec2 at, ivec2 size) {
 }
 
 float plane_cost(uint plane, uint mode, ivec2 at, ivec2 size, ivec2 inner) {
-    uint id = gl_LocalInvocationIndex;
     PlaneLayout source = layouts[plane];
     load_edges(layouts[intra_layout + plane], at, size, inner, plane > 0 ? 1 : 0);
     barrier();
-    averages[id] = vec2(id < size.x ? above[id + 1] : 0.0, id < size.y ? left[id + 1] : 0.0);
-    barrier();
     float average = 0.0;
     if (mode == DC) {
-        for (int i = 0; i < 64; i++) average += averages[i].x + averages[i].y;
+        for (int i = 1; i <= size.x; i++) average += above[slot() * EDGE + i];
+        for (int i = 1; i <= size.y; i++) average += left[slot() * EDGE + i];
         average /= float(size.x + size.y);
     }
     float angle = radians(ANGLES[mode]);
@@ -94,7 +90,7 @@ float plane_cost(uint plane, uint mode, ivec2 at, ivec2 size, ivec2 inner) {
     if (mode >= 3 && mode < SMOOTH) slope = vec2(cos(angle) / sin(angle), sin(angle) / cos(angle));
     ivec2 units = size / 4;
     own_energy = 0.0;
-    for (int i = int(id); i < units.x * units.y; i += 64) {
+    for (int i = lane(); i < units.x * units.y; i += int(LANES)) {
         ivec2 offset = 4 * ivec2(i % units.x, i / units.x);
         vec4 residual[4];
         for (int y = 0; y < 4; y++) {
@@ -110,36 +106,23 @@ float plane_cost(uint plane, uint mode, ivec2 at, ivec2 size, ivec2 inner) {
 }
 
 void main() {
-    uint superblock = gl_WorkGroupID.y;
-    uint index = first + gl_WorkGroupID.x / TRIED, mode = gl_WorkGroupID.x % TRIED;
-    uint results = (superblock * area_count + index) * MODES;
-    if (TRIED < MODES) {
-        uint id = gl_LocalInvocationIndex;
-        // The others have no costs. Other workgroups write those of FIRST_MODES.
-        bool is_tried = id < 3 || id == SMOOTH || id == PAETH;
-        if (mode == 0 && id < MODES && !is_tried) intra_costs[results + id] = vec2(1e30);
-        mode = FIRST_MODES[mode];
-    }
+    uint superblock = 0, index = 0, mode = 0;
+    bool has_item = next_item(superblock, index, mode);
+    if (SLOTS == 1 && !has_item) return;
     uint packed = areas[index].x;
     ivec2 inner = ivec2(packed & 255, packed >> 8 & 255);
     ivec2 at = 64 * ivec2(superblock % columns, superblock / columns) + inner;
-    ivec2 size = ivec2(packed >> 16 & 255, packed >> 24);
-    // Most areas are predicted so well by motion that intra modes cannot be better.
-    float most = 1e30;
-    if (reference_count > 0) {
-        for (uint kind = 0; kind < KINDS; kind++) {
-            most = min(most, costs[(superblock * area_count + index) * KINDS + kind]);
+    ivec2 size = has_item ? ivec2(packed >> 16 & 255, packed >> 24) : ivec2(8);
+    float cost = 0.0;
+    if (IS_CHROMA == 1) {
+        [[dont_unroll]] for (uint plane = 1; plane < 3; plane++) {
+            cost += plane_cost(plane, mode, at >> 1, size >> 1, inner);
         }
-        most = most < UNKNOWN ? intra_most * most - lambda * intra_bits : -1.0;
+    } else {
+        cost = plane_cost(0, mode, at, size, inner);
     }
-    float cost[3] = {most < 0.0 ? 1e30 : 0.0, 1e30, 1e30};
-    for (uint plane = 0; plane < 3; plane++) {
-        if (cost[0] > most) break;
-        int ss = plane > 0 ? 1 : 0;
-        cost[plane] = plane_cost(plane, mode, at >> ss, size >> ss, inner);
-    }
-    if (gl_LocalInvocationIndex == 0) {
-        intra_costs[results + mode] =
-            vec2(cost[0], cost[1] + cost[2]);
-    }
+    if (!has_item || lane() != 0) return;
+    uint result = (superblock * area_count + index) * MODES + mode;
+    if (IS_CHROMA == 1) intra_costs[result].y = cost;
+    else intra_costs[result] = vec2(cost, 1e30);
 }

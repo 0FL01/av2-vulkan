@@ -1162,37 +1162,41 @@ impl<'a> Analysis<'a> {
             return (cost, Tree::Parts { size, partition: plan, parts: trees });
         }
         let lambda = self.quant.lambda;
-        let inter =
-            self.inter.map(|inter| self.inter_block(inter, state, known, (x, y), size, starts));
-        let of_inter = |block: &Block| {
-            let levels = block.trial.levels.each_ref().map(|levels| Some(levels.clone()));
-            (block.cost, Choice::Inter(block.vectors, block.motion), levels)
-        };
-        let (whole, choice, tried) = match &inter {
-            // Nothing is left to code.
-            Some(block) if block.trial.skip || known.never_intra.contains(&((x, y), size)) => {
-                of_inter(block)
-            }
-            _ => {
-                let limit = inter.as_ref().map_or([f32::INFINITY; 2], |inter| {
-                    [inter.cost - INTRA_BITS * lambda, 1.3 * inter.trial.satd]
-                });
-                let (intra, modes, tried) = self.block(state, (x, y), size, limit);
-                match &inter {
-                    Some(inter) if inter.cost < intra + INTRA_BITS * lambda => of_inter(inter),
-                    Some(_) => (intra + INTRA_BITS * lambda, Choice::Intra(modes), tried),
-                    None => (intra, Choice::Intra(modes), tried),
+        let allowed = known.allowed.get(&((x, y), size)).cloned();
+        let mut best: Option<(f32, Tree)> = None;
+        if allowed.as_ref().is_none_or(|allowed| allowed.contains(&Partition::None)) {
+            let inter =
+                self.inter.map(|inter| self.inter_block(inter, state, known, (x, y), size, starts));
+            let of_inter = |block: &Block| {
+                let levels = block.trial.levels.each_ref().map(|levels| Some(levels.clone()));
+                (block.cost, Choice::Inter(block.vectors, block.motion), levels)
+            };
+            let (whole, choice, tried) = match &inter {
+                // Nothing is left to code.
+                Some(block) if block.trial.skip || known.never_intra.contains(&((x, y), size)) => {
+                    of_inter(block)
                 }
+                _ => {
+                    let limit = inter.as_ref().map_or([f32::INFINITY; 2], |inter| {
+                        [inter.cost - INTRA_BITS * lambda, 1.3 * inter.trial.satd]
+                    });
+                    let (intra, modes, tried) = self.block(state, (x, y), size, limit);
+                    match &inter {
+                        Some(inter) if inter.cost < intra + INTRA_BITS * lambda => of_inter(inter),
+                        Some(_) => (intra + INTRA_BITS * lambda, Choice::Intra(modes), tried),
+                        None => (intra, Choice::Intra(modes), tried),
+                    }
+                }
+            };
+            let levels = Arc::new(self.decode(state, (x, y), size, choice, tried));
+            let tree = Tree::Block { at: (x, y), size, choice, levels };
+            state.store(&tree);
+            let is_done = inter.is_some_and(|inter| inter.trial.skip)
+                && size.width().max(size.height()) <= LARGEST_FINAL_SKIP;
+            if is_done || plan.is_some() {
+                return (whole + lambda, tree);
             }
-        };
-        let levels = Arc::new(self.decode(state, (x, y), size, choice, tried));
-        let tree = Tree::Block { at: (x, y), size, choice, levels };
-        state.store(&tree);
-        let mut best = (whole + lambda, tree);
-        let is_done = inter.is_some_and(|inter| inter.trial.skip)
-            && size.width().max(size.height()) <= LARGEST_FINAL_SKIP;
-        if is_done || plan.is_some() {
-            return best;
+            best = Some((whole + lambda, tree));
         }
         let starts = self.starts_of_parts(known, ((x, y), size), starts);
         let mut best_samples = copy(&state.planes, (x, y), size);
@@ -1205,9 +1209,9 @@ impl<'a> Analysis<'a> {
                 Tree::Parts { partition: other, .. } => other.is_vert() == partition.is_vert(),
                 Tree::Block { .. } => false,
             };
-            let is_worth_it = match known.allowed.get(&((x, y), size)) {
+            let is_worth_it = match &allowed {
                 Some(allowed) => allowed.contains(&partition),
-                None => is_half || helps(&best.1),
+                None => is_half || best.as_ref().is_some_and(|best| helps(&best.1)),
             };
             if !is_worth_it {
                 continue;
@@ -1221,17 +1225,18 @@ impl<'a> Analysis<'a> {
                 let (more, tree) = self.tree(state, known, at, part, &starts);
                 cost += more;
                 trees.push(tree);
-                if cost >= best.0 {
+                if best.as_ref().is_some_and(|best| cost >= best.0) {
                     break;
                 }
             }
-            if cost < best.0 {
-                best = (cost, Tree::Parts { size, partition, parts: trees });
+            if best.as_ref().is_none_or(|best| cost < best.0) {
+                best = Some((cost, Tree::Parts { size, partition, parts: trees }));
                 best_bits = bits;
                 best_samples = copy(&state.planes, (x, y), size);
                 is_best = true;
             }
         }
+        let best = best.expect("there is a way");
         if !is_best {
             paste(&mut state.planes, (x, y), size, &best_samples);
             state.forget(count, (x, y), size);
@@ -1250,8 +1255,10 @@ impl<'a> Analysis<'a> {
         let with_found = |((_, mv), starts): (&(f32, Mv), &Vec<Mv>)| {
             [mv].into_iter().chain(starts).copied().take(3).collect()
         };
-        let found = known.searches.get(&area).into_iter().flatten();
-        found.zip(starts).map(with_found).collect()
+        match known.searches.get(&area) {
+            Some(found) => found.iter().zip(starts).map(with_found).collect(),
+            None => starts.to_vec(),
+        }
     }
 
     /// Leaves the decoded samples of a block in `state`, and returns the levels of each plane.

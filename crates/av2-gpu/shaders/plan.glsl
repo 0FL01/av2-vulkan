@@ -1,6 +1,8 @@
 // What the passes of the encoder that look at all areas of all superblocks share. Areas are
 // the blocks that a superblock can be divided into. Mirrors src/plan.rs.
 
+#include "lanes.glsl"
+
 struct PlaneLayout {
     uint offset; // of the first sample. There are BORDER samples around each plane.
     uint stride;
@@ -55,7 +57,15 @@ layout(std430, binding = 7) buffer Costs { float costs[]; };
 // Two for each superblock and area: for the best reference and the second best one
 layout(std430, binding = 8) buffer Warps { Warp warps[]; };
 // Of luma and of chroma, for each intra mode
-layout(std430, binding = 9) writeonly buffer IntraCosts { vec2 intra_costs[]; };
+layout(std430, binding = 9) buffer IntraCosts { vec2 intra_costs[]; };
+
+// Lists of what is worth a workgroup, see plan_select.comp. An item is a superblock and area, and a
+// reference or kind in the low 4 bits.
+layout(std430, binding = 10) buffer Items { uint items[]; };
+// The number of workgroups for each list, and that of its items
+layout(std430, binding = 11) buffer Groups { uvec4 groups[]; };
+
+const uint LIST_COLUMNS = 64;
 
 layout(push_constant) uniform Push {
     int first;           // the first area of the dispatch
@@ -65,6 +75,11 @@ layout(push_constant) uniform Push {
     int columns;         // of superblocks
     int mv_step;
     int intra_layout;    // the first of what intra modes predict from
+    int first_superblock; // for lists
+    int superblock_count;
+    int areas_in_step;
+    int list;      // three for each step, by how many lanes an area needs
+    int list_size; // how many items each can have
 };
 
 const float UNKNOWN = 1e30;
@@ -97,6 +112,35 @@ bool is_hopeless(uint superblock, uint area) {
         if (around.cost < UNKNOWN) least = min(least, around.error);
     }
     return least >= UNKNOWN || weights[0] * least < lambda * divided_bits;
+}
+
+// The next item of the list. There is none for the last invocations.
+bool next_item(out uint superblock, out uint area, out uint which) {
+    uint at = (gl_WorkGroupID.y * LIST_COLUMNS + gl_WorkGroupID.x) * SLOTS + slot();
+    if (at >= groups[list].w) return false;
+    uint item = items[list % 3 * list_size + at];
+    which = item & 15;
+    superblock = (item >> 4) / area_count;
+    area = (item >> 4) % area_count;
+    return true;
+}
+
+// The references of a pair: the best one and the best on the other side in time, or -1
+ivec2 pair_of(uint superblock, uint index) {
+    int count = reference_count - has_tip;
+    float costs_of[8];
+    int first = 0;
+    for (int i = 0; i < count; i++) {
+        costs_of[i] = found[found_at(superblock, index, i)].cost + lambda_root * single_bits[i];
+        if (costs_of[i] < costs_of[first]) first = i;
+    }
+    int second = -1;
+    for (int i = 0; i < count; i++) {
+        if (past[i] != past[first] && (second < 0 || costs_of[i] < costs_of[second])) second = i;
+    }
+    // The syntax has no pairs that begin with later references.
+    if (costs_of[first] >= UNKNOWN || second < 0 || min(first, second) >= 3) return ivec2(-1);
+    return ivec2(min(first, second), max(first, second));
 }
 
 // The vectors that an area begins with: those of the areas around it, then those of the superblock

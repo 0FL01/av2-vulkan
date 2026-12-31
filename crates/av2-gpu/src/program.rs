@@ -292,6 +292,12 @@ impl Program {
         }
     }
 
+    /// Runs as many workgroups as the entry `index` of `groups` says, which has four words.
+    pub fn dispatch_indirect(&self, commands: Commands, groups: vk::Buffer, index: usize) {
+        let device = &self.context.device;
+        unsafe { device.cmd_dispatch_indirect(commands.raw, groups, index as u64 * 16) };
+    }
+
     pub fn dispatch(&self, commands: Commands, groups: (usize, usize)) {
         unsafe {
             self.context.device.cmd_dispatch(commands.raw, groups.0 as u32, groups.1 as u32, 1);

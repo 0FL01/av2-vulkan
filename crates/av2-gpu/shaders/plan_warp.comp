@@ -3,19 +3,16 @@
 #extension GL_EXT_control_flow_attributes : require
 // Fits warps of the encoder to all areas of all superblocks: from the gradients of the prediction
 // and what is left of the source, it solves for the movement and either zoom and rotation, or four
-// free parameters. A workgroup looks at one area and one of the two best references. The same as
-// warp.rs of the encoder, but only with luma, and without neighbors.
+// free parameters. An item is an area, and it uses the best reference. About the same as warp.rs of
+// the encoder, but only with luma, and without neighbors.
 #include "atomics.glsl"
 #include "plan.glsl"
 
 layout(local_size_x = 64) in;
-layout(constant_id = 0) const uint BIT_DEPTH = 8;
+layout(constant_id = 1) const uint BIT_DEPTH = 8;
 
-// Three rounds, and warps for the second best reference too, saved up to 0.4% of the data.
-const int ROUNDS = 1;
-
-// Warps take about as many bits, so they are not tried if the squared error is worth less.
-const float LEAST_BITS = 20.0;
+// Each model is improved once. Three rounds, and warps for the second best reference too, saved up
+// to 0.4% of the data.
 
 const float UNITS = 64.0; // in 1
 const float MAX_DELTA = 14.0;
@@ -26,9 +23,11 @@ const int PRODUCTS = 21;
 // The products of the terms, those with the residual, the terms, and the residual
 const int SUMS = PRODUCTS + TERMS + TERMS + 1;
 
-shared uint absolute;
+shared uint absolute[SLOTS];
 shared float parts[64][SUMS];
-shared float totals[SUMS];
+// Those of the best model, and of the last one
+shared float totals[2 * SLOTS][SUMS];
+int best_totals = 0;
 
 ivec2 at, size;
 int reference;
@@ -47,19 +46,18 @@ float model_bits(vec4 units, bool is_affine) {
     return bits;
 }
 
-// Predicts the area. Returns its transformed differences, and leaves in `totals` what is needed to
-// improve the model.
-float measure(Model m) {
-    uint id = gl_LocalInvocationIndex;
+// Predicts the area if there is something to do. Returns its transformed differences, and leaves in
+// `totals` what is needed to improve the model.
+float measure(Model m, bool is_wanted, bool is_last) {
     barrier();
-    if (id == 0) absolute = 0;
+    if (lane() == 0) absolute[slot()] = 0;
     barrier();
     float own[SUMS];
     [[unroll]] for (int i = 0; i < SUMS; i++) own[i] = 0.0;
-    ivec2 units = size / 4;
+    ivec2 units = is_wanted ? size / 4 : ivec2(0);
     PlaneLayout source = layouts[0], picture = layouts[3 * (reference + 1)];
     vec2 center = 0.5 * vec2(size);
-    for (int i = int(id); i < units.x * units.y; i += 64) {
+    for (int i = lane(); i < units.x * units.y; i += int(LANES)) {
         ivec2 offset = 4 * ivec2(i % units.x, i / units.x);
         // Each unit moves as its middle does.
         vec2 d = vec2(offset + 2) - center;
@@ -68,7 +66,8 @@ float measure(Model m) {
         [[unroll]] for (int y = 0; y < 4; y++) {
             target[y] = samples_at(source, at + offset + ivec2(0, y));
         }
-        ADD(absolute, transformed());
+        ADD(absolute[slot()], transformed());
+        if (is_last) continue;
         [[unroll]] for (int y = 0; y < 4; y++) {
             int up = max(y - 1, 0), down = min(y + 1, 3);
             vec4 p = unit[y];
@@ -87,67 +86,78 @@ float measure(Model m) {
             own[SUMS - 1] += dot(difference, vec4(1.0));
         }
     }
-    [[unroll]] for (int i = 0; i < SUMS; i++) parts[id][i] = own[i];
-    barrier();
-    if (id < SUMS) {
-        float sum = 0.0;
-        for (int i = 0; i < 64; i++) sum += parts[i][id];
-        totals[id] = sum;
+    if (!is_last) {
+        [[unroll]] for (int i = 0; i < SUMS; i++) parts[gl_LocalInvocationIndex][i] = own[i];
+        barrier();
+        if (is_wanted) {
+            for (int s = lane(); s < SUMS; s += int(LANES)) {
+                float sum = 0.0;
+                for (int i = 0; i < LANES; i++) sum += parts[slot() * LANES + i][s];
+                totals[2 * slot() + 1 - best_totals][s] = sum;
+            }
+        }
     }
     barrier();
-    return float(absolute) / 8.0;
+    return float(absolute[slot()]) / 8.0;
 }
 
 // The change that would remove most of the residual, if the samples were a plane around each
-// position
+// position. This uses the sums of the best model.
 bool improve(inout Model m, bool is_affine) {
+    int from = 2 * slot() + best_totals;
     float matrix[TERMS][TERMS], right_side[TERMS];
     float count = float(size.x * size.y);
     int n = 0;
-    for (int a = 0; a < TERMS; a++) {
-        float sum = totals[PRODUCTS + TERMS + a];
+    [[unroll]] for (int a = 0; a < TERMS; a++) {
+        float sum = totals[from][PRODUCTS + TERMS + a];
         // The best difference of brightness is no part of the model.
-        for (int b = a; b < TERMS; b++) {
-            matrix[a][b] = totals[n++] - sum * totals[PRODUCTS + TERMS + b] / count;
+        [[unroll]] for (int b = a; b < TERMS; b++) {
+            matrix[a][b] = totals[from][n++] - sum * totals[from][PRODUCTS + TERMS + b] / count;
             matrix[b][a] = matrix[a][b];
         }
-        right_side[a] = totals[PRODUCTS + a] - sum * totals[SUMS - 1] / count;
+        right_side[a] = totals[from][PRODUCTS + a] - sum * totals[from][SUMS - 1] / count;
     }
-    int terms = TERMS;
     if (!is_affine) {
-        // Zoom is xx + yy, and rotation is xy - yx.
-        terms = 4;
-        for (int a = 0; a < TERMS; a++) {
+        // Zoom is xx + yy, and rotation is xy - yx. Nothing is left of the last two terms.
+        [[unroll]] for (int a = 0; a < TERMS; a++) {
             float zoom = matrix[a][2] + matrix[a][5], turn = matrix[a][3] - matrix[a][4];
             matrix[a][2] = zoom;
             matrix[a][3] = turn;
+            matrix[a][4] = matrix[a][5] = 0.0;
         }
-        for (int b = 0; b < 4; b++) {
+        [[unroll]] for (int b = 0; b < 4; b++) {
             float zoom = matrix[2][b] + matrix[5][b], turn = matrix[3][b] - matrix[4][b];
             matrix[2][b] = zoom;
             matrix[3][b] = turn;
+            matrix[4][b] = matrix[5][b] = 0.0;
         }
         float zoom = right_side[2] + right_side[5], turn = right_side[3] - right_side[4];
         right_side[2] = zoom;
         right_side[3] = turn;
+        right_side[4] = right_side[5] = 0.0;
     }
     // A little of the diagonal keeps flat blocks from large changes.
     vec2 center = 0.5 * vec2(size);
     float radius = dot(center, center) / 3.0 + 1.0;
-    for (int i = 0; i < terms; i++) {
+    [[unroll]] for (int i = 0; i < TERMS; i++) {
         matrix[i][i] = matrix[i][i] * 1.001 + count * (i < 2 ? 1.0 : radius);
     }
-    for (int i = 0; i < terms; i++) {
+    // The matrix is symmetric, so this only needs the part above the diagonal.
+    bool is_solved = true;
+    [[unroll]] for (int i = 0; i < TERMS; i++) {
         float pivot = matrix[i][i];
-        if (!(pivot > 0.0)) return false;
-        for (int j = 0; j < terms; j++) {
-            if (j == i) continue;
-            float factor = matrix[j][i] / pivot;
-            for (int k = i; k < terms; k++) matrix[j][k] -= factor * matrix[i][k];
+        is_solved = is_solved && pivot > 0.0;
+        [[unroll]] for (int j = i + 1; j < TERMS; j++) {
+            float factor = matrix[i][j] / pivot;
+            [[unroll]] for (int k = j; k < TERMS; k++) matrix[j][k] -= factor * matrix[i][k];
             right_side[j] -= factor * right_side[i];
         }
     }
-    for (int i = 0; i < terms; i++) right_side[i] /= matrix[i][i];
+    if (!is_solved) return false;
+    [[unroll]] for (int i = TERMS - 1; i >= 0; i--) {
+        [[unroll]] for (int k = i + 1; k < TERMS; k++) right_side[i] -= matrix[i][k] * right_side[k];
+        right_side[i] /= matrix[i][i];
+    }
     m.moved += vec2(right_side[0], right_side[1]);
     float zoom = right_side[2], turn = right_side[3];
     m.model += is_affine ? vec4(right_side[2], right_side[3], right_side[4], right_side[5])
@@ -155,96 +165,83 @@ bool improve(inout Model m, bool is_affine) {
     return true;
 }
 
-// Improves a model of a movement, first with zoom and rotation, then with four free parameters.
-// It starts from the warp of the area around this one instead if that is better. Returns the bits.
-float fit(inout Model best, bool has_parent, Model parent) {
-    Model own = best, m = best;
-    vec4 base = vec4(0.0);
-    if (has_parent) {
-        m = parent;
-        base = parent.model;
+Model best;
+float best_cost = 1e30, best_bits = 0.0, best_absolute;
+
+// Measures a model with the vector and the units that can be coded, and keeps it if it is the best.
+void consider(Model m, vec4 base, bool is_affine, bool is_wanted, bool is_last) {
+    vec4 units = clamp(round((m.model - base) * UNITS), -MAX_DELTA, MAX_DELTA);
+    if (!is_affine) units.zw = vec2(-units.y, units.x);
+    m.model = base + units / UNITS;
+    ivec2 mv = ivec2(round(m.moved.yx * 8.0 / float(mv_step))) * mv_step;
+    m.moved = vec2(mv.yx) / 8.0;
+    float sum = measure(m, is_wanted, is_last);
+    float bits = NEW_WARP_BITS + model_bits(units, is_affine) + vector_bits(near, mv);
+    float cost = sum + lambda_root * bits;
+    if (is_wanted && cost < best_cost) {
+        best = m;
+        best_cost = cost;
+        best_bits = bits;
+        best_absolute = sum;
+        best_totals = 1 - best_totals;
     }
-    float parent_cost = 1e30;
-    int probes = has_parent ? 2 : 0;
-    bool is_affine = false;
-    float best_cost = 1e30, least = 1e30, best_bits = 0.0;
-    int turn = 0;
-    while (true) {
-        vec4 units = clamp(round((m.model - base) * UNITS), -MAX_DELTA, MAX_DELTA);
-        if (!is_affine) units.zw = vec2(-units.y, units.x);
-        m.model = base + units / UNITS;
-        ivec2 mv = ivec2(round(m.moved.yx * 8.0 / float(mv_step))) * mv_step;
-        m.moved = vec2(mv.yx) / 8.0;
-        float bits = NEW_WARP_BITS + model_bits(units, is_affine) + vector_bits(near, mv);
-        float cost = measure(m) + lambda_root * bits;
-        if (cost < best_cost) {
-            best = m;
-            best_cost = cost;
-            best_bits = bits;
-        }
-        bool is_done = cost >= least && turn > 1 || turn == ROUNDS;
-        if (probes > 0) {
-            probes--;
-            bool is_own = probes == 0;
-            if (!is_own) parent_cost = cost;
-            if (!is_own || parent_cost < cost) {
-                // The sums are those of the other start.
-                m = is_own ? parent : own;
-                base = is_own ? parent.model : vec4(0.0);
-                continue;
-            }
-        }
-        least = min(least, cost);
-        if (!is_done) is_done = !improve(m, is_affine);
-        turn++;
-        if (is_done) {
-            if (is_affine) return best_bits;
-            is_affine = true;
-            m = best;
-            base = best.model;
-            least = 1e30;
-            turn = 0;
-        }
+}
+
+// Improves a movement, first with zoom and rotation, then with four free parameters. It starts from
+// the warp of the area around this one instead if that is better. The areas of a workgroup take
+// the same steps.
+void fit(Model own, bool is_wanted, bool has_parent, Model parent) {
+    best = own;
+    consider(own, vec4(0.0), false, is_wanted, false);
+    float own_cost = best_cost;
+    consider(parent, parent.model, false, has_parent, false);
+    vec4 base = best_cost < own_cost ? parent.model : vec4(0.0);
+    Model m = best;
+    bool is_improved = is_wanted && improve(m, false);
+    consider(m, base, false, is_improved, false);
+
+    // Without more changes, the best model has other bits now.
+    float bits = NEW_WARP_BITS + model_bits(vec4(0.0), true)
+        + vector_bits(near, ivec2(round(best.moved.yx * 8.0)));
+    if (best_absolute + lambda_root * bits < best_cost) {
+        best_cost = best_absolute + lambda_root * bits;
+        best_bits = bits;
     }
+    m = best;
+    is_improved = is_wanted && improve(m, true);
+    consider(m, best.model, true, is_improved, true);
 }
 
 void main() {
     max_sample = float((1 << BIT_DEPTH) - 1);
-    uint superblock = gl_WorkGroupID.y;
-    uint index = first + gl_WorkGroupID.x / 2, which = gl_WorkGroupID.x % 2;
+    uint superblock = 0, index = 0, which = 0;
+    bool has_item = next_item(superblock, index, which);
+    if (SLOTS == 1 && !has_item) return;
     uint packed = areas[index].x;
     at = 64 * ivec2(superblock % columns, superblock / columns)
         + ivec2(packed & 255, packed >> 8 & 255);
     size = ivec2(packed >> 16 & 255, packed >> 24);
-    reference = which == 0 ? best_references(superblock, index)[0] : -1;
-    if (reference >= 0) {
-        float error = found[found_at(superblock, index, reference)].error;
-        if (weights[0] * error < lambda * LEAST_BITS) reference = -1;
-    }
-    Warp result = Warp(reference, 0.0, vec2(0.0), vec4(0.0));
-    if (reference >= 0) {
-        starts_of(superblock, index, reference, near);
-        ivec2 mv = unpack_mv(found[found_at(superblock, index, reference)].mv);
-        Model best = Model(vec2(mv.yx) / 8.0, vec4(0.0));
-        Model parent = Model(vec2(0.0), vec4(0.0));
-        bool has_parent = false;
-        if (index > 0) {
-            uint around = areas[index].y, packed_around = areas[around].x;
-            for (uint i = 0; i < 2; i++) {
-                Warp warp = warps[(superblock * area_count + around) * 2 + i];
-                if (warp.reference != reference || warp.model == vec4(0.0)) continue;
-                vec2 middle = vec2(at % 64) + 0.5 * vec2(size)
-                    - vec2(packed_around & 255, packed_around >> 8 & 255)
-                    - 0.5 * vec2(packed_around >> 16 & 255, packed_around >> 24);
-                parent.moved = warp.moved
-                    + vec2(dot(warp.model.xy, middle), dot(warp.model.zw, middle));
-                parent.model = warp.model;
-                has_parent = true;
-            }
+    reference = has_item ? best_references(superblock, index)[0] : 0;
+    starts_of(superblock, index, reference, near);
+    ivec2 mv = unpack_mv(found[found_at(superblock, index, reference)].mv);
+    Model parent = Model(vec2(0.0), vec4(0.0));
+    bool has_parent = false;
+    if (index > 0) {
+        uint around = areas[index].y, packed_around = areas[around].x;
+        Warp warp = warps[(superblock * area_count + around) * 2];
+        if (warp.reference == reference && warp.model != vec4(0.0)) {
+            vec2 middle = vec2(at % 64) + 0.5 * vec2(size)
+                - vec2(packed_around & 255, packed_around >> 8 & 255)
+                - 0.5 * vec2(packed_around >> 16 & 255, packed_around >> 24);
+            parent.moved = warp.moved
+                + vec2(dot(warp.model.xy, middle), dot(warp.model.zw, middle));
+            parent.model = warp.model;
+            has_parent = true;
         }
-        result.bits = fit(best, has_parent, parent);
-        result.moved = best.moved;
-        result.model = best.model;
     }
-    if (gl_LocalInvocationIndex == 0) warps[(superblock * area_count + index) * 2 + which] = result;
+    fit(Model(vec2(mv.yx) / 8.0, vec4(0.0)), has_item, has_parent, parent);
+    if (has_item && lane() == 0) {
+        warps[(superblock * area_count + index) * 2 + which] =
+            Warp(reference, best_bits, best.moved, best.model);
+    }
 }
