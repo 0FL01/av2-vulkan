@@ -34,7 +34,8 @@ Ordered by current plan.
    waiting on earlier frames' motion do not hold GPU slots idle.
 
    Update 2 (2026-12-30): landed slice-0 motion pre-projection before GPU slot
-   acquisition (`bcef2e8`, dropping per-frame `device` wait to ~0.1 ms), plus
+   acquisition (`bcef2e8`, undone on 31 December: frames started later, which made 1080p
+   9 to 24% slower on the 7900 XT), plus
    CPU-prep optimizations in `predict.rs` (pre-allocated dependency vectors, 4×4
    `Writers::write` fast path, hoisted `row_start` in `Writers::find`, single-pass
    `Blocks::runs`, per-band piece grouping), `filters.rs` (deduplicated/clamped
