@@ -621,15 +621,19 @@ fn single_directional(
         }
         _ => {
             let (dx, dy) = (slope(180 - angle), slope(angle - 90));
-            Predicted::new(site, |i, j| {
-                let (i, j) = (i as isize, j as isize);
-                let idx = (j << 6) - (i + 1 + line) * dx;
-                if idx >> 6 >= -(1 + line) {
-                    interpolate(above, idx)
-                } else {
-                    interpolate(left, (i << 6) - (j + 1 + line) * dy)
+            let mut data = vec![0; site.w * site.h];
+            for (i, row) in data.chunks_exact_mut(site.w).enumerate() {
+                let i = i as isize;
+                let start = -(i + 1 + line) * dx;
+                // The first sample of the row whose line meets the edge above
+                let first = (-(1 + line) - (start >> 6)).clamp(0, w) as usize;
+                let (from_left, from_above) = row.split_at_mut(first);
+                for (j, out) in from_left.iter_mut().enumerate() {
+                    *out = interpolate(left, (i << 6) - (j as isize + 1 + line) * dy);
                 }
-            })
+                along(above, start + ((first as isize) << 6), from_above);
+            }
+            Predicted { w: site.w, data }
         }
     }
 }

@@ -6,7 +6,7 @@ use crate::recon::Quantizers;
 use crate::{Error, SUPERBLOCK};
 use av2_bitstream::{BlockSize, Partition};
 use av2_dsp::plane::Plane;
-use av2_gpu::{INTRA_MODES, PlanArea, PlanInput, PlanOutput, PlanPass};
+use av2_gpu::{INTRA_MODES, PlanArea, PlanInput, PlanOutput};
 use rayon::prelude::*;
 use std::sync::OnceLock;
 
@@ -88,13 +88,13 @@ fn intra_cost(costs: &[[f32; 2]; INTRA_MODES], lambda: f32) -> f32 {
 
 /// What a device finds out about each superblock of a key frame
 pub fn key_superblocks(
-    pass: &mut PlanPass,
+    run: impl FnOnce(&PlanInput) -> Result<PlanOutput, Error>,
     source: &[Plane; 3],
     bit_depth: u32,
     quant: &Quantizers,
 ) -> Result<Vec<Known>, Error> {
     let areas = Areas::get();
-    let output = pass.run(&PlanInput {
+    let output = run(&PlanInput {
         pictures: &[source],
         has_tip: false,
         bit_depth,
@@ -117,7 +117,7 @@ pub fn key_superblocks(
 
 /// What a device finds out about each superblock. `tip` is the interpolation of the frame.
 pub fn superblocks(
-    pass: &mut PlanPass,
+    run: impl FnOnce(&PlanInput) -> Result<PlanOutput, Error>,
     inter: &Inter,
     source: &[Plane; 3],
     bit_depth: u32,
@@ -147,7 +147,7 @@ pub fn superblocks(
         }
     }
     numbers.tip_bits = bits.tip();
-    let output = pass.run(&PlanInput {
+    let output = run(&PlanInput {
         pictures: &pictures,
         has_tip: tip.is_some(),
         bit_depth,

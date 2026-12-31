@@ -203,6 +203,10 @@ struct Passes {
     filter: FilterPass,
 }
 
+fn lock(device: &Mutex<Passes>) -> MutexGuard<'_, Passes> {
+    device.lock().unwrap_or_else(|error| error.into_inner())
+}
+
 /// A frame that is coded, but not in the decoder yet
 struct Coded {
     data: Vec<u8>,
@@ -215,7 +219,7 @@ struct Coded {
 pub struct Encoder {
     sequence: Arc<SequenceHeader>,
     settings: Settings,
-    device: Option<Mutex<Passes>>,
+    device: Option<Arc<Mutex<Passes>>>,
     /// How many pictures came since the last key frame, with it. 0 if the next one is a key frame.
     position: u32,
     /// The last pictures, which are not coded yet
@@ -306,11 +310,11 @@ impl Encoder {
 
     /// Plans how to code pictures on a device. This is much faster, but takes a few percent more data.
     pub fn use_device(&mut self, context: &Arc<Context>) -> Result<()> {
-        self.device = Some(Mutex::new(Passes {
+        self.device = Some(Arc::new(Mutex::new(Passes {
             motion: MotionPass::new(context)?,
             plan: PlanPass::new(context)?,
             filter: FilterPass::new(context)?,
-        }));
+        })));
         Ok(())
     }
 
@@ -352,39 +356,50 @@ impl Encoder {
         let mut group = std::mem::take(&mut self.waiting);
         let steps = if group.is_empty() { Vec::new() } else { coding_order(group.len()) };
         let Settings { q_index, key_interval, group: size } = self.settings;
-        let mut weights = Vec::new();
-        // The pictures that many others need, without noise
-        let mut clean: Vec<Option<[Plane; 3]>> = Vec::new();
-        if size > 1 && !group.is_empty() {
-            let first = key.as_ref().or(self.before.as_ref());
-            let first = first.ok_or(Error::Unsupported("a group without a key frame"))?;
-            let sources: Vec<&[Plane; 3]> = [first].into_iter().chain(&group).collect();
-            let pictures: Vec<&Plane> = sources.iter().map(|planes| &planes[0]).collect();
-            let header = FrameHeader::simple_key_frame(&self.sequence, q_index)?;
-            let step = recon::Quantizers::new(&header, q_index, recon::LAMBDA).step();
-            let bit_depth = self.sequence.bit_depth.into();
-            let mut device = self.device();
-            let mut motion = device.as_mut().map(|passes| &mut passes.motion);
-            weights =
-                importance::weights(&pictures, &steps, bit_depth, step, motion.as_deref_mut())?;
-            clean.resize_with(sources.len(), || None);
-            let levels = steps.iter().map(|step| (step.offset, step.level));
-            let first = key.is_some().then_some((0, 0));
-            for (picture, level) in levels.chain(first) {
-                if level < FILTERED_LEVELS {
-                    let range = if picture == 0 { KEY_FILTER_RANGE } else { FILTER_RANGE };
-                    let filtered = denoise::filter(
-                        &sources,
-                        picture,
-                        range,
-                        bit_depth,
-                        step,
-                        motion.as_deref_mut(),
-                    )?;
-                    clean[picture] = Some(filtered);
-                }
-            }
+        let before = self.before.take();
+        let first = key.as_ref().or(before.as_ref());
+        let sources: Vec<&[Plane; 3]> = first.into_iter().chain(&group).collect();
+        let has_filter = size > 1 && !group.is_empty();
+        if has_filter && first.is_none() {
+            return Err(Error::Unsupported("a group without a key frame"));
         }
+        let header = FrameHeader::simple_key_frame(&self.sequence, q_index)?;
+        let step = recon::Quantizers::new(&header, q_index, recon::LAMBDA).step();
+        let bit_depth = self.sequence.bit_depth.into();
+        let mut weights = Vec::new();
+        if has_filter {
+            let pictures: Vec<&Plane> = sources.iter().map(|planes| &planes[0]).collect();
+            let mut device = self.device();
+            let motion = device.as_mut().map(|passes| &mut passes.motion);
+            weights = importance::weights(&pictures, &steps, bit_depth, step, motion)?;
+        }
+        // A picture without noise
+        let device = self.device.clone();
+        let clean = |picture: usize| {
+            let range = if picture == 0 { KEY_FILTER_RANGE } else { FILTER_RANGE };
+            denoise::filter(
+                &sources,
+                picture,
+                range,
+                bit_depth,
+                step,
+                |reference, source, lambda| {
+                    let mut device = device.as_deref().map(lock);
+                    let pass = device.as_mut().map(|passes| &mut passes.motion);
+                    Search::new(reference, source, lambda, 1, pass)
+                },
+            )
+        };
+        let clean_key = if has_filter && key.is_some() { Some(clean(0)?) } else { None };
+        let clean_later = || -> Result<Vec<Option<[Plane; 3]>>> {
+            // Those that many others need
+            let needs_it = |step: &&Step| has_filter && step.level < FILTERED_LEVELS;
+            let mut cleaned = vec![None; sources.len()];
+            for step in steps.iter().filter(needs_it) {
+                cleaned[step.offset] = Some(clean(step.offset)?);
+            }
+            Ok(cleaned)
+        };
         let task = |picture: usize, source, order_hint, is_reference, other: i32| {
             let boost =
                 weights.get(picture).map_or(other, |weight| (weight * WEIGHT_BOOST).round() as i32);
@@ -392,18 +407,22 @@ impl Encoder {
             Task { source, q_index, order_hint, is_reference }
         };
         let mut encoded = Vec::new();
-        if let Some(key) = &key {
+        // The key frame does not keep all processors busy.
+        let cleaned = std::thread::scope(|scope| {
+            let Some(key) = &key else { return clean_later() };
+            let later = scope.spawn(clean_later);
             let is_copied = size == 1 && key_interval != 1;
             let boost = if is_copied { KEY_FRAME_BOOST } else { 0 };
-            let key = clean.first().and_then(|clean| clean.as_ref()).unwrap_or(key);
+            let key = clean_key.as_ref().unwrap_or(key);
             encoded.extend(self.encode_frames(&[task(0, key, 0, true, boost)])?);
-        }
+            later.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })?;
         let first = self.next_shown;
         let tasks: Vec<Task> = steps
             .iter()
             .map(|&Step { offset, is_reference, .. }| {
                 let order_hint = first + offset as i32 - 1;
-                let source = clean.get(offset).and_then(|clean| clean.as_ref());
+                let source = cleaned.get(offset).and_then(|clean| clean.as_ref());
                 let source = source.unwrap_or(&group[offset - 1]);
                 task(offset, source, order_hint, is_reference, 0)
             })
@@ -412,7 +431,7 @@ impl Encoder {
         for tasks in tasks.chunk_by(|before, _| !before.is_reference) {
             encoded.extend(self.encode_frames(tasks)?);
         }
-        self.before = group.pop().or(key).or(self.before.take());
+        self.before = group.pop().or(key).or(before);
         Ok(encoded)
     }
 
@@ -503,7 +522,7 @@ impl Encoder {
     }
 
     fn device(&self) -> Option<MutexGuard<'_, Passes>> {
-        self.device.as_ref().map(|device| device.lock().unwrap_or_else(|e| e.into_inner()))
+        self.device.as_deref().map(lock)
     }
 
     /// Codes frames at the same time. All but the last are no references.
@@ -598,18 +617,21 @@ impl Encoder {
             inter.tip = Some(Search::new(&tip_reference, &source[0], lambda, inter.step, pass)?);
         }
         let analysis = analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref());
-        let known = match (self.device(), &inter) {
-            (Some(mut device), Some(inter)) => Some(plan::superblocks(
-                &mut device.plan,
+        let known = match (self.device.as_deref(), &inter) {
+            (Some(device), Some(inter)) => Some(plan::superblocks(
+                |input| Ok(lock(device).plan.run(input)?),
                 inter,
                 source,
                 bit_depth,
                 &quant,
                 tip_planes.as_ref(),
             )?),
-            (Some(mut device), None) => {
-                Some(plan::key_superblocks(&mut device.plan, source, bit_depth, &quant)?)
-            }
+            (Some(device), None) => Some(plan::key_superblocks(
+                |input| Ok(lock(device).plan.run(input)?),
+                source,
+                bit_depth,
+                &quant,
+            )?),
             _ => None,
         };
         let (trees, planes) = analysis.frame(known);

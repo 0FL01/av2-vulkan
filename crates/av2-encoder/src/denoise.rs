@@ -5,7 +5,6 @@ use crate::motion::{Mv, Reference, Search};
 use av2_bitstream::UNSCALED;
 use av2_dsp::inter::{self, Bounds, Position, Precision};
 use av2_dsp::plane::Plane;
-use av2_gpu::MotionPass;
 use rayon::prelude::*;
 
 const BLOCK: usize = 16;
@@ -28,7 +27,7 @@ pub fn filter(
     range: usize,
     bit_depth: u32,
     step: f32,
-    mut pass: Option<&mut MotionPass>,
+    search: impl for<'a> Fn(&'a Reference, &'a Plane, f32) -> Result<Search<'a>, Error>,
 ) -> Result<[Plane; 3], Error> {
     let source = pictures[index];
     let columns = source[0].width / BLOCK;
@@ -38,8 +37,8 @@ pub fn filter(
     others.sort_by_key(|other| other.abs_diff(index));
     let reference = |&other: &usize| Reference::new(&pictures[other][0], bit_depth);
     let references: Vec<Reference> = others.par_iter().map(reference).collect();
-    let search = |reference| Search::new(reference, &source[0], 0.3 * step, 1, pass.as_deref_mut());
-    let searches: Vec<Search> = references.iter().map(search).collect::<Result<_, Error>>()?;
+    let searches = references.iter().map(|reference| search(reference, &source[0], 0.3 * step));
+    let searches: Vec<Search> = searches.collect::<Result<_, Error>>()?;
 
     // What each picture has for this one, and how much it differs
     let moved = |(&other, search): (&usize, &Search)| {

@@ -10,7 +10,7 @@ use av2_bitstream::{
     WarpChoice, WarpParams, interp_filter, likely_y_modes, tip_part,
 };
 use av2_decoder::warp_limits;
-use av2_dsp::cfl::{self, Alpha};
+use av2_dsp::cfl::{self, Alpha, MultiSource};
 use av2_dsp::inter::{self, Bounds, Position, Precision, Warp};
 use av2_dsp::intra::{self, Directional, Prediction, Site, mode};
 use av2_dsp::plane::Plane;
@@ -173,15 +173,19 @@ pub fn prediction(
     })
 }
 
-/// Predicts one of the two chroma planes from the luma plane.
-pub fn predict_from_luma(luma: &Plane, chroma: &mut Plane, plane: usize, site: &Site, choice: Cfl) {
-    let context = cfl::Context {
+fn luma_context(luma: &Plane, site: &Site) -> cfl::Context {
+    cfl::Context {
         ss: (1, 1),
         filter: 0,
         superblock_top: site.y * 2 / SUPERBLOCK * SUPERBLOCK,
         tile_right: luma.width,
         tile_bottom: luma.height,
-    };
+    }
+}
+
+/// Predicts one of the two chroma planes from the luma plane.
+pub fn predict_from_luma(luma: &Plane, chroma: &mut Plane, plane: usize, site: &Site, choice: Cfl) {
+    let context = luma_context(luma, site);
     let alpha = match choice {
         Cfl::Multi(direction) => {
             return cfl::predict_multi(luma, chroma, site, &context, direction);
@@ -221,7 +225,10 @@ pub fn best_from_luma(
     let [luma, chroma @ ..] = planes;
     let [u, v] = [0, 1].map(|i| luma_factor(&source[i + 1], luma, &mut chroma[i], i + 1, site));
     let mut choices = vec![(Cfl::Derived, 1.5)];
+    let mut multi = None;
     if (size.width(), size.height()) != (8, 8) {
+        let context = luma_context(luma, site);
+        multi = Some([0, 1].map(|i| MultiSource::new(luma, &chroma[i], site, &context)));
         choices.extend((0..3).map(|direction| (Cfl::Multi(direction), 2.5)));
     }
     if (u, v) != (0, 0) {
@@ -232,7 +239,10 @@ pub fn best_from_luma(
     let cost = |(choice, bits): (Cfl, f32)| {
         let mut cost = quant.lambda * bits;
         for (i, chroma) in chroma.iter_mut().enumerate() {
-            predict_from_luma(luma, chroma, i + 1, site, choice);
+            match (choice, &multi) {
+                (Cfl::Multi(direction), Some(multi)) => multi[i].predict(chroma, site, direction),
+                _ => predict_from_luma(luma, chroma, i + 1, site, choice),
+            }
             cost += quant.code(i + 1, tx, &residual(&source[i + 1], chroma, site)).0;
         }
         (cost, choice)

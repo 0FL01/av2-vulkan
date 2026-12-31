@@ -238,16 +238,35 @@ impl Reference {
 
 /// The MHCCP process with cfl_mh_dir equal to `dir`.
 pub fn predict_multi(luma: &Plane, chroma: &mut Plane, site: &Site, context: &Context, dir: u8) {
-    let reference = Reference::new(luma, chroma, site, context);
-    let params = derive_params(&reference, dir, site.bit_depth);
-    let max = (1 << site.bit_depth) - 1;
-    for i in 0..site.h {
-        for j in 0..site.w {
-            let terms =
-                reference.terms(reference.above + i, reference.left + j, dir, site.bit_depth);
-            let sum: i64 =
-                params.iter().zip(terms).map(|(&p, v)| mul_fixed(p, v, MHCCP_BITS)).sum();
-            chroma.data[(site.y + i) * chroma.stride + site.x + j] = sum.clamp(0, max) as u16;
+    MultiSource::new(luma, chroma, site, context).predict(chroma, site, dir);
+}
+
+/// What the MHCCP process reads. It is the same for all directions.
+pub struct MultiSource(Reference);
+
+impl MultiSource {
+    /// Only the surroundings of the block are read from `chroma`.
+    pub fn new(luma: &Plane, chroma: &Plane, site: &Site, context: &Context) -> Self {
+        Self(Reference::new(luma, chroma, site, context))
+    }
+
+    /// Predicts the block with cfl_mh_dir equal to `dir`.
+    pub fn predict(&self, chroma: &mut Plane, site: &Site, dir: u8) {
+        let reference = &self.0;
+        let bit_depth = site.bit_depth;
+        let params = derive_params(reference, dir, bit_depth);
+        let max = (1 << bit_depth) - 1;
+        let constant = mul_fixed(params[2], 1 << (bit_depth - 1), MHCCP_BITS);
+        for i in 0..site.h {
+            let start = (site.y + i) * chroma.stride + site.x;
+            for (j, out) in chroma.data[start..][..site.w].iter_mut().enumerate() {
+                let at = (reference.above + i, reference.left + j);
+                let [first, square, _] = reference.terms(at.0, at.1, dir, bit_depth);
+                let sum = mul_fixed(params[0], first, MHCCP_BITS)
+                    + mul_fixed(params[1], square, MHCCP_BITS)
+                    + constant;
+                *out = sum.clamp(0, max) as u16;
+            }
         }
     }
 }
