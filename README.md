@@ -215,6 +215,26 @@ the first divergence (per-stage plane dumps plus a symbol trace). Please file an
 issue with the stream and the two hashes. There are no official AV2 conformance
 streams yet; the synthetic test streams live in `crates/av2-decoder/tests/data`.
 
+## Credits
+
+This project builds on the work of others. Thank you to:
+
+- the [Alliance for Open Media](https://aomedia.org/) for AV2 itself: the
+  [AV2 specification](https://av2.aomedia.org/) ([source](https://github.com/AOMediaCodec/av2-spec)),
+  which this codec is written from, and the reference software
+  [AVM](https://github.com/AOMediaCodec/avm), which it is tested against. Every "bit-exact" here
+  means the same samples as AVM v1.0.0, and the encoder is measured against `avmenc`.
+- [dav2d](https://code.videolan.org/videolan/dav2d) by VideoLAN and its contributors, the fast AV2
+  decoder for CPUs. It is the mark for the decoder's speed.
+- [dav1d](https://code.videolan.org/videolan/dav1d), the model for the C API of the decoder.
+- [VLC](https://www.videolan.org/vlc/) ([source](https://code.videolan.org/videolan/vlc)) and
+  [FFmpeg](https://ffmpeg.org/) ([source](https://git.ffmpeg.org/ffmpeg.git)). The modules in
+  `contrib` plug into them and are modeled on their dav1d wrappers.
+- the Blender Foundation for the film [Tears of Steel](https://mango.blender.org/) (CC BY 3.0), the
+  source of the film clips in the benchmarks.
+
+These projects do not endorse this one.
+
 ## License
 
 BSD 2-Clause, see `LICENSE`, except for the third-party material below and the modules for
