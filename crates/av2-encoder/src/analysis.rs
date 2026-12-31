@@ -250,7 +250,7 @@ pub fn residual(source: &Plane, plane: &Plane, site: &Site) -> Vec<f32> {
 }
 
 /// The ways to divide a block, and about how many bits each takes
-const PARTITIONS: [(Partition, f32); 8] = [
+pub const PARTITIONS: [(Partition, f32); 8] = [
     (Partition::Horz, 2.0),
     (Partition::Vert, 2.0),
     (Partition::Horz3, 3.0),
@@ -262,7 +262,7 @@ const PARTITIONS: [(Partition, f32); 8] = [
 ];
 
 /// The parts of a block with their positions in it, if none is too small
-fn parts(size: BlockSize, partition: Partition) -> Option<Vec<((usize, usize), BlockSize)>> {
+pub fn parts(size: BlockSize, partition: Partition) -> Option<Vec<((usize, usize), BlockSize)>> {
     let (w, h) = (size.width(), size.height());
     if (w / h).max(h / w) == 8 {
         return None;
@@ -288,7 +288,7 @@ struct Block {
 
 /// What a prediction from other frames leads to
 #[derive(Clone, Copy)]
-struct Trial {
+pub struct Trial {
     /// Without the bits for the vectors
     cost: f32,
     /// Whether there are no coefficients
@@ -297,17 +297,17 @@ struct Trial {
     satd: f32,
 }
 
-type Area = ((usize, usize), BlockSize);
+pub type Area = ((usize, usize), BlockSize);
 
 /// The best tree of an area, with its cost and decoded samples
-type Best = (f32, Tree, [Vec<u16>; 3]);
+pub type Best = (f32, Tree, [Vec<u16>; 3]);
 
 /// An area, a reference, and the candidates for the warp and the vector
-type FitKey = (Area, usize, Vec<(Mv, WarpParams)>, Vec<[Mv; 2]>);
+pub type FitKey = (Area, usize, Vec<(Mv, WarpParams)>, Vec<[Mv; 2]>);
 
 /// A fast hash for the maps of [`Known`]
 #[derive(Default)]
-struct Mixer(u64);
+pub struct Mixer(u64);
 
 impl Hasher for Mixer {
     fn write(&mut self, bytes: &[u8]) {
@@ -339,20 +339,22 @@ impl Hasher for Mixer {
     }
 }
 
-type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Mixer>>;
+pub type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Mixer>>;
 
 /// What is known about the areas of a superblock, which are reached in many ways
 #[derive(Default)]
-struct Known {
+pub struct Known {
     /// The best trees, with the blocks of the superblock before them, their cost and samples
     trees: HashMap<(Area, Vec<Option<Cell>>), Best>,
     /// How areas were divided when they were reached first
-    plans: HashMap<Area, (Partition, f32)>,
+    pub plans: HashMap<Area, (Partition, f32)>,
+    /// The ways to divide areas that are worth a trial, if not all are
+    pub allowed: HashMap<Area, Vec<Partition>>,
     /// The best vector for each reference, with its cost
-    searches: HashMap<Area, Vec<(f32, Mv)>>,
-    pairs: HashMap<(Area, [i8; 2]), Vectors>,
+    pub searches: HashMap<Area, Vec<(f32, Mv)>>,
+    pub pairs: HashMap<(Area, [i8; 2]), Vectors>,
     /// The best vector in the interpolation
-    tips: HashMap<Area, Mv>,
+    pub tips: HashMap<Area, Mv>,
     trials: HashMap<(Area, Vectors), Trial>,
     /// The warps that were fitted for a reference, by what they started from
     fits: HashMap<FitKey, Vec<Fitted>>,
@@ -360,7 +362,7 @@ struct Known {
 
 /// The block that covers an 8x8 area
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Cell {
+pub struct Cell {
     area: Area,
     choice: Choice,
     /// Which cells of the superblock came before it: a bit for each. Intra prediction depends on
@@ -531,15 +533,15 @@ impl Inter<'_> {
         result
     }
 
-    /// The interpolation of a luma plane with the size of `like`
-    pub fn interpolated(&self, like: &Plane, bit_depth: u32) -> Plane {
+    /// The interpolation of a plane with the size of `like`
+    pub fn interpolated(&self, index: usize, like: &Plane, bit_depth: u32) -> Plane {
         let mut plane = Plane::new(like.width, like.height);
-        for y in (0..like.height).step_by(SUPERBLOCK) {
-            for x in (0..like.width).step_by(SUPERBLOCK) {
-                let area = ((x, y), (SUPERBLOCK, SUPERBLOCK));
-                let samples = self.interpolation(0, bit_depth, area, [0; 2]);
-                for (row, samples) in samples.chunks(SUPERBLOCK).enumerate() {
-                    plane.block_mut(x, y + row)[..SUPERBLOCK].copy_from_slice(samples);
+        let size = SUPERBLOCK >> usize::from(index > 0);
+        for y in (0..like.height).step_by(size) {
+            for x in (0..like.width).step_by(size) {
+                let samples = self.interpolation(index, bit_depth, ((x, y), (size, size)), [0; 2]);
+                for (row, samples) in samples.chunks(size).enumerate() {
+                    plane.block_mut(x, y + row)[..size].copy_from_slice(samples);
                 }
             }
         }
@@ -740,7 +742,8 @@ impl<'a> Analysis<'a> {
 
     /// Finds the best way to code all superblocks. Those on a diagonal do not need each other, so
     /// they are done at the same time. Also returns the decoded samples without filters.
-    pub fn frame(&self) -> (Vec<Tree>, [Plane; 3]) {
+    /// `known` is what is known about each superblock before, if anything is.
+    pub fn frame(&self, known: Option<Vec<Known>>) -> (Vec<Tree>, [Plane; 3]) {
         let (columns, rows) =
             (self.source[0].width / SUPERBLOCK, self.source[0].height / SUPERBLOCK);
         let mut state = State {
@@ -749,19 +752,22 @@ impl<'a> Analysis<'a> {
             candidates: self.inter.map(|inter| inter.candidates.clone()),
         };
         let mut trees = vec![None; rows * columns];
+        let mut known = known.unwrap_or_default();
+        known.resize_with(rows * columns, Known::default);
         // A superblock needs the one above and to the right.
         for diagonal in 0..columns + 2 * (rows - 1) {
             let on_diagonal = (0..rows).filter_map(|row| {
                 let column = diagonal.checked_sub(2 * row).filter(|column| *column < columns)?;
-                Some((column * SUPERBLOCK, row * SUPERBLOCK))
+                let known = std::mem::take(&mut known[row * columns + column]);
+                Some(((column * SUPERBLOCK, row * SUPERBLOCK), known))
             });
             let on_diagonal: Vec<_> = on_diagonal.collect();
             let done: Vec<_> = on_diagonal
                 .into_par_iter()
-                .map(|at| {
+                .map(|(at, mut known)| {
                     let mut state = state.clone();
                     state.start_superblock(at);
-                    let tree = self.superblock(&mut state, at);
+                    let tree = self.superblock(&mut state, &mut known, at);
                     (at, tree, copy(&state.planes, at, BlockSize::B64X64))
                 })
                 .collect();
@@ -778,12 +784,11 @@ impl<'a> Analysis<'a> {
         (trees.into_iter().flatten().collect(), state.planes)
     }
 
-    fn superblock(&self, state: &mut State, at: (usize, usize)) -> Tree {
+    fn superblock(&self, state: &mut State, known: &mut Known, at: (usize, usize)) -> Tree {
         let starts: Vec<_> = self.inter.map_or(Vec::new(), |inter| {
             inter.sources.iter().map(|source| source.search.starts(at).to_vec()).collect()
         });
-        let mut known = Known::default();
-        self.tree(state, &mut known, at, BlockSize::B64X64, &starts).1
+        self.tree(state, known, at, BlockSize::B64X64, &starts).1
     }
 
     /// [`Self::search`], unless the result is known.
@@ -874,7 +879,11 @@ impl<'a> Analysis<'a> {
                 Tree::Parts { partition: other, .. } => other.is_vert() == partition.is_vert(),
                 Tree::Block { .. } => false,
             };
-            if !is_half && !helps(&best.1) {
+            let is_worth_it = match known.allowed.get(&((x, y), size)) {
+                Some(allowed) => allowed.contains(&partition),
+                None => is_half || helps(&best.1),
+            };
+            if !is_worth_it {
                 continue;
             }
             let Some(divided) = parts(size, partition) else { continue };

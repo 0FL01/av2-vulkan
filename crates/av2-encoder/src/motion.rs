@@ -641,4 +641,18 @@ mod tests {
         let starts = search.starts((64, 64));
         assert_eq!(search.block((64, 64), (32, 32), &starts).1, [-24 * 8, 40 * 8]);
     }
+
+    #[test]
+    fn the_device_finds_the_same_vectors() {
+        let context = av2_gpu::Context::new().expect("this test needs a Vulkan device");
+        let mut pass = MotionPass::new(&context).unwrap();
+        let [source, mut flat] = [(); 2].map(|_| noise(192, 128));
+        flat.data.fill(90);
+        for other in [&source, &flat] {
+            let reference = Reference::new(other, 8);
+            let expected: Vec<Mv> =
+                (0..6).map(|i| near(&reference, &source, (i % 3 * 64, i / 3 * 64))).collect();
+            assert_eq!(near_on_device(&mut pass, &reference, &source).unwrap(), expected);
+        }
+    }
 }

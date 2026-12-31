@@ -1,0 +1,169 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// What it costs about to code each area of each superblock with each kind of prediction: the
+// squared errors that quantization leaves and the bits. A workgroup looks at one area and kind.
+#include "plan.glsl"
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint KINDS = 4;
+layout(constant_id = 1) const uint BIT_DEPTH = 8;
+
+const uint BEST = 0, SECOND = 1, TIP = 2, PAIR = 3;
+
+shared float values[1024];
+shared float rows[1024];
+shared vec4 sums[64];
+shared float energy[64];
+
+// The prediction: one or two references with vectors
+int references[2] = {-1, -1};
+ivec2 mvs[2];
+
+int dct_at(int log2_size) { return (1 << 2 * log2_size) / 3 - 5; }
+
+// The cost of a plane of the area
+float plane_cost(uint plane, ivec2 at, ivec2 size) {
+    uint id = gl_LocalInvocationIndex;
+    ivec2 coded = min(size, ivec2(32)), averaged = size / coded;
+    ivec2 cell_size = min(size, ivec2(8)), cells = size / cell_size;
+    float scale = 1.0 / sqrt(float(averaged.x * averaged.y));
+    PlaneLayout source = layouts[plane];
+    int ss = plane > 0 ? 1 : 0;
+    float own = 0.0;
+    // Filters depend on the size of the block.
+    int filter_set = size.x <= 4 ? 1 : 0;
+    for (uint i = id; i < cells.x * cells.y; i += 64) {
+        ivec2 offset = cell_size * ivec2(i % cells.x, i / cells.x);
+        int first_list[64];
+        for (int list = 0; list < 2 && references[list] >= 0; list++) {
+            if (list == 1) first_list = cell;
+            ivec2 position = (at + offset) * 16 + (mvs[list].yx * 2 >> ss);
+            predict_cell(layouts[3 * (references[list] + 1) + plane], position, cell_size, filter_set);
+        }
+        float sum[64];
+        for (int j = 0; j < 64; j++) sum[j] = 0.0;
+        for (int y = 0; y < cell_size.y; y++) {
+            for (int x = 0; x < cell_size.x; x++) {
+                float predicted = cell[8 * y + x];
+                if (references[1] >= 0) predicted = 0.5 * (predicted + first_list[8 * y + x]);
+                float value = sample_at(source, at.x + offset.x + x, at.y + offset.y + y) - predicted;
+                own += value * value;
+                sum[y / averaged.y * 8 + x / averaged.x] += value * scale;
+            }
+        }
+        for (int y = 0; y < cell_size.y / averaged.y; y++) {
+            for (int x = 0; x < cell_size.x / averaged.x; x++) {
+                ivec2 to = offset / averaged + ivec2(x, y);
+                values[to.y * coded.x + to.x] = sum[8 * y + x];
+            }
+        }
+    }
+    energy[id] = own;
+    barrier();
+    ivec2 logs = findMSB(coded);
+    int count = coded.x * coded.y;
+    int table = dct_at(logs.x);
+    for (int i = int(id); i < count; i += 64) {
+        int u = i & coded.x - 1, y = i - u;
+        float sum = 0.0;
+        for (int x = 0; x < coded.x; x++) sum += values[y + x] * dct[table + (u << logs.x) + x];
+        rows[i] = sum;
+    }
+    barrier();
+    table = dct_at(logs.y);
+    ivec2 full = findMSB(size) - 2;
+    int step_at = ((full.x * 5 + full.y) * 3 + int(plane)) * 2;
+    float threshold = plane == 0 ? 0.7 : 0.6;
+    // Levels, their logarithms, errors less energy, and the last diagonal
+    vec4 sum = vec4(0.0);
+    for (int i = int(id); i < count; i += 64) {
+        int x = i & coded.x - 1, v = i >> logs.x;
+        float coef = 0.0;
+        for (int y = 0; y < coded.y; y++) coef += rows[(y << logs.x) + x] * dct[table + (v << logs.y) + y];
+        float quantizer = steps[step_at + (i > 0 ? 1 : 0)];
+        float scaled = abs(coef) / quantizer;
+        if (scaled < threshold) continue;
+        float level = max(ceil(scaled - threshold), 1.0);
+        float error = (scaled - level) * quantizer;
+        sum.xyz += vec3(1.0, log2(level), error * error - coef * coef);
+        sum.w = max(sum.w, float(x + v));
+    }
+    sums[id] = sum;
+    barrier();
+    float total = 0.0;
+    sum = vec4(0.0);
+    for (int i = 0; i < 64; i++) {
+        total += energy[i];
+        sum.xyz += sums[i].xyz;
+        sum.w = max(sum.w, sums[i].w);
+    }
+    barrier();
+    float empty = weights[plane] * total + 0.5 * lambda;
+    if (sum.x == 0.0) return empty;
+    vec4 factors = plane == 0 ? vec4(3.3, 1.23, 2.42, 1.8) : vec4(2.9, 2.0, 2.1, 0.0);
+    float bits = dot(factors, vec4(sum.xy, log2(sum.w + 1.0), 1.0));
+    return min(empty, weights[plane] * (total + sum.z) + lambda * bits);
+}
+
+// Chooses the prediction. Returns the bits for it, or a negative number if there is none.
+float choose(uint superblock, uint index, uint kind) {
+    ivec2 near[3];
+    if (kind == TIP) {
+        if (has_tip == 0) return -1.0;
+        references[0] = reference_count - 1;
+        mvs[0] = unpack_mv(found[found_at(superblock, index, references[0])].mv);
+        return tip_bits + 2.0 + min(difference_bits(mvs[0]), 4.0);
+    }
+    if (kind == PAIR) {
+        Pair pair = pairs[superblock * area_count + index];
+        if (pair.references < 0) return -1.0;
+        references[0] = pair.references & 15;
+        references[1] = pair.references >> 4;
+        float bits = pair_bits[references[0] * 8 + references[1]];
+        for (int i = 0; i < 2; i++) {
+            mvs[i] = unpack_mv(pair.mvs[i]);
+            starts_of(superblock, index, references[i], near);
+            bits += vector_bits(near, mvs[i]);
+        }
+        return bits;
+    }
+    int order[2] = {-1, -1};
+    float least[2] = {1e30, 1e30};
+    for (int i = 0; i < reference_count - has_tip; i++) {
+        float cost = found[found_at(superblock, index, i)].cost + lambda_root * single_bits[i];
+        if (cost < least[0]) {
+            order[1] = order[0];
+            least[1] = least[0];
+            order[0] = i;
+            least[0] = cost;
+        } else if (cost < least[1]) {
+            order[1] = i;
+            least[1] = cost;
+        }
+    }
+    int reference = order[kind == BEST ? 0 : 1];
+    if (reference < 0) return -1.0;
+    references[0] = reference;
+    mvs[0] = unpack_mv(found[found_at(superblock, index, reference)].mv);
+    starts_of(superblock, index, reference, near);
+    return single_bits[reference] + vector_bits(near, mvs[0]);
+}
+
+void main() {
+    max_sample = (1 << BIT_DEPTH) - 1;
+    uint superblock = gl_WorkGroupID.y;
+    uint index = first + gl_WorkGroupID.x / KINDS, kind = gl_WorkGroupID.x % KINDS;
+    uint packed = areas[index].x;
+    ivec2 at = 64 * ivec2(superblock % columns, superblock / columns)
+        + ivec2(packed & 255, packed >> 8 & 255);
+    ivec2 size = ivec2(packed >> 16 & 255, packed >> 24);
+    float bits = choose(superblock, index, kind);
+    float cost = 1e30;
+    if (bits >= 0.0) {
+        cost = lambda * bits + plane_cost(0, at, size);
+        for (uint plane = 1; plane < 3; plane++) cost += plane_cost(plane, at / 2, size / 2);
+    }
+    if (gl_LocalInvocationIndex == 0) {
+        costs[(superblock * area_count + index) * KINDS + kind] = cost;
+    }
+}

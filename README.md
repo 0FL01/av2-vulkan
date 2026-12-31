@@ -100,7 +100,7 @@ Verify the output decodes identically everywhere:
     cargo run --release --bin av2dec -- out.obu out.yuv
     avmdec --rawvideo -o out-avm.yuv out.obu   # AVM v1.0.0, see docs/encoder.md
 
-`AV2_ENC_GPU=1` searches motion vectors on the GPU. How it works and how good it is:
+`AV2_ENC_GPU=1` plans the blocks of a picture on the GPU, for about 3% more data. How it works and how good it is:
 docs/encoder.md.
 
 ## Library API and player

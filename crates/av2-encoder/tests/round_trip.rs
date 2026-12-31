@@ -160,21 +160,30 @@ fn more_frames_than_order_hints() {
 }
 
 #[test]
-fn the_device_finds_the_same_vectors() {
+fn plans_of_the_device_are_nearly_as_good() {
     let context = av2_gpu::Context::new().expect("this test needs a Vulkan device");
-    let size = (200, 136);
-    let large = picture(240, 156, 8);
-    let settings = Settings { q_index: 120, key_interval: 0, ..Default::default() };
-    let mut encoders = [0, 1].map(|_| Encoder::new(size, 8, settings).unwrap());
-    encoders[1].use_device(&context).unwrap();
-    for i in 0..4 {
-        // The last one is flat, so that all vectors are as good.
-        let mut picture = moved(&large, size, i);
-        if i == 3 {
-            picture.planes[0].data.fill(90);
+    let size = (136, 72);
+    for bit_depth in [8, 10] {
+        let large = picture(176, 92, bit_depth);
+        let settings = Settings { q_index: 120, key_interval: 0, ..Default::default() };
+        let mut encoders = [0, 1].map(|_| Encoder::new(size, bit_depth, settings).unwrap());
+        encoders[1].use_device(&context).unwrap();
+        let mut decoder = Decoder::default();
+        for i in 0..3 {
+            let mut picture = moved(&large, size, i);
+            if i == 2 {
+                picture.planes[0].data.fill(90);
+            }
+            let [a, b] = encoders.each_mut().map(|encoder| encoder.encode(&picture).unwrap());
+            assert!(b.data.len() * 10 < a.data.len() * 11 + 200, "picture {i}");
+            let shown =
+                ObuIter::new(&b.data).flat_map(|obu| decoder.decode(&obu.unwrap()).unwrap());
+            let shown: Vec<_> = shown.collect();
+            assert_eq!(shown.len(), 1);
+            for (decoded, own) in shown[0].planes.iter().zip(&b.picture.planes) {
+                assert!(decoded.data == own.data, "picture {i}");
+            }
         }
-        let [a, b] = encoders.each_mut().map(|encoder| encoder.encode(&picture).unwrap().data);
-        assert!(a == b, "picture {i}");
     }
     assert_eq!(context.validation_errors(), 0);
 }

@@ -99,7 +99,7 @@ mod imp {
             };
             match settings.use_gpu {
                 0 => {}
-                // The stream is the same without a device.
+                // Without a device, it only takes longer.
                 1 => drop(use_device(&mut encoder)),
                 2 => use_device(&mut encoder)?,
                 _ => return Err("invalid use_gpu setting".into()),

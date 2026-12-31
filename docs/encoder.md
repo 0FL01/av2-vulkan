@@ -28,7 +28,7 @@ still run on the CPU.
 1. `motion.rs` interpolates each reference between its samples, and finds two
    vectors for each superblock: the best of a dense search within 16 samples, and that of a
    wider search in pictures with a quarter of the width and height. With `AV2_ENC_GPU=1` the
-   dense search runs on the GPU (`MotionPass`); the stream is the same. The interpolation of the
+   dense search runs on the GPU (`MotionPass`). The interpolation of the
    whole frame (TIP) is searched like another reference. Vectors have 1/8 sample up to a
    quantizer index of 130, and 1/4 sample above it.
    `warp.rs` fits warps to blocks: from the gradients of the prediction and what is left of the
@@ -42,6 +42,14 @@ still run on the CPU.
    neighbors and the candidate vectors that the decoder will have, so a superblock needs those to
    the left, above, and above to the right: those on a diagonal are done at the same time. With
    source samples instead, which would need no order, key frames took about 25% more data.
+   With a GPU, `plan.rs` first lets it look at all blocks that a frame can have at once
+   (`PlanPass` in `crates/av2-gpu`): each of the 434 areas that a superblock can be divided into
+   gets the best vector in each reference and in the interpolation, the best pair of vectors, and an
+   estimate of what each of these costs, from the number and size of the coefficients. The estimate is
+   within 5% of the exact cost. No area waits for its neighbors, only parts for the vector of the
+   whole. The CPU then adds up the best way to divide each area, and the analysis only tries the ways
+   within 5% of the best. This leaves it about a seventh of the work, for 3% more data. Trying only the
+   best way leaves a thirtieth, for about 5% more data.
 3. `recon.rs` transforms and quantizes. Each level is the one with the least cost, by a table of
    bits that was measured with streams of this encoder. The squared errors of chroma count more,
    because its quantizer is finer.
@@ -95,7 +103,7 @@ luma to about 34 dB on key frames of the same film.
 - warps that are fitted to neighbors or continue them, and compound types other than averages
 - no gain in the comparison with AVM: brightness of blocks from their neighbors (BAWP), and data
   driven transforms (DDT)
-- the analysis and the reconstruction on the GPU. The analysis needs an order of superblocks now.
+- on the GPU: warps in the plan, intra blocks, the filters, and the reconstruction
 - speed: the analysis of a 320x192 picture takes about a second of CPU time
 
 ## Tests

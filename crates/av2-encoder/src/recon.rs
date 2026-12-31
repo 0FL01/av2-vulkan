@@ -5,6 +5,7 @@ use av2_dsp::intra::mode;
 use av2_dsp::plane::Plane;
 use av2_dsp::secondary::{self, Secondary};
 use av2_dsp::transform::{Tx1d, TxKind, TxSize, inverse_add};
+use av2_gpu::PlanNumbers;
 
 /// The quantizers of a frame.
 pub struct Quantizers {
@@ -62,6 +63,26 @@ impl Quantizers {
     /// The distance between levels of the AC coefficients of luma
     pub fn step(&self) -> f32 {
         self.steps[0][1] as f32 / STEP_SCALE
+    }
+
+    /// What the device needs to estimate costs. The references are missing.
+    pub fn numbers(&self) -> PlanNumbers {
+        let steps = std::array::from_fn(|w| {
+            std::array::from_fn(|h| {
+                let size = TxSize::all().find(|size| size.dims() == (4 << w, 4 << h));
+                [0, 1, 2].map(|plane| size.map_or([1.0; 2], |s| self.orthonormal_steps(plane, s)))
+            })
+        });
+        PlanNumbers {
+            steps,
+            weights: self.weights,
+            lambda: self.lambda,
+            lambda_root: self.lambda.sqrt(),
+            single_bits: [0.0; 8],
+            tip_bits: 0.0,
+            pair_bits: [[0.0; 8]; 8],
+            past: [0.0; 8],
+        }
     }
 
     fn shift(size: TxSize) -> u32 {

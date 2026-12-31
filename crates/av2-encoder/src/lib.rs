@@ -19,6 +19,7 @@ mod denoise;
 mod filters;
 mod importance;
 mod motion;
+mod plan;
 mod recon;
 mod transform;
 mod warp;
@@ -30,7 +31,7 @@ use av2_bitstream::{
 };
 use av2_decoder::{Decoder, Frame};
 use av2_dsp::plane::Plane;
-use av2_gpu::{Context, MotionPass};
+use av2_gpu::{Context, MotionPass, PlanPass};
 use motion::{Reference, Search};
 use std::sync::Arc;
 
@@ -200,6 +201,7 @@ pub struct Encoder {
     sequence: Arc<SequenceHeader>,
     settings: Settings,
     motion_pass: Option<MotionPass>,
+    plan_pass: Option<PlanPass>,
     /// How many pictures came since the last key frame, with it. 0 if the next one is a key frame.
     position: u32,
     /// The last pictures, which are not coded yet
@@ -278,6 +280,7 @@ impl Encoder {
             sequence: Arc::new(sequence),
             settings,
             motion_pass: None,
+            plan_pass: None,
             position: 0,
             waiting: Vec::new(),
             key: None,
@@ -288,9 +291,10 @@ impl Encoder {
         })
     }
 
-    /// Searches motion vectors on a device. The stream stays the same.
+    /// Plans how to code pictures on a device. This is much faster, but takes a few percent more data.
     pub fn use_device(&mut self, context: &Arc<Context>) -> Result<()> {
         self.motion_pass = Some(MotionPass::new(context)?);
+        self.plan_pass = Some(PlanPass::new(context)?);
         Ok(())
     }
 
@@ -482,6 +486,7 @@ impl Encoder {
         let quant = recon::Quantizers::new(&header, base, recon::LAMBDA);
         let lambda = quant.lambda.sqrt();
         let tip_reference;
+        let mut tip_planes: Option<[Plane; 3]> = None;
         let mut inter = match &header.inter {
             Some(inter) => {
                 let step = if inter.mv_precision > QUARTER_SAMPLE { 1 } else { 2 };
@@ -511,11 +516,27 @@ impl Encoder {
         };
 
         if let Some(inter) = inter.as_mut().filter(|inter| inter.has_tip) {
-            tip_reference = Reference::new(&inter.interpolated(&source[0], bit_depth), bit_depth);
+            let interpolated = |i: usize| inter.interpolated(i, &source[i], bit_depth);
+            let luma = interpolated(0);
+            tip_reference = Reference::new(&luma, bit_depth);
+            if self.plan_pass.is_some() {
+                tip_planes = Some([luma, interpolated(1), interpolated(2)]);
+            }
             inter.tip = Some(Search::new(&tip_reference, &source[0], lambda, inter.step, None)?);
         }
         let analysis = analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref());
-        let (trees, planes) = analysis.frame();
+        let known = match (&mut self.plan_pass, &inter) {
+            (Some(pass), Some(inter)) => Some(plan::superblocks(
+                pass,
+                inter,
+                source,
+                bit_depth,
+                &quant,
+                tip_planes.as_ref(),
+            )?),
+            _ => None,
+        };
+        let (trees, planes) = analysis.frame(known);
         let size = (source[0].width, source[0].height);
         let mut coder = coder::Coder::new(size, header.inter.as_ref());
         trees.iter().for_each(|tree| coder.superblock(tree));
