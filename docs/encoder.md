@@ -120,6 +120,12 @@ luma and 22% less for chroma.
 Earlier versions of this encoder had a wrong scale of the forward transform, which limited
 luma to about 34 dB on key frames of the same film.
 
+## Speed
+
+With `AV2_ENC_GPU=1` on a Radeon 7900 XT and 12 CPU threads, on 2026-12-31: 33 pictures of the
+same film with 1920x856 samples (`q` 140, groups of 8) take 10.4 seconds, or 3.2 pictures per
+second, and 1.6 GB of memory. The CPU still does most of the work after the plan of the GPU.
+
 ## What is missing
 
 - transforms with an identity, and transform partitions
@@ -130,7 +136,7 @@ luma to about 34 dB on key frames of the same film.
 - on the GPU: the reconstruction of inter frames, and the averages of the noise filter
 - not tried here yet: superblocks of 128x128 samples (with AVM at 320x192 they made one of three
   clips better, one worse, and one the same), and palettes for screen recordings
-- speed: the analysis of a 320x192 picture takes about a second of CPU time
+- speed: without a GPU, a 320x192 picture takes about a second of CPU time
 
 ## Tests
 
