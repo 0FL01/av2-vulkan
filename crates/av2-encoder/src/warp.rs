@@ -34,6 +34,7 @@ pub struct Target<'a> {
 }
 
 /// A way to code a model
+#[derive(Clone)]
 pub struct Fitted {
     /// What is added to the parameters of a candidate
     pub delta: WarpDelta,

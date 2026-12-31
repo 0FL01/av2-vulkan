@@ -51,7 +51,8 @@ still run on the CPU.
    its neighbors, only parts for the vector of the whole. The CPU then adds up the best way to divide
    each area, and the analysis only tries the ways within 5% of the best (15% in key frames), up to two
    divisions, and the kinds of motion within 30% of the best. This takes about 4 to 6% more data in
-   groups of 16 pictures. Trying only the best way takes about 10% more, for a small part of
+   groups of 16 pictures. The ways to divide a whole superblock are
+   tried at the same time. Trying only the best way takes about 10% more, for a small part of
    the work. The streams therefore differ from those without a GPU.
 3. `recon.rs` transforms and quantizes. Each level is the one with the least cost, by a table of
    bits that was measured with streams of this encoder. The squared errors of chroma count more,

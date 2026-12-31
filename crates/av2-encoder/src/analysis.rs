@@ -97,6 +97,9 @@ const OPTIONS: usize = 4;
 /// The number of intra modes whose residual is coded to find the best one.
 const INTRA_TRIALS: usize = 3;
 
+/// About how many ways to divide a superblock are tried at the same time
+const WAYS_AT_ONCE: usize = 3;
+
 pub fn tx_size(site: &Site) -> TxSize {
     TxSize::all().find(|tx| tx.dims() == (site.w, site.h)).expect("4 to 64")
 }
@@ -343,7 +346,7 @@ pub type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Mixe
 pub type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<Mixer>>;
 
 /// What is known about the areas of a superblock, which are reached in many ways
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Known {
     /// The best trees, with the blocks of the superblock before them, their cost and samples
     trees: HashMap<(Area, Vec<Option<Cell>>), Best>,
@@ -366,6 +369,22 @@ pub struct Known {
     trials: HashMap<(Area, Vectors), Trial>,
     /// The warps that were fitted for a reference, by what they started from
     fits: HashMap<FitKey, Vec<Fitted>>,
+}
+
+impl Known {
+    /// The same for each way to divide a superblock that is worth a trial, so that these can be
+    /// tried at the same time
+    fn ways(mut self, at: (usize, usize)) -> Vec<Self> {
+        let area = (at, BlockSize::B64X64);
+        let Some(allowed) = self.allowed.remove(&area) else { return vec![self] };
+        let plan = |way: Partition| {
+            let bits = PARTITIONS.iter().find(|(partition, _)| *partition == way);
+            let mut known = self.clone();
+            known.plans.insert(area, (way, bits.map_or(0.0, |(_, bits)| *bits)));
+            known
+        };
+        allowed.into_iter().map(plan).collect()
+    }
 }
 
 /// The block that covers an 8x8 area
@@ -766,7 +785,8 @@ impl<'a> Analysis<'a> {
         };
         // Threads would spend most of their time on copies of the state if each superblock had its
         // own. These all get the results of all superblocks.
-        let most = rows.min(columns.div_ceil(2)).min(rayon::current_num_threads());
+        let most = rows.min(columns.div_ceil(2)) * WAYS_AT_ONCE;
+        let most = most.min(rayon::current_num_threads());
         let mut states = vec![state; most];
         let mut trees = vec![None; rows * columns];
         let mut known = known.unwrap_or_default();
@@ -776,26 +796,36 @@ impl<'a> Analysis<'a> {
             let on_diagonal = (0..rows).filter_map(|row| {
                 let column = diagonal.checked_sub(2 * row).filter(|column| *column < columns)?;
                 let known = std::mem::take(&mut known[row * columns + column]);
-                Some(((column * SUPERBLOCK, row * SUPERBLOCK), known))
+                let at = (column * SUPERBLOCK, row * SUPERBLOCK);
+                Some(
+                    known
+                        .ways(at)
+                        .into_iter()
+                        .enumerate()
+                        .map(move |(way, known)| (at, way, known)),
+                )
             });
-            let left = Mutex::new(on_diagonal);
+            let left = Mutex::new(on_diagonal.flatten());
             let next = || left.lock().unwrap_or_else(|e| e.into_inner()).next();
             let work = |state: &mut State| {
                 let mut done = Vec::new();
-                while let Some((at, mut known)) = next() {
+                while let Some((at, way, mut known)) = next() {
                     let count = state.count();
                     state.start_superblock(at);
-                    let tree = self.superblock(state, &mut known, at);
-                    done.push((at, tree, copy(&state.planes, at, BlockSize::B64X64)));
+                    let (cost, tree) = self.superblock(state, &mut known, at);
+                    done.push((at, (cost, way), tree, copy(&state.planes, at, BlockSize::B64X64)));
                     state.forget(count, at, BlockSize::B64X64);
                 }
                 done
             };
             let mut done: Vec<_> = states.par_iter_mut().flat_map_iter(work).collect();
-            // The candidates depend on the order.
-            done.sort_by_key(|((x, y), ..)| (*y, *x));
+            // The candidates depend on the order. Only the best way counts.
+            done.sort_by(|((ax, ay), a, ..), ((bx, by), b, ..)| {
+                (ay, ax).cmp(&(by, bx)).then(a.0.total_cmp(&b.0)).then(a.1.cmp(&b.1))
+            });
+            done.dedup_by_key(|(at, ..)| *at);
             states.par_iter_mut().for_each(|state| {
-                for (at, tree, samples) in &done {
+                for (at, _, tree, samples) in &done {
                     paste(&mut state.planes, *at, BlockSize::B64X64, samples);
                     state.start_superblock(*at);
                     state.store(tree);
@@ -804,7 +834,7 @@ impl<'a> Analysis<'a> {
                     }
                 }
             });
-            for ((x, y), tree, _) in done {
+            for ((x, y), _, tree, _) in done {
                 trees[y / SUPERBLOCK * columns + x / SUPERBLOCK] = Some(tree);
             }
         }
@@ -812,11 +842,11 @@ impl<'a> Analysis<'a> {
         (trees.into_iter().flatten().collect(), planes)
     }
 
-    fn superblock(&self, state: &mut State, known: &mut Known, at: (usize, usize)) -> Tree {
+    fn superblock(&self, state: &mut State, known: &mut Known, at: (usize, usize)) -> (f32, Tree) {
         let starts: Vec<_> = self.inter.map_or(Vec::new(), |inter| {
             inter.sources.iter().map(|source| source.search.starts(at).to_vec()).collect()
         });
-        self.tree(state, known, at, BlockSize::B64X64, &starts).1
+        self.tree(state, known, at, BlockSize::B64X64, &starts)
     }
 
     /// [`Self::search`], unless the result is known.
