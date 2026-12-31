@@ -597,6 +597,8 @@ impl Search<'_> {
 /// The best vector of a superblock among those of an even number of samples up to [`RADIUS`].
 fn near(reference: &Reference, source: &Plane, at: (usize, usize)) -> Mv {
     let block = &source.data[at.1 * source.stride + at.0..];
+    // Every fourth row is enough to compare.
+    let (step, size) = (SUPERBLOCK / 16, (SUPERBLOCK, 16));
     let radius = RADIUS as i32;
     let mut best = (u32::MAX, [0; 2]);
     for row in (-radius..=radius).step_by(2) {
@@ -604,8 +606,8 @@ fn near(reference: &Reference, source: &Plane, at: (usize, usize)) -> Mv {
             let mv = [row * 8, col * 8];
             let samples = &reference.whole.data
                 [reference.whole.index(at.0 as i32 + col, at.1 as i32 + row)..];
-            let stride = reference.whole.stride;
-            let sad = sad(block, source.stride, samples, stride, (SUPERBLOCK, SUPERBLOCK));
+            let stride = step * reference.whole.stride;
+            let sad = sad(block, step * source.stride, samples, stride, size);
             if sad < best.0 {
                 best = (sad, mv);
             }

@@ -95,9 +95,8 @@ bool is_hopeless(uint superblock, uint area) {
     for (int i = 0; i < reference_count; i++) {
         Found around = found[found_at(superblock, areas[area].y, i)];
         if (around.cost < UNKNOWN) least = min(least, around.error);
-        else return true;
     }
-    return weights[0] * least < lambda * divided_bits;
+    return least >= UNKNOWN || weights[0] * least < lambda * divided_bits;
 }
 
 // The vectors that an area begins with: those of the areas around it, then those of the superblock

@@ -145,6 +145,12 @@ These are single runs. "Before" already has its plans in many short submissions,
 queues of AMD devices whose commands take too long (after about two seconds), and the encoder failed
 there without them. `PlanPass` therefore limits the workgroups of a submission.
 
+After that, the dense search compares every fourth row, parts of an area skip the references that
+cost more than twice the best one in the whole, the last steps of the search look at four vectors
+instead of eight, and warps need an error that is worth 20 bits. The device needs about a quarter less
+time for an inter frame, and the clips above 10 to 15% less in total with the key frame, for -0.6 to
++0.5% data.
+
 `av2enc` encodes several files at the same time if they have commas between them, with one device
 for all. Use that instead of several processes. `AV2_ENC_TRACE=1` prints how long each stage takes.
 

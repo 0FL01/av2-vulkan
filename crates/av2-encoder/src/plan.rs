@@ -360,7 +360,7 @@ fn known(
     for i in 0..count {
         let (area, at) = (area(i), superblock * count + i);
         let found = &output.found[at * references..][..references];
-        if found[0].cost >= UNKNOWN {
+        if found.iter().all(|found| found.cost >= UNKNOWN) {
             continue;
         }
         let with_bits = found.iter().zip(single_costs).map(|(f, bits)| (f.cost + bits, f.mv()));

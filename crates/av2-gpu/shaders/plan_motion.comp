@@ -12,6 +12,8 @@ layout(constant_id = 0) const uint PAIRS = 0;
 layout(constant_id = 1) const uint BIT_DEPTH = 8;
 
 const int MOST = 8; // vectors at once
+// By how much a reference can cost more than the best one in an area, to be tried in its parts
+const float WORST = 2.0;
 const ivec2 AROUND[8] = {ivec2(0, -1), ivec2(0, 1), ivec2(-1, 0), ivec2(1, 0),
                          ivec2(-1, -1), ivec2(-1, 1), ivec2(1, -1), ivec2(1, 1)};
 
@@ -114,10 +116,10 @@ bool choose(int count, ivec2 predicted) {
 }
 
 // The distances between the vectors that are tried, and how often. The first steps compare
-// samples, and the others transformed differences.
+// samples, and the others transformed differences of the four nearest vectors.
 const int STEPS = 6, COARSE_STEPS = 2;
 const int DISTANCES[STEPS] = {16, 8, 8, 4, 2, 1};
-const int ROUNDS[STEPS] = {3, 6, 2, 2, 2, 2};
+const int ROUNDS[STEPS] = {3, 6, 1, 1, 1, 1};
 
 // Finds the best vector around some, and leaves it in `best`. For one reference, `best_error` is
 // its squared error. There is one place in the shader that
@@ -132,7 +134,7 @@ void find(uint reference, ivec2 near[3], int step) {
         bool is_done = step >= STEPS;
         if (is_done && PAIRS == 1) break;
         bool is_exact = step >= COARSE_STEPS;
-        int count = is_done ? 1 : is_start ? 4 : 8;
+        int count = is_done ? 1 : is_start ? 4 : is_exact ? 4 : 8;
         if (is_done) candidates[0] = best;
         else for (int i = 0; i < count; i++) {
             ivec2 mv = best + DISTANCES[step] * AROUND[i];
@@ -162,6 +164,23 @@ void find(uint reference, ivec2 near[3], int step) {
     }
 }
 
+// Whether the reference is much worse than another one in the area around this one
+bool is_worse(uint superblock, uint index, uint reference, out int mv) {
+    if (index == 0) return false;
+    float least = UNKNOWN, own = UNKNOWN;
+    for (int i = 0; i < reference_count; i++) {
+        Found around = found[found_at(superblock, areas[index].y, i)];
+        bool is_tip = has_tip == 1 && i == reference_count - 1;
+        float cost = around.cost + lambda_root * (is_tip ? tip_bits : single_bits[i]);
+        least = min(least, cost);
+        if (i == reference) {
+            own = cost;
+            mv = around.mv;
+        }
+    }
+    return own > WORST * least;
+}
+
 void main() {
     max_sample = float((1 << BIT_DEPTH) - 1);
     uint superblock = gl_WorkGroupID.y;
@@ -177,6 +196,13 @@ void main() {
     if (PAIRS == 0 && is_hopeless(superblock, index)) {
         if (gl_LocalInvocationIndex == 0) {
             found[found_at(superblock, index, references[0])] = Found(0, UNKNOWN, 0.0);
+        }
+        return;
+    }
+    int around_mv = 0;
+    if (PAIRS == 0 && is_worse(superblock, index, references[0], around_mv)) {
+        if (gl_LocalInvocationIndex == 0) {
+            found[found_at(superblock, index, references[0])] = Found(around_mv, UNKNOWN, 0.0);
         }
         return;
     }

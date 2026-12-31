@@ -15,6 +15,7 @@ layout(constant_id = 2) const uint STEP = 2;   // distance between the MVs in sa
 layout(constant_id = 3) const bool PREFERS_SMALL = false;
 
 const uint GROUP = 256;
+const uint ROW_STEP = BS / 16; // Only 16 rows of a block are compared.
 const uint STEPS = 2 * R / STEP + 1;            // MV components in [-R, R]
 const uint CANDS = STEPS * STEPS;
 
@@ -54,7 +55,7 @@ void main() {
         int dc = int(STEP * (cand % STEPS)) - int(R);
         // SAD of the current block against the reference moved by (dr, dc).
         uint sad = 0;
-        for (uint j = 0; j < BS; j++) {
+        for (uint j = 0; j < BS; j += ROW_STEP) {
             // The rows of blocks begin at even samples, but not those of the reference.
             uint cur = b.cur_base + (b.by + j) * b.cur_stride + b.bx >> 1;
             uint ref = b.ref_base + uint(int(b.by + j) + dr) * b.ref_stride + uint(int(b.bx) + dc);
