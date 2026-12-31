@@ -51,7 +51,7 @@ pub use stream::{CodedFrame, DEFAULT_MAX_FRAME_PIXELS, Event, FrameIds, FrameTas
 pub use symbol::Symbols;
 pub use tile::TileInfo;
 pub use tile_data::transform_types;
-pub use tile_writer::{BlockPartition, LumaTransform, Motion, TileSymbols};
+pub use tile_writer::{BlockPartition, LumaTransform, Motion, TileSymbols, likely_y_modes};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {

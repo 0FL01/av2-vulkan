@@ -30,19 +30,14 @@ impl Context {
     /// `at` reads luma at an offset from that position.
     #[inline]
     fn downsample(&self, at: impl Fn(isize, isize) -> i32) -> i32 {
-        const FILTERS_420: [[[i32; 3]; 3]; 3] = [
-            [[0, 0, 0], [0, 2, 2], [0, 2, 2]],
-            [[0, 0, 0], [1, 2, 1], [1, 2, 1]],
-            [[0, 1, 0], [1, 4, 1], [0, 1, 0]],
-        ];
-        const FILTERS_422: [[i32; 3]; 3] = [[0, 4, 4], [2, 4, 2], [0, 8, 0]];
-        let index = usize::from(self.filter % 3);
-        let row = |taps: &[i32; 3], dy: isize| {
-            (0..3).filter(|&i| taps[i] != 0).map(|i| taps[i] * at(i as isize - 1, dy)).sum::<i32>()
-        };
-        match self.ss {
-            (1, 1) => (0..3).map(|i| row(&FILTERS_420[index][i], i as isize - 1)).sum(),
-            (1, _) => row(&FILTERS_422[index], 0),
+        match (self.ss, self.filter % 3) {
+            ((1, 1), 0) => 2 * (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)),
+            ((1, 1), 1) => {
+                at(-1, 0) + 2 * at(0, 0) + at(1, 0) + at(-1, 1) + 2 * at(0, 1) + at(1, 1)
+            }
+            ((1, 1), _) => at(0, -1) + at(-1, 0) + 4 * at(0, 0) + at(1, 0) + at(0, 1),
+            ((1, _), 0) => 4 * (at(0, 0) + at(1, 0)),
+            ((1, _), 1) => 2 * (at(-1, 0) + at(1, 0)) + 4 * at(0, 0),
             _ => 8 * at(0, 0),
         }
     }
@@ -171,7 +166,7 @@ fn derive_alpha(chroma: &Plane, site: &Site, above: &[i32; 64], left: &[i32; 64]
     resolve_division(nor as i32, der as u32, 8)
 }
 
-/// Width and height of the CflRef arrays.
+/// Width of the CflRef arrays, and the largest height.
 const REF_SIZE: usize = 132;
 
 /// CflRef: luma at chroma resolution, and chroma, with two rows and columns of
@@ -197,9 +192,10 @@ impl Reference {
         let bottom = context.tile_bottom.min((y + h + below_left) << ss_y);
         let width = ((left << ss_x) + right - (x << ss_x)).min(128);
         let height = ((above << ss_y) + bottom - (y << ss_y)).min(128);
+        let rows = ((height + (1 << ss_y >> 1)) >> ss_y).max(above + h);
         let mut reference = Self {
-            luma: vec![0; REF_SIZE * REF_SIZE],
-            chroma: vec![0; REF_SIZE * REF_SIZE],
+            luma: vec![0; REF_SIZE * rows],
+            chroma: vec![0; REF_SIZE * rows],
             above,
             left,
             width: width >> ss_x,

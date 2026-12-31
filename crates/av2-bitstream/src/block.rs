@@ -10,7 +10,7 @@ use std::{
 };
 
 /// MiSize, in the order of the specification.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BlockSize(u8);
 
 macro_rules! block_sizes {
@@ -107,7 +107,7 @@ const fn subsampled_sizes(ss_x: u8, ss_y: u8) -> [u8; BlockSize::COUNT] {
 }
 
 /// cfl_index with its parameters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Cfl {
     /// CflAlphaU, CflAlphaV
     Explicit(i8, i8),
@@ -319,6 +319,43 @@ pub struct Block {
     pub inter: InterBlock,
     /// Index of its first transform block in [`ParsedFrame::tx_blocks`].
     pub first_tx: u32,
+}
+
+impl Block {
+    /// A block with the values that elements have before they are read. The row and the column are
+    /// in units of 4x4 samples.
+    pub(crate) fn new((row, col): (usize, usize), size: BlockSize) -> Self {
+        Self {
+            mi_row: row as u16,
+            mi_col: col as u16,
+            size,
+            has_luma: true,
+            has_chroma: true,
+            chroma_mi_row: row as u16,
+            chroma_mi_col: col as u16,
+            chroma_mi_size: size,
+            segment_id: 0,
+            lossless: false,
+            q_index: 0,
+            y_mode: mode::DC,
+            angle_delta_y: 0,
+            joint_mode: 0,
+            use_dpcm_y: false,
+            uv_mode: mode::DC,
+            angle_delta_uv: 0,
+            use_dpcm_uv: false,
+            cfl: Cfl::Derived,
+            fsc_mode: false,
+            mrl_index: 0,
+            mrl_sec_index: false,
+            dip: None,
+            palette: Palette::default(),
+            is_inter: false,
+            skip: false,
+            inter: InterBlock::intra(3),
+            first_tx: 0,
+        }
+    }
 }
 
 /// How a transform block combines the two chroma planes.

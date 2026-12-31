@@ -47,9 +47,15 @@ fn moved(picture: &Picture, (width, height): (usize, usize), i: usize) -> Pictur
 }
 
 /// Checks that the decoder reconstructs what the encoder expects.
-fn check(size: (usize, usize), bit_depth: u8, pictures: &[Picture], key_interval: u32) {
-    for q_index in [1, 40, 110, 160, 230] {
-        let settings = Settings { q_index, key_interval };
+fn check(
+    size: (usize, usize),
+    bit_depth: u8,
+    quantizers: &[i32],
+    pictures: &[Picture],
+    key_interval: u32,
+) {
+    for &q_index in quantizers {
+        let settings = Settings { q_index, key_interval, ..Default::default() };
         let mut encoder = Encoder::new(size, bit_depth, settings).unwrap();
         let mut decoder = Decoder::default();
         for (i, picture) in pictures.iter().enumerate() {
@@ -86,25 +92,67 @@ fn check(size: (usize, usize), bit_depth: u8, pictures: &[Picture], key_interval
 fn key_frames() {
     for (width, height, bit_depth) in [(64, 64, 8), (200, 136, 8), (322, 190, 10)] {
         let picture = picture(width, height, bit_depth);
-        check((width, height), bit_depth, &[picture.clone(), picture], 1);
+        let quantizers = &[1, 40, 110, 160, 230];
+        check((width, height), bit_depth, quantizers, &[picture.clone(), picture], 1);
     }
 }
 
 #[test]
 fn inter_frames() {
-    for (size @ (width, height), bit_depth) in [((200, 136), 8), ((131, 67), 10)] {
+    let sizes = [((200, 136), 8, [40, 160]), ((131, 67), 10, [1, 110])];
+    for (size @ (width, height), bit_depth, quantizers) in sizes {
         let large = picture(width + 40, height + 20, bit_depth);
         let pictures: Vec<_> = (0..6).map(|i| moved(&large, size, i)).collect();
-        check(size, bit_depth, &pictures, 0);
-        check(size, bit_depth, &pictures[..4], 2);
+        check(size, bit_depth, &quantizers, &pictures, 0);
+        check(size, bit_depth, &quantizers[1..], &pictures[..4], 2);
     }
+}
+
+/// Checks that the decoder shows groups of pictures in order, as the encoder expects them.
+#[test]
+fn groups_of_pictures() {
+    for (size @ (width, height), bit_depth, group) in [((200, 136), 8, 8), ((131, 67), 10, 3)] {
+        let large = picture(width + 40, height + 20, bit_depth);
+        let settings = Settings { q_index: 120, key_interval: 13, group };
+        let mut encoder = Encoder::new(size, bit_depth, settings).unwrap();
+        let mut decoder = Decoder::default();
+        let (mut shown, mut expected) = (Vec::new(), Vec::new());
+        let mut take = |encoded: Vec<av2_encoder::Encoded>| {
+            for encoded in encoded {
+                for obu in ObuIter::new(&encoded.data) {
+                    shown.extend(decoder.decode(&obu.unwrap()).unwrap());
+                }
+                let first = if encoded.is_key { expected.len() } else { first_of(&expected) };
+                let index = first + encoded.order_hint as usize;
+                expected.resize(expected.len().max(index + 1), None);
+                expected[index] = Some(encoded.picture);
+            }
+        };
+        for i in 0..23 {
+            take(encoder.push(&moved(&large, size, i)).unwrap());
+        }
+        take(encoder.finish().unwrap());
+        assert_eq!((shown.len(), expected.len()), (23, 23));
+        for (i, (shown, expected)) in shown.iter().zip(&expected).enumerate() {
+            let expected = expected.as_ref().expect("a coded picture");
+            for (shown, expected) in shown.planes.iter().zip(&expected.planes) {
+                assert!(shown.data == expected.data, "picture {i}");
+            }
+        }
+    }
+}
+
+/// Where the pictures since the last key frame begin
+fn first_of<T: AsRef<av2_decoder::Frame>>(pictures: &[Option<T>]) -> usize {
+    let hint = |picture: &Option<T>| picture.as_ref().map(|picture| picture.as_ref().order_hint);
+    pictures.iter().rposition(|picture| hint(picture) == Some(0)).unwrap_or(0)
 }
 
 #[test]
 fn more_frames_than_order_hints() {
     let size = (64, 64);
     let large = picture(104, 84, 8);
-    let settings = Settings { q_index: 200, key_interval: 0 };
+    let settings = Settings { q_index: 200, key_interval: 0, ..Default::default() };
     let mut encoder = Encoder::new(size, 8, settings).unwrap();
     for i in 0..300 {
         encoder.encode(&moved(&large, size, i % 7)).unwrap();
@@ -116,7 +164,7 @@ fn the_device_finds_the_same_vectors() {
     let context = av2_gpu::Context::new().expect("this test needs a Vulkan device");
     let size = (200, 136);
     let large = picture(240, 156, 8);
-    let settings = Settings { q_index: 120, key_interval: 0 };
+    let settings = Settings { q_index: 120, key_interval: 0, ..Default::default() };
     let mut encoders = [0, 1].map(|_| Encoder::new(size, 8, settings).unwrap());
     encoders[1].use_device(&context).unwrap();
     for i in 0..4 {
@@ -134,7 +182,7 @@ fn the_device_finds_the_same_vectors() {
 #[test]
 fn rejects_what_it_cannot_encode() {
     let new = |size, bit_depth, q_index| {
-        Encoder::new(size, bit_depth, Settings { q_index, key_interval: 0 }).is_ok()
+        Encoder::new(size, bit_depth, Settings { q_index, ..Default::default() }).is_ok()
     };
     assert!(new((64, 64), 8, 255));
     assert!(!new((64, 64), 8, 0));

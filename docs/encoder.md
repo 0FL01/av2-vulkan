@@ -2,38 +2,45 @@
 
 `av2enc` encodes a Y4M file with 4:2:0 chroma and 8 or 10 bits, of any size:
 
-    cargo run --release --bin av2enc -- in.y4m out.obu <q> [frames] [key frame interval]
+    cargo run --release --bin av2enc -- in.y4m out.obu <q> [frames] [key frame interval] [group]
 
 `q` is base_q_idx of the inter frames: 1 to 255, or 303 with 10 bits. 24 more double the
-distance between levels. Without an interval, only the first frame is a key frame. The
-library has the same as `Encoder` in `crates/av2-encoder`.
+distance between levels. Without an interval, only the first frame is a key frame.
+`group` is the number of pictures that are coded together, 1 to 16. With 1 there is no delay;
+more take less data. The library has the same as `Encoder` in `crates/av2-encoder`.
 
 ## How it works
 
 The stages are made for a device that works on many blocks at the same time. Most of them
-still run on the CPU, with one task per superblock.
+still run on the CPU.
 
-1. `motion.rs` interpolates the last frame at all quarter sample positions, and finds two
+0. `lib.rs` orders the pictures. In a group, the last picture is coded first, then the middle of
+   each part. Pictures that others refer to have a lower quantizer index, and are hidden until
+   it is their turn (`implicit_output_frame`). Up to 5 frames are kept as references.
+1. `motion.rs` interpolates each reference at all quarter sample positions, and finds two
    vectors for each superblock: the best of a dense search within 16 samples, and that of a
    wider search in pictures with a quarter of the width and height. With `AV2_ENC_GPU=1` the
    dense search runs on the GPU (`MotionPass`); the stream is the same.
 2. `analysis.rs` divides each superblock into blocks of 64x64 to 8x8 samples, by halves in
-   both directions, and chooses intra modes or a motion vector. Intra prediction uses the
-   source instead of decoded samples, so that superblocks do not depend on each other.
-   Costs are squared errors plus an estimate of the bits. Inter frames get two passes: in the
-   second one, blocks can take over the vectors that the first found around each superblock.
-3. `recon.rs` goes through the blocks in order, predicts them from decoded samples, quantizes
-   the residual, and chooses how to code each motion vector now that its neighbors are known.
-   Each level is the one with the least cost, by a table of bits that was measured with streams
-   of this encoder. The squared errors of chroma count more, because its quantizer is finer.
+   both directions, and chooses intra modes, one motion vector, or the average of two
+   references. Costs are squared errors plus an estimate of the bits. All decisions use decoded
+   neighbors and the candidate vectors that the decoder will have, so a superblock needs those to
+   the left, above, and above to the right: those on a diagonal are done at the same time. With
+   source samples instead, which would need no order, key frames took about 25% more data.
+3. `recon.rs` transforms and quantizes. Each level is the one with the least cost, by a table of
+   bits that was measured with streams of this encoder. The squared errors of chroma count more,
+   because its quantizer is finer.
 4. `TileSymbols` in the bitstream crate turns the decisions into symbols. The tile parser of
    the decoder runs on these to find their contexts, while an arithmetic encoder writes them
    (`tile_writer.rs`, `symbol_writer.rs`).
-5. The CPU decoder decodes the frame, and the next one refers to its output.
+5. `filters.rs` tries parameters of the deblocking filter and CDEF for the whole frame, and
+   keeps the best ones.
+6. The CPU decoder decodes the frame, and the next ones refer to its output.
 
 Used of AV2: all angles and smooth modes of intra prediction with edge filters and IBP, chroma
-from luma of all kinds, a quantizer of its own for chroma, CDFs from the last frame, one
-reference frame, vectors of 1/4 sample, transforms with 4 to 64 samples (DCT
+from luma of all kinds, a quantizer of its own for chroma, CDFs from the last frame, up
+to 5 reference frames, compound prediction by averages, vectors of 1/4 sample with candidates from
+the motion of the references, transforms with 4 to 64 samples (DCT
 and both directions of the ADST, with a secondary transform for intra blocks), deblocking, and CDEF
 with one strength per frame. The sequence turns all other tools off.
 
@@ -49,12 +56,17 @@ range that both reach. The clips are small and short, because this build of AVM 
 
 | 320x192, 6 frames | luma | chroma |
 | --- | --- | --- |
-| a | -2% | -24% |
-| b | -6% | -1% |
-| c | -9% | -6% |
+| a | -15% | -34% |
+| b | -18% | -4% |
+| c | -20% | -12% |
 
 With `--cpu-used=5` AVM itself needs about 1% less luma data than with 9, and with 2 about 12%
-less for luma and 14% less for chroma. So this encoder is between those two.
+less for luma and 14% less for chroma.
+
+With pictures ahead of time AVM is still better: with `--lag-in-frames=19` against groups of 16,
+25 frames of clip b take 13% more luma data and 7% less chroma data than AVM with
+`--cpu-used=9`. Single key frames (5 pictures of the film) take 4% more for luma and 22% less for
+chroma.
 
 Earlier versions of this encoder had a wrong scale of the forward transform, which limited
 luma to about 34 dB on key frames of the same film.
@@ -63,8 +75,10 @@ luma to about 34 dB on key frames of the same film.
 
 - transforms with an identity, and transform partitions
 - blocks with three or four parts, or with sides of 4 samples
-- more reference frames, compound prediction, and warped motion
-- the analysis and the reconstruction on the GPU
+- the temporally interpolated reference (TIP), warped motion, and other compound types
+- filtered pictures as references, and quantizers by how much other pictures use a block
+- the analysis and the reconstruction on the GPU. The analysis needs an order of superblocks now.
+- speed: the analysis of a 320x192 picture takes about a second of CPU time
 
 ## Tests
 

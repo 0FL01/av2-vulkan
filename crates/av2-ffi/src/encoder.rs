@@ -88,7 +88,7 @@ mod imp {
             };
             let key_interval = u32::try_from(settings.keyint);
             let key_interval = key_interval.map_err(|_| "keyint must not be negative")?;
-            let own = Settings { q_index: settings.qp, key_interval };
+            let own = Settings { q_index: settings.qp, key_interval, ..Default::default() };
             let mut encoder = Encoder::new((width, height), 8, own).map_err(|e| e.to_string())?;
             let use_device = |encoder: &mut Encoder| {
                 let name = settings.gpu_name;

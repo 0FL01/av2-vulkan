@@ -602,11 +602,14 @@ impl FrameHeader {
         if !single {
             w.flag(true); // frame_type: Inter
             w.flag(self.immediate_output);
+            if !self.immediate_output && !seq.monotonic_output_order {
+                w.flag(self.implicit_output);
+            }
         }
         let size = (seq.max_frame_width, seq.max_frame_height);
         let has_size = (self.width, self.height) != size;
         w.flag(has_size); // size_override
-        w.f(seq.order_hint_bits, self.order_hint as u32);
+        w.f(seq.order_hint_bits, self.order_hint as u32 & ((1 << seq.order_hint_bits) - 1));
         if has_size {
             w.f(seq.frame_width_bits, self.width - 1);
             w.f(seq.frame_height_bits, self.height - 1);
@@ -620,8 +623,12 @@ impl FrameHeader {
         require(self.segmentation.is_none(), "segmentation")?;
         // refresh_frame_flags (no short refresh flags in this sequence).
         w.f(u32::from(seq.num_ref_frames), self.refresh_frame_flags);
+        if seq.enable_ref_frame_mvs {
+            w.flag(inter.use_ref_frame_mvs);
+        }
+        require(self.superblock_size == SuperblockSize::Sb64, "superblock size")?;
         // The rest of the inter header is derived or disabled in this sequence: no
-        // explicit ref map, no size override, no BRU, no ref frame MVs, no OPFL.
+        // explicit ref map, no size override, no BRU, no OPFL.
         // screen_content_params(): no screen content tools; intrabc_params(): off.
         w.flag(false);
         // No force_integer_mv: the mv_precision flags, then the interpolation filter.
@@ -672,7 +679,7 @@ impl FrameHeader {
             w.flag(self.tx_mode_select);
         }
         // frame_reference_mode() and skip_mode_params().
-        w.flag(false);
+        w.flag(inter.reference_select);
         w.flag(false);
         w.f(2, self.reduced_tx_set.into());
         require(!seq.film_grain_params_present, "film grain")?;

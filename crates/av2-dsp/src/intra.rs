@@ -561,23 +561,43 @@ fn single_directional(
     let (above, left) = (&*above, &*left);
     let max = site.max();
     // The sample at a position with 6 fractional bits.
-    let interpolate = |edge: &Edge, idx: isize, offset: isize| {
-        let base = (idx >> 6) + offset;
+    let interpolate = |edge: &Edge, idx: isize| {
+        let base = idx >> 6;
         let shift = (idx >> 1) & 0x1f;
         if luma {
             let taps = &DR_INTERP_FILTER[shift as usize];
-            let sum = (0..4).map(|t| taps[t as usize] * edge[base + t - 1]).sum();
+            let near: &[i32; 4] =
+                edge.0[(base - 1 + Edge::START) as usize..].first_chunk().expect("is long enough");
+            let sum = (0..4).map(|t| taps[t] * near[t]).sum();
             round2(sum, 7).clamp(0, max)
         } else {
             round2(edge[base] * (32 - shift as i32) + edge[base + 1] * shift as i32, 5)
         }
     };
     let slope = |angle: i32| DR_INTRA_DERIVATIVE[angle as usize] as isize;
-    let one_edge = |edge: &Edge, idx: isize, offset: isize| {
-        if (idx >> 6) + offset < max_base + isize::from(luma) {
-            interpolate(edge, idx, offset)
+    // The samples of a line parallel to an edge, from a position with 6 fractional bits
+    let along = |edge: &Edge, idx: isize, out: &mut [i32]| {
+        let (base, shift) = (idx >> 6, (idx >> 1) & 0x1f);
+        let inside = (max_base + isize::from(luma) - base).clamp(0, out.len() as isize) as usize;
+        let (inner, outer) = out.split_at_mut(inside);
+        outer.fill(edge[max_base]);
+        if inner.is_empty() {
+            return;
+        }
+        let from = |i: isize| &edge.0[(base + i + Edge::START) as usize..][..inside];
+        if luma {
+            let taps = &DR_INTERP_FILTER[shift as usize];
+            let [a, b, c, d] = [-1, 0, 1, 2].map(from);
+            for (i, out) in inner.iter_mut().enumerate() {
+                let sum = taps[0] * a[i] + taps[1] * b[i] + taps[2] * c[i] + taps[3] * d[i];
+                *out = round2(sum, 7).clamp(0, max);
+            }
         } else {
-            edge[max_base]
+            let shift = shift as i32;
+            let [a, b] = [0, 1].map(from);
+            for (i, out) in inner.iter_mut().enumerate() {
+                *out = round2(a[i] * (32 - shift) + b[i] * shift, 5);
+            }
         }
     };
     match angle {
@@ -585,11 +605,20 @@ fn single_directional(
         180 => Predicted::new(site, |i, _| left[i as isize]),
         ..90 => {
             let dx = slope(angle);
-            Predicted::new(site, |i, j| one_edge(above, (i as isize + 1 + line) * dx, j as isize))
+            let mut data = vec![0; site.w * site.h];
+            for (i, row) in data.chunks_exact_mut(site.w).enumerate() {
+                along(above, (i as isize + 1 + line) * dx, row);
+            }
+            Predicted { w: site.w, data }
         }
         181.. => {
             let dy = slope(270 - angle);
-            Predicted::new(site, |i, j| one_edge(left, (j as isize + 1 + line) * dy, i as isize))
+            let mut columns = [0; 64 * 64];
+            let columns = &mut columns[..site.w * site.h];
+            for (j, column) in columns.chunks_exact_mut(site.h).enumerate() {
+                along(left, (j as isize + 1 + line) * dy, column);
+            }
+            Predicted::new(site, |i, j| columns[j * site.h + i])
         }
         _ => {
             let (dx, dy) = (slope(180 - angle), slope(angle - 90));
@@ -597,9 +626,9 @@ fn single_directional(
                 let (i, j) = (i as isize, j as isize);
                 let idx = (j << 6) - (i + 1 + line) * dx;
                 if idx >> 6 >= -(1 + line) {
-                    interpolate(above, idx, 0)
+                    interpolate(above, idx)
                 } else {
-                    interpolate(left, (i << 6) - (j + 1 + line) * dy, 0)
+                    interpolate(left, (i << 6) - (j + 1 + line) * dy)
                 }
             })
         }

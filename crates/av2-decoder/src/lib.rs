@@ -346,6 +346,16 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    /// What the store has for a reference slot.
+    pub fn reference(&self, slot: usize) -> Option<&Reference> {
+        self.store.frames.get(&self.refs().get(slot)?.as_ref()?.id)
+    }
+
+    /// Reads the header at the start of a tile group that could follow.
+    pub fn peek_header(&self, obu: &Obu) -> Result<FrameHeader> {
+        self.store.parser.peek_header(obu)
+    }
+
     /// What the headers and symbols of the next frame can refer to.
     pub fn refs(&self) -> &RefSlots {
         self.store.parser.refs()

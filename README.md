@@ -15,7 +15,7 @@ patch; speed is still to be worked on.**
 | Prediction, transforms and in-loop filters on the CPU | done, bit-exact with the reference decoder |
 | Prediction, transforms and in-loop filters on the GPU | done, bit-exact with the CPU decoder |
 | Film grain | bit-exact with AVM, on the CPU and the GPU |
-| Encoder | key frames and inter frames with one reference, 8 and 10 bit, any size; mostly on the CPU so far (see docs/encoder.md) |
+| Encoder | key frames and inter frames with up to two references per block, in or out of order, 8 and 10 bit, any size; mostly on the CPU so far (see docs/encoder.md) |
 
 "Bit-exact" means that every sample matches AVM v1.0.0 on the test streams.
 These cover 8 and 10 bit, 4:0:0 to 4:4:4, lossless, screen content, tiles,

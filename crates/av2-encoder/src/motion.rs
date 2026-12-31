@@ -1,15 +1,94 @@
 //! Motion vectors: the reference frame between its samples, and the search in it. All vectors
 //! are rows and columns in units of 1/8 sample, and multiples of [`STEP`].
 use crate::{Error, SUPERBLOCK};
+use av2_bitstream::Motion;
 use av2_dsp::inter::SUBPEL_FILTERS;
 use av2_dsp::plane::Plane;
 use av2_gpu::{MeBlock, MotionPass, RADIUS};
 use rayon::prelude::*;
+use std::cmp::Ordering;
 
 pub type Mv = [i32; 2];
 
+/// Where a block comes from: one reference, or the average of two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Vectors {
+    /// Indices in the list of the frame. The second is -1 if there is only one, or else more than
+    /// the first.
+    pub refs: [i8; 2],
+    pub mvs: [Mv; 2],
+}
+
+impl Vectors {
+    pub fn single(reference: usize, mv: Mv) -> Self {
+        Self { refs: [reference as i8, -1], mvs: [mv, [0; 2]] }
+    }
+
+    /// The references with their vectors
+    pub fn iter(&self) -> impl Iterator<Item = (usize, Mv)> {
+        self.refs.into_iter().zip(self.mvs).filter(|(r, _)| *r >= 0).map(|(r, mv)| (r as usize, mv))
+    }
+}
+
+/// The ways to code vectors, and those that take few bits instead of them. `find` returns the
+/// candidates for references. Each choice has what it takes in bits.
+pub fn options(
+    wanted: &Vectors,
+    find: impl Fn([i8; 2]) -> Vec<[Mv; 2]>,
+) -> Vec<(Motion, Vectors, f32)> {
+    let refs = wanted.refs;
+    let mut options: Vec<(Motion, Vectors, f32)> = Vec::new();
+    // Nothing is better than fewer bits for the same prediction.
+    let mut add = |candidates: [usize; 2], predicted: [Mv; 2], is_new: [bool; 2]| {
+        let mut motion = Motion { refs, candidates, differences: [None; 2] };
+        let mut vectors = Vectors { refs, mvs: predicted };
+        let mut bits = NEAR_BITS[candidates[0]];
+        if refs[1] >= 0 {
+            bits += NEAR_BITS[candidates[1]];
+        }
+        for list in (0..2).filter(|&list| is_new[list]) {
+            let difference =
+                [0, 1].map(|c| (wanted.mvs[list][c] - predicted[list][c]) / STEP * STEP);
+            motion.differences[list] = Some(difference);
+            vectors.mvs[list] = [0, 1].map(|c| predicted[list][c] + difference[c]);
+            bits += NEW_BITS + self::bits(difference) - NEAR_BITS[0];
+        }
+        match options.iter_mut().find(|(_, known, _)| *known == vectors) {
+            Some(known) if known.2 <= bits => {}
+            Some(known) => *known = (motion, vectors, bits),
+            None => options.push((motion, vectors, bits)),
+        }
+    };
+    if refs[1] < 0 {
+        for (i, predicted) in find(refs).into_iter().enumerate() {
+            add([i, 0], predicted, [false; 2]);
+            add([i, 0], predicted, [true, false]);
+        }
+    } else {
+        for (i, predicted) in find(refs).into_iter().enumerate() {
+            add([i, 0], predicted, [true, false]);
+            add([i, 0], predicted, [true; 2]);
+        }
+        let [first, second] = refs.map(|reference| find([reference, -1]));
+        for (i, a) in first.iter().enumerate() {
+            for (j, b) in second.iter().enumerate() {
+                add([i, j], [a[0], b[0]], [false; 2]);
+                add([i, j], [a[0], b[0]], [false, true]);
+            }
+        }
+    }
+    // Of the new vectors, only the one that takes the fewest bits
+    let is_wanted = |vectors: &Vectors| vectors == wanted;
+    if options.iter().any(|(_, vectors, _)| is_wanted(vectors)) {
+        options.retain(|(motion, vectors, _)| {
+            is_wanted(vectors) || refs[1] >= 0 || motion.differences == [None; 2]
+        });
+    }
+    options
+}
+
 /// Vectors are in units of 1/4 sample.
-const STEP: i32 = 2;
+pub const STEP: i32 = 2;
 /// Blocks can start this far outside of the picture.
 const MARGIN: i32 = 8;
 /// How many samples around the picture are stored
@@ -128,6 +207,47 @@ impl Reference {
 pub const NEW_BITS: f32 = 2.1;
 pub const NEAR_BITS: [f32; 2] = [1.4, 2.2];
 
+/// About how many bits it takes to say which references a block has. This depends on those of the
+/// blocks around.
+pub struct ReferenceBits {
+    /// To have one reference or two
+    compound: [f32; 2],
+    /// Not to have a reference, and to have it
+    flags: Vec<[f32; 2]>,
+}
+
+impl ReferenceBits {
+    /// `near` are the references of the blocks at the lower left and the upper right. `count` is
+    /// that of the frame.
+    pub fn new(near: [[i8; 2]; 2], count: usize, reference_select: bool) -> Self {
+        let uses = |r: usize| near.iter().flatten().filter(|&&near| near == r as i8).count();
+        let flag = |r: usize| match uses(r).cmp(&(r + 1..count).map(uses).sum()) {
+            Ordering::Less => [0.5, 1.8],
+            Ordering::Equal => [1.0, 1.0],
+            Ordering::Greater => [1.8, 0.5],
+        };
+        let compound = match near.iter().filter(|refs| refs[1] >= 0).count() {
+            _ if !reference_select => [0.0; 2],
+            0 => [0.3, 2.4],
+            1 => [0.8, 1.2],
+            _ => [1.6, 0.6],
+        };
+        Self { compound, flags: (0..count - 1).map(flag).collect() }
+    }
+
+    /// For a block with one reference
+    pub fn single(&self, reference: usize) -> f32 {
+        let before: f32 = self.flags.iter().take(reference).map(|flag| flag[0]).sum();
+        self.compound[0] + before + self.flags.get(reference).map_or(0.0, |flag| flag[1])
+    }
+
+    /// For a block with two references
+    pub fn pair(&self, [first, second]: [usize; 2]) -> f32 {
+        let bits = |(r, flag): (usize, &[f32; 2])| flag[usize::from(r == first || r == second)];
+        self.compound[1] + self.flags.iter().enumerate().take(second + 1).map(bits).sum::<f32>()
+    }
+}
+
 /// About how many bits a difference of motion vectors takes.
 pub fn bits(difference: Mv) -> f32 {
     match difference.map(|v| (v / STEP).abs()).iter().sum::<i32>() {
@@ -177,9 +297,9 @@ impl<'a> Search<'a> {
         self.starts[y / SUPERBLOCK * self.columns + x / SUPERBLOCK]
     }
 
-    /// Finds a vector near one of `starts` for a block. The first of them is what the difference
+    /// Finds a vector near one of `starts` for a block, and its cost. The first of them is what the difference
     /// will be coded to.
-    pub fn block(&self, at: (usize, usize), size: (usize, usize), starts: &[Mv]) -> Mv {
+    pub fn block(&self, at: (usize, usize), size: (usize, usize), starts: &[Mv]) -> (f32, Mv) {
         let source = &self.source.data[at.1 * self.source.stride + at.0..];
         let predicted = starts[0];
         let cost = |mv: Mv| {
@@ -217,6 +337,59 @@ impl<'a> Search<'a> {
                     }
                 }
                 if !found {
+                    break;
+                }
+            }
+        }
+        best
+    }
+}
+
+impl Search<'_> {
+    /// Improves a vector of a block that is the average of two predictions. `other` is the other
+    /// one, and `candidates` are what the difference can be coded to.
+    pub fn with_other(
+        &self,
+        at: (usize, usize),
+        (w, h): (usize, usize),
+        other: &[u16],
+        candidates: &[Mv],
+        start: Mv,
+    ) -> Mv {
+        let source =
+            self.source.data[at.1 * self.source.stride + at.0..].chunks(self.source.stride);
+        // The error is half of the difference to this.
+        let target = source.zip(other.chunks(w)).take(h);
+        let target: Vec<i32> = target
+            .flat_map(|(source, other)| {
+                source[..w].iter().zip(other).map(|(&s, &o)| 2 * i32::from(s) - i32::from(o))
+            })
+            .collect();
+        let cost = |mv: Mv| {
+            let (samples, stride) = self.reference.block(at, mv);
+            let rows = target.chunks(w).zip(samples.chunks(stride));
+            let row = |(a, b): (&[i32], &[u16])| {
+                a.iter().zip(b).map(|(a, &b)| (a - i32::from(b)).unsigned_abs()).sum::<u32>()
+            };
+            let bits = |candidate: &Mv| bits([0, 1].map(|c| mv[c] - candidate[c]));
+            let bits = candidates.iter().map(bits).fold(f32::INFINITY, f32::min);
+            0.5 * rows.map(row).sum::<u32>() as f32 + self.lambda * bits
+        };
+        let mut best = (cost(start), start);
+        for step in [8, 4, 2] {
+            for _ in 0..2 {
+                let [row, col] = best.1;
+                let before = best.0;
+                for [y, x] in [[0, -1], [0, 1], [-1, 0], [1, 0], [-1, -1], [-1, 1], [1, -1], [1, 1]]
+                {
+                    let mv = [row + y * step, col + x * step];
+                    let mv = self.reference.limited(at, (w, h), mv);
+                    let cost = cost(mv);
+                    if cost < best.0 {
+                        best = (cost, mv);
+                    }
+                }
+                if best.0 == before {
                     break;
                 }
             }
@@ -366,6 +539,6 @@ mod tests {
         let reference = Reference::new(&moved, 8);
         let search = Search::new(&reference, &source, 1.0, None).unwrap();
         let starts = search.starts((64, 64));
-        assert_eq!(search.block((64, 64), (32, 32), &starts), [-24 * 8, 40 * 8]);
+        assert_eq!(search.block((64, 64), (32, 32), &starts).1, [-24 * 8, 40 * 8]);
     }
 }

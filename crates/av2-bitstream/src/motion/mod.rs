@@ -2,12 +2,14 @@
 //!
 //! This runs after the symbols of a frame are parsed, because it needs the final
 //! motion of the reference frames, and before its samples are predicted.
+mod candidates;
 mod field;
 mod stack;
 mod warp;
 
 use crate::{inter_mode::*, motion_mode, ref_frame::*, *};
 use av2_dsp::inter::wedge_mask;
+pub use candidates::MotionCandidates;
 pub use field::MotionField;
 use field::{Trajectories, project};
 use stack::{Target, lower_precision};
@@ -339,6 +341,15 @@ pub struct BlockDeriver<'d, 'a> {
 impl<'d, 'a> BlockDeriver<'d, 'a> {
     pub fn new(deriver: &'d MotionDeriver<'a>) -> Self {
         let MotionDeriver { frame, header, motion, trajectories } = deriver;
+        Self::of(frame, header, motion, trajectories)
+    }
+
+    fn of(
+        frame: &'d CodedFrame,
+        header: &'d InterHeader,
+        motion: &'d FrameMotion,
+        trajectories: &'d Trajectories<'a>,
+    ) -> Self {
         Self {
             frame,
             header,

@@ -1,0 +1,69 @@
+//! Chooses the parameters of the in-loop filters by trying them.
+use av2_bitstream::{CdefParams, CdefStrength, CodedFrame, FrameHeader};
+use av2_decoder::filter;
+use av2_dsp::plane::Plane;
+use rayon::prelude::*;
+use std::sync::Arc;
+
+/// Adds the filters to the header of a frame. `planes` are its samples without them.
+pub fn choose(frame: &CodedFrame, planes: &[Plane; 3], source: &[Plane; 3]) -> FrameHeader {
+    let mut header = FrameHeader::clone(&frame.header);
+    // Filters the planes for each header, and returns the squared errors of each plane.
+    let run = |planes: &[Plane], headers: Vec<FrameHeader>| -> Vec<(Vec<Plane>, [u64; 3])> {
+        let run = |header: FrameHeader| {
+            let mut frame = frame.clone();
+            frame.header = Arc::new(header);
+            let filtered = filter(&frame, planes.to_vec(), &None, &mut |_, _| ()).planes;
+            let errors = std::array::from_fn(|i| squared_errors(&filtered[i], &source[i]));
+            (filtered, errors)
+        };
+        headers.into_par_iter().map(run).collect()
+    };
+    let best = |results: &[(Vec<Plane>, [u64; 3])], planes: std::ops::Range<usize>| {
+        let error = |i: &usize| results[*i].1[planes.clone()].iter().sum::<u64>();
+        (0..results.len()).min_by_key(error).unwrap_or(0)
+    };
+
+    const DEBLOCK_DELTAS: [i32; 6] = [0, 1, -1, 2, -2, -4];
+    let with_deblock = |delta: i32| {
+        let mut header = header.clone();
+        (header.deblock, header.deblock_delta_q, header.cdef) = ([true; 4], [delta; 4], None);
+        header
+    };
+    let results = run(planes, DEBLOCK_DELTAS.map(with_deblock).to_vec());
+    let chosen: [usize; 3] = std::array::from_fn(|i| best(&results, i..i + 1));
+    let deltas = [chosen[0], chosen[0], chosen[1], chosen[2]].map(|i| DEBLOCK_DELTAS[i]);
+    let deblocked: Vec<Plane> = (0..3).map(|i| results[chosen[i]].0[i].clone()).collect();
+
+    // The primary strengths, then the secondary ones
+    const PRIMARY: [u8; 9] = [0, 1, 2, 3, 4, 6, 8, 11, 15];
+    let damping = 3 + (header.quant.base_q_idx / 64).clamp(0, 3) as u8;
+    let with_cdef = |strength: CdefStrength| {
+        let mut header = header.clone();
+        header.deblock = [false; 4];
+        header.cdef = Some(CdefParams { damping, on_skip_txfm: true, strengths: vec![strength] });
+        header
+    };
+    let mut strength = CdefStrength { y_pri: 0, y_sec: 0, uv_pri: 0, uv_sec: 0 };
+    let primary = PRIMARY.map(|v| CdefStrength { y_pri: v, uv_pri: v, ..strength });
+    let results = run(&deblocked, primary.map(with_cdef).to_vec());
+    strength.y_pri = PRIMARY[best(&results, 0..1)];
+    strength.uv_pri = PRIMARY[best(&results, 1..3)];
+    let secondary = [0, 1, 2, 4].map(|v| CdefStrength { y_sec: v, uv_sec: v, ..strength });
+    let results = run(&deblocked, secondary.map(with_cdef).to_vec());
+    strength.y_sec = secondary[best(&results, 0..1)].y_sec;
+    strength.uv_sec = secondary[best(&results, 1..3)].uv_sec;
+
+    header.deblock = [true; 4];
+    header.deblock_delta_q = deltas;
+    let has_cdef = [strength.y_pri, strength.y_sec, strength.uv_pri, strength.uv_sec] != [0; 4];
+    header.cdef =
+        has_cdef.then(|| CdefParams { damping, on_skip_txfm: true, strengths: vec![strength] });
+    header
+}
+
+fn squared_errors(a: &Plane, b: &Plane) -> u64 {
+    let rows = a.data.chunks(a.stride).zip(b.data.chunks(b.stride)).take(b.height);
+    let square = |(a, b): (&u16, &u16)| u64::from(a.abs_diff(*b)).pow(2);
+    rows.map(|(a, b)| a[..b.len().min(a.len())].iter().zip(b).map(square).sum::<u64>()).sum()
+}

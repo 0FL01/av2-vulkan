@@ -1,6 +1,7 @@
 //! Encodes a Y4M file with 4:2:0 chroma:
-//! `av2enc <input.y4m> <output.obu> <base_q_idx> [frames] [key frame interval]`.
-//! Without an interval, only the first frame is a key frame. `AV2_ENC_GPU=1` searches motion
+//! `av2enc <input.y4m> <output.obu> <base_q_idx> [frames] [key frame interval] [group]`.
+//! Without an interval, or with 0, only the first frame is a key frame. A group is how many
+//! pictures are coded together, 1 if it is missing. `AV2_ENC_GPU=1` searches motion
 //! vectors on the GPU; the output is the same.
 use av2_dsp::plane::Plane;
 use av2_encoder::{Encoder, Picture, Settings};
@@ -63,7 +64,8 @@ fn main() -> Result<(), Error> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [input, output, q_index, rest @ ..] = &args[..] else {
         return Err(
-            "usage: av2enc <input.y4m> <output.obu> <base_q_idx> [frames] [key interval]".into()
+            "usage: av2enc <input.y4m> <output.obu> <base_q_idx> [frames] [key interval] [group]"
+                .into(),
         );
     };
     let limit = rest.first().map_or(Ok(usize::MAX), |frames| frames.parse())?;
@@ -71,19 +73,28 @@ fn main() -> Result<(), Error> {
     let mut output = BufWriter::new(File::create(output)?);
     let format @ (width, height, bit_depth) = read_header(&mut input)?;
     let key_interval = rest.get(1).map_or(Ok(0), |interval| interval.parse())?;
-    let settings = Settings { q_index: q_index.parse()?, key_interval };
+    let group = rest.get(2).map_or(Ok(1), |group| group.parse())?;
+    let settings = Settings { q_index: q_index.parse()?, key_interval, group };
     let mut encoder = Encoder::new((width, height), bit_depth, settings)?;
     if std::env::var_os("AV2_ENC_GPU").is_some_and(|v| v != "0") {
         encoder.use_device(&av2_gpu::Context::new()?)?;
     }
     let (mut count, mut bytes, mut time) = (0, 0, Duration::ZERO);
-    while count < limit {
-        let Some(picture) = read_picture(&mut input, format)? else { break };
+    loop {
+        let picture = if count < limit { read_picture(&mut input, format)? } else { None };
         let start = Instant::now();
-        let encoded = encoder.encode(&picture)?;
+        let encoded = match &picture {
+            Some(picture) => encoder.push(picture)?,
+            None => encoder.finish()?,
+        };
         time += start.elapsed();
-        output.write_all(&encoded.data)?;
-        bytes += encoded.data.len();
+        for encoded in encoded {
+            output.write_all(&encoded.data)?;
+            bytes += encoded.data.len();
+        }
+        if picture.is_none() {
+            break;
+        }
         count += 1;
     }
     output.flush()?;

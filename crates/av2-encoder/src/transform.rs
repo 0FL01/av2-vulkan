@@ -6,7 +6,21 @@ use std::sync::OnceLock;
 /// The matrix that undoes a transform of the decoder, one row for each frequency. Nearly
 /// orthonormal.
 fn matrix(kind: Tx1d, n: usize) -> &'static [f32] {
-    static MATRICES: [OnceLock<Vec<f32>>; 12] = [const { OnceLock::new() }; 12];
+    &matrices(kind, n)[0]
+}
+
+/// The columns of the matrix
+fn transposed(kind: Tx1d, n: usize) -> impl Iterator<Item = &'static [f32]> {
+    matrices(kind, n)[1].chunks_exact(n)
+}
+
+fn add_scaled(out: &mut [f32], values: &[f32], factor: f32) {
+    out.iter_mut().zip(values).for_each(|(out, value)| *out += value * factor);
+}
+
+/// The matrix and the same one with rows and columns exchanged
+fn matrices(kind: Tx1d, n: usize) -> &'static [Vec<f32>; 2] {
+    static MATRICES: [OnceLock<[Vec<f32>; 2]>; 12] = [const { OnceLock::new() }; 12];
     let index = match kind {
         Tx1d::Dct => 0,
         Tx1d::Adst => 1,
@@ -20,7 +34,9 @@ fn matrix(kind: Tx1d, n: usize) -> &'static [f32] {
             let square: f32 = row.iter().map(|&v| f32::from(v).powi(2)).sum();
             row.iter().map(move |&v| f32::from(v) * 64.0 * (n as f32).sqrt() / square)
         });
-        rows.collect()
+        let matrix: Vec<f32> = rows.collect();
+        let transposed = (0..n * n).map(|i| matrix[i % n * n + i / n]).collect();
+        [matrix, transposed]
     })
 }
 
@@ -37,7 +53,7 @@ pub fn coefficient_scale(size: TxSize) -> f32 {
 
 /// Transforms a residual of `size.dims()`. The result has `size.coded_dims()`. Also returns the
 /// sum of the squares of what is lost, because large blocks lose the high frequencies.
-pub fn forward(size: TxSize, (row, col): (Tx1d, Tx1d), residual: &[f32]) -> (Vec<f32>, f32) {
+pub fn forward(size: TxSize, (row_kind, col): (Tx1d, Tx1d), residual: &[f32]) -> (Vec<f32>, f32) {
     let ((full_w, full_h), (w, h)) = (size.dims(), size.coded_dims());
     debug_assert_eq!(residual.len(), full_w * full_h);
     let (step_x, step_y) = (full_w / w, full_h / h);
@@ -51,18 +67,15 @@ pub fn forward(size: TxSize, (row, col): (Tx1d, Tx1d), residual: &[f32]) -> (Vec
     let energy = |values: &[f32]| values.iter().map(|v| v * v).sum::<f32>();
     let lost = if step_x * step_y > 1 { energy(residual) - energy(&input) } else { 0.0 };
     let mut rows = vec![0.0; w * h];
-    let matrix = matrix(row, w);
     for (row, out) in input.chunks_exact(w).zip(rows.chunks_exact_mut(w)) {
-        for (out, basis) in out.iter_mut().zip(matrix.chunks_exact(w)) {
-            *out = row.iter().zip(basis).map(|(a, b)| a * b).sum();
+        for (value, factors) in row.iter().zip(transposed(row_kind, w)) {
+            add_scaled(out, factors, *value);
         }
     }
     let mut result = vec![0.0; w * h];
     for (out, basis) in result.chunks_exact_mut(w).zip(self::matrix(col, h).chunks_exact(h)) {
         for (row, factor) in rows.chunks_exact(w).zip(basis) {
-            for (out, value) in out.iter_mut().zip(row) {
-                *out += value * factor;
-            }
+            add_scaled(out, row, *factor);
         }
     }
     (result, lost.max(0.0))

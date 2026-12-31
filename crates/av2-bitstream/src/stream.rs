@@ -107,6 +107,26 @@ impl From<&FrameTask> for FrameIds {
 }
 
 impl CodedFrame {
+    /// A frame that an encoder knows without a stream. Its references are missing.
+    pub fn of_encoder(
+        seq: &Arc<SequenceHeader>,
+        header: &Arc<FrameHeader>,
+        parsed: ParsedFrame,
+    ) -> Self {
+        Self {
+            id: 0,
+            sequence: seq.clone(),
+            header: header.clone(),
+            color: Default::default(),
+            timing: None,
+            sar: None,
+            parsed,
+            refs: Default::default(),
+            motion: Arc::new(MotionSource(Arc::new(SharedMotion::new(header)))),
+            pool: FramePool::default(),
+        }
+    }
+
     /// The frame that `ref_frame_idx[index]` refers to.
     pub fn reference(&self, index: usize) -> Option<&Arc<RefFrame>> {
         reference(&self.header, &self.refs, index)
@@ -322,6 +342,16 @@ impl StreamParser {
     /// The reference slots. Frames that are in none of them can be dropped.
     pub fn refs(&self) -> &RefSlots {
         &self.refs
+    }
+
+    /// Reads the header at the start of a tile group that could follow, for an encoder.
+    pub fn peek_header(&self, obu: &Obu) -> Result<FrameHeader> {
+        let seq = self.sequence()?;
+        let r = &mut BitReader::new(obu.payload);
+        if !obu.header.obu_type.is_tile_group() || !r.flag()? {
+            return Err(Error::Invalid("not the start of a frame"));
+        }
+        FrameHeader::parse(r, &self.context(&seq, obu))
     }
 
     /// Reads one OBU and decodes the symbols in it. The events have to be handled in order.

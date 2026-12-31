@@ -74,8 +74,8 @@ Ordered by current plan.
      block records to trim CPU `prep`.
 
 2. **Encoder: reach at least parity with AVM `avmenc` per bit.** PARTIAL: at the fastest
-   setting of AVM, luma needs 2 to 9% less data and chroma 1 to 24% less on small parts of a
-   film. Its slower settings are still ahead. Numbers and the next steps are in docs/encoder.md.
+   setting of AVM without lookahead, luma needs 15 to 20% less data and chroma 4 to 34% less on
+   small parts of a film. With lookahead, AVM's fastest setting is still 13% ahead for luma. Numbers and the next steps are in docs/encoder.md.
 
 3. **FFmpeg integration & real-world transcode test.** DONE:
    FFmpeg 7.1 builds and links against `libav2` via

@@ -84,34 +84,25 @@ pub fn forward(size: TxSize, secondary: &Secondary, coefs: &[f32]) -> (Vec<f32>,
     let (w, h) = size.coded_dims();
     let kernel = Kernel::new(size, secondary);
     let count = count(size, secondary.adst);
-    let mut rest = [0.0; 48];
-    let len = kernel.outputs();
-    for (i, value) in rest[..len].iter_mut().enumerate() {
-        let (row, col) = kernel.position(i);
-        *value = coefs[row * w + col];
-    }
-    let energy = |values: &[f32]| values.iter().map(|v| v * v).sum::<f32>();
-    let outside = energy(coefs) - energy(&rest[..len]);
-    // The weights are rounded, so the second time finds what the first one missed.
-    let mut found = [0.0; 32];
-    for _ in 0..2 {
-        let mut sums = [0.0; 32];
-        for (j, sum) in sums[..count].iter_mut().enumerate() {
-            let pairs = rest[..len].iter().zip(kernel.weights(j));
-            *sum = pairs.map(|(v, &w)| v * f32::from(w)).sum::<f32>() / 128.0;
-        }
-        for (j, sum) in sums[..count].iter().enumerate() {
-            found[j] += sum;
-            for (value, &weight) in rest[..len].iter_mut().zip(kernel.weights(j)) {
-                *value -= sum * f32::from(weight) / 128.0;
-            }
-        }
-    }
+    let mut rest = kernel.gather(w, coefs);
+    let outside = energy(coefs) - energy(&rest);
+    let found = kernel.forward(count, &mut rest);
     let mut result = vec![0.0; w * h];
     for (&pos, value) in scan(w.ilog2(), h.ilog2(), TxClass::TwoD).iter().zip(&found[..count]) {
         result[usize::from(pos)] = *value;
     }
-    (result, outside.max(0.0) + energy(&rest[..len]))
+    (result, outside.max(0.0) + energy(&rest))
+}
+
+/// The coefficients of [`forward`] in the order of the kernel, and then zeros.
+pub fn coefficients(size: TxSize, secondary: &Secondary, coefs: &[f32]) -> [f32; 32] {
+    let kernel = Kernel::new(size, secondary);
+    let mut rest = kernel.gather(size.coded_dims().0, coefs);
+    kernel.forward(count(size, secondary.adst), &mut rest)
+}
+
+fn energy(values: &[f32]) -> f32 {
+    values.iter().map(|v| v * v).sum()
 }
 
 struct Kernel {
@@ -139,6 +130,50 @@ impl Kernel {
     /// How many coefficients of the primary transform there are
     fn outputs(&self) -> usize {
         if self.large { 48 } else { 16 }
+    }
+
+    /// The coefficients of the primary transform that the secondary one covers, and then zeros
+    fn gather(&self, width: usize, coefs: &[f32]) -> [f32; 48] {
+        let mut values = [0.0; 48];
+        for (i, value) in values[..self.outputs()].iter_mut().enumerate() {
+            let (row, col) = self.position(i);
+            *value = coefs[row * width + col];
+        }
+        values
+    }
+
+    /// The first `count` coefficients of the secondary transform. Subtracts from `rest` what they
+    /// stand for.
+    fn forward(&self, count: usize, rest: &mut [f32; 48]) -> [f32; 32] {
+        // The weights are rounded, so the second time finds what the first one missed.
+        let mut found = [0.0; 32];
+        for _ in 0..2 {
+            let sums = self.apply(count, rest);
+            for (j, sum) in sums[..count].iter().enumerate() {
+                found[j] += sum;
+                for (value, &weight) in rest.iter_mut().zip(self.weights(j)) {
+                    *value -= sum * f32::from(weight) / 128.0;
+                }
+            }
+        }
+        found
+    }
+
+    /// The products of values with the first `count` rows of weights
+    fn apply(&self, count: usize, values: &[f32; 48]) -> [f32; 32] {
+        const LANES: usize = 8;
+        let mut result = [0.0; 32];
+        for (j, result) in result[..count].iter_mut().enumerate() {
+            let mut sums = [0.0f32; LANES];
+            let weights = self.weights(j).as_chunks::<LANES>().0;
+            for (values, weights) in values.as_chunks::<LANES>().0.iter().zip(weights) {
+                for i in 0..LANES {
+                    sums[i] += values[i] * f32::from(weights[i]);
+                }
+            }
+            *result = sums.iter().sum::<f32>() / 128.0;
+        }
+        result
     }
 
     /// The weights of a coefficient of the secondary transform

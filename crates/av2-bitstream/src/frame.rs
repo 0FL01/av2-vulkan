@@ -1,7 +1,5 @@
 //! Frame headers and tile groups, sections 5.18 to 5.20.1.
-use crate::inter_header::{
-    HeaderContext, InterHeader, REFS_PER_FRAME, RESTRICTED, TipFrameMode, motion_mode,
-};
+use crate::inter_header::{HeaderContext, InterHeader, RESTRICTED, TipFrameMode, motion_mode};
 use crate::sequence::{ceil_log2, parse_segment_features};
 use crate::tables::lookup::PC_WIENER_SUB_CLASSIFY2;
 use crate::{
@@ -506,9 +504,10 @@ impl FrameHeader {
         Ok(h)
     }
 
-    /// An inter frame of the largest size that refers to the last frame, which every frame stores
-    /// in the first slot. It has one tile and none of the optional tools. Motion vectors are in
-    /// units of 1/4 sample.
+    /// What an encoder has to choose for an inter frame of the largest size. It has one tile and
+    /// none of the optional tools. Motion vectors are in units of 1/4 sample. The references are
+    /// unknown until a parser reads the header; see
+    /// [`StreamParser::peek_header`](crate::StreamParser::peek_header).
     pub fn simple_inter_frame(
         seq: &SequenceHeader,
         base_q_idx: i32,
@@ -517,20 +516,7 @@ impl FrameHeader {
         let mut h = Self::simple_key_frame(seq, base_q_idx)?;
         h.frame_type = FrameType::Inter;
         h.order_hint = order_hint;
-        h.refresh_frame_flags = 1;
-        let mut order_hints = [0; REFS_PER_FRAME];
-        order_hints[0] = order_hint - 1;
-        let mut frame_distance = [0; REFS_PER_FRAME];
-        frame_distance[0] = 1;
-        h.inter = Some(InterHeader {
-            ref_frame_idx: vec![0],
-            order_hints,
-            frame_distance,
-            disable_cross_frame_cdf_init: true,
-            max_drl_bits: seq.max_drl_bits,
-            mv_precision: 5,
-            ..Default::default()
-        });
+        h.inter = Some(InterHeader { mv_precision: 5, ..Default::default() });
         Ok(h)
     }
 

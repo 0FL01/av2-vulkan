@@ -1,14 +1,14 @@
 //! Turns the decisions of an encoder into the symbols of a tile, and these into its data.
 use crate::block::{
     BlockSize, Cfl,
-    inter_mode::{NEARMV, NEWMV},
+    inter_mode::{NEAR_NEARMV, NEAR_NEWMV, NEARMV, NEW_NEARMV, NEW_NEWMV, NEWMV},
 };
 use crate::symbol_writer::Replay;
 use crate::tile_data::{
     DEFAULT_MODE_LIST_UV, LF_NUM_BASE_LEVELS, MV_PRECISION_EIGHTH_PEL, NUM_BASE_LEVELS,
     TileContext, allowed_halves, intra_y_mode, max_level, parse_tile,
 };
-use crate::{Cdfs, FrameHeader, ParsedFrame, RefSlots, Result, SequenceHeader};
+use crate::{Cdfs, FrameHeader, InterHeader, ParsedFrame, RefSlots, Result, SequenceHeader};
 use av2_dsp::intra::mode;
 use av2_dsp::scan::{TxClass, scan};
 use av2_dsp::transform::TxSize;
@@ -42,13 +42,24 @@ pub struct LumaTransform {
     pub secondary: Option<(u8, u8, usize)>,
 }
 
-/// How a block gets its motion vector.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Motion {
-    /// That of a candidate from the blocks around
-    Near { candidate: usize },
-    /// The sum of a candidate and a difference in units of 1/8 sample: row, column
-    New { candidate: usize, difference: [i32; 2] },
+/// The luma modes of an intra block that take the fewest symbols, as values of IntraJointMode. The
+/// first seven take the least. `near` are the values of the blocks at the lower left and the upper
+/// right.
+pub fn likely_y_modes(size: BlockSize, near: [u8; 2]) -> impl Iterator<Item = u8> {
+    (0..13).filter_map(move |index| intra_y_mode(index, size, near).ok())
+}
+
+/// How a block gets its motion vectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Motion {
+    /// The second is -1 if there is only one, and more than the first otherwise.
+    pub refs: [i8; 2],
+    /// ref_mv_idx: which candidates are used. If the second vector is new and the first is not, or
+    /// both are not, each has its own list and index. Else only the first index counts.
+    pub candidates: [usize; 2],
+    /// What is added to the candidate, in units of 1/8 sample: row, column. Without it, the vector
+    /// is that of the candidate.
+    pub differences: [Option<[i32; 2]>; 2],
 }
 
 impl TileSymbols {
@@ -137,23 +148,60 @@ impl TileSymbols {
         self.push(skip.into());
     }
 
-    /// The motion vector of a block that refers to one frame. Needs a frame with one reference
-    /// and without warped motion, whose blocks choose one of two candidates.
-    pub fn motion(&mut self, motion: Motion, precision: u8) {
-        match motion {
-            Motion::Near { candidate } => {
-                self.push(0);
-                self.push(candidate);
+    /// The references and the motion vectors of a block. Needs a frame without warped motion,
+    /// whose blocks have at least 8x8 samples.
+    pub fn motion(&mut self, header: &InterHeader, motion: &Motion) {
+        let Motion { refs, candidates, differences } = *motion;
+        let compound = refs[1] >= 0;
+        if header.reference_select {
+            self.push(compound.into());
+        }
+        let last = header.num_refs() - 1;
+        if compound {
+            let mut found = 0;
+            for frame in 0..last {
+                if found == 2 {
+                    break;
+                }
+                let used = refs[found] as usize == frame;
+                // The first is one of the first three, and leaves one for the second.
+                if found == 1 || frame != 2 && frame + 1 != last {
+                    self.push(used.into());
+                }
+                found += usize::from(used);
             }
-            Motion::New { candidate, difference } => {
-                self.push(usize::from(NEWMV - NEARMV));
-                self.push(candidate);
-                self.mv_difference(difference, precision);
+        } else {
+            for frame in 0..last.min(refs[0] as usize + 1) {
+                self.push(usize::from(refs[0] as usize == frame));
             }
+        }
+        let is_new = differences.map(|difference| difference.is_some());
+        let mut lists = 1;
+        if compound {
+            // Not JOINT_NEWMV
+            self.push(0);
+            let mode = match is_new {
+                [false, false] => NEAR_NEARMV,
+                [false, true] => NEAR_NEWMV,
+                [true, false] => NEW_NEARMV,
+                [true, true] => NEW_NEWMV,
+            };
+            self.push(usize::from(mode - NEAR_NEARMV));
+            lists += usize::from(!is_new[0]);
+        } else {
+            self.push(if is_new[0] { usize::from(NEWMV - NEARMV) } else { 0 });
+        }
+        for &candidate in &candidates[..lists] {
+            self.unary(candidate, header.max_drl_bits.into());
+        }
+        let new = || differences.into_iter().flatten();
+        new().for_each(|difference| self.mv_difference(difference, header.mv_precision));
+        for value in new().flatten().filter(|&value| value != 0) {
+            self.push(usize::from(value < 0));
         }
     }
 
-    /// The counterpart of read_mv() and of the signs in assign_mv()
+    /// The counterpart of read_mv()
     fn mv_difference(&mut self, difference: [i32; 2], precision: u8) {
         let shift = MV_PRECISION_EIGHTH_PEL - precision;
         let [row, col] = difference.map(|v| (v.unsigned_abs() >> shift) as usize);
@@ -192,11 +240,6 @@ impl TileSymbols {
             }
             if row != col {
                 self.push(usize::from(col > row));
-            }
-        }
-        for value in difference {
-            if value != 0 {
-                self.push(usize::from(value < 0));
             }
         }
     }
