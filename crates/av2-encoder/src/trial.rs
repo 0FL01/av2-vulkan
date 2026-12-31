@@ -2,11 +2,16 @@
 //! blocks about like a decoder does, so that each has the right samples around it. This plans when
 //! each block is tried.
 use crate::SUPERBLOCK;
-use crate::analysis::{self, Area, Chroma, Modes, mode_and_angle, site};
+use crate::analysis::{self, Area, Chroma, mode_and_angle, site};
 use av2_bitstream::{BlockSize, Cfl, Partition};
 use av2_dsp::{intra::Site, intra::mode, plane::Plane};
 use av2_gpu::{NO_PLACE, TrialBlock, TrialNode, TrialOutput, TrialStep, TrialWay};
 use rayon::prelude::*;
+
+/// How many of the ways to divide a square that a device tried are compared exactly, and how much
+/// they may cost compared to the best by its estimate
+const MOST_WAYS: usize = 4;
+const MOST_LOSS: f32 = 1.1;
 
 /// How an area may be divided
 #[derive(Clone, Debug)]
@@ -21,15 +26,19 @@ pub enum Shape {
 /// A superblock or a part of it whose division and modes are known
 #[derive(Clone, Debug)]
 pub enum Planned {
-    Block(Area, Modes),
-    Parts(BlockSize, Partition, Vec<Planned>),
+    /// With the modes that are worth a trial, the most likely first
+    Block(Area, Vec<(u8, i8)>, Vec<Option<Chroma>>),
+    /// With the bits that the division takes
+    Parts(BlockSize, Partition, f32, Vec<Planned>),
+    /// Ways that cost about the same by the estimates of the device
+    Best(Area, Vec<Planned>),
 }
 
 /// A shape with the numbers of its blocks and nodes
 enum Numbered {
     Block(Area, usize),
-    Parts(BlockSize, Partition, Vec<Numbered>),
-    Best(usize, Vec<Numbered>),
+    Parts(BlockSize, Partition, f32, Vec<Numbered>),
+    Best(Area, usize, Vec<Numbered>),
 }
 
 /// The blocks and nodes of a superblock with the steps in which they are done, which count from its
@@ -37,10 +46,12 @@ enum Numbered {
 #[derive(Default)]
 struct Order {
     blocks: Vec<(usize, TrialBlock)>,
-    /// With the ways, and the blocks and nodes in each
-    nodes: Vec<(usize, TrialNode, Vec<(TrialWay, Vec<Item>)>)>,
+    nodes: Vec<(usize, TrialNode, Vec<Tried>)>,
     places: usize,
 }
+
+/// A way to divide a square, and the blocks and nodes in it
+type Tried = (TrialWay, Vec<Item>);
 
 #[derive(Clone, Copy)]
 enum Item {
@@ -115,7 +126,12 @@ impl Order {
                     let area = ((x + offset.0, y + offset.1), size);
                     self.add(planes, shape, area, now, used, path)
                 };
-                Numbered::Parts(size, *partition, parts.iter().zip(areas).map(part).collect())
+                Numbered::Parts(
+                    size,
+                    *partition,
+                    *bits,
+                    parts.iter().zip(areas).map(part).collect(),
+                )
             }
             Shape::Best(ways) if ways.len() == 1 => {
                 self.add(planes, &ways[0], ((x, y), size), now, used, path)
@@ -162,7 +178,7 @@ impl Order {
                 };
                 self.nodes.push((end, node, tried));
                 path.items.push(Item::Node(number));
-                Numbered::Best(number, numbered)
+                Numbered::Best(((x, y), size), number, numbered)
             }
         }
     }
@@ -199,6 +215,12 @@ fn sort(steps: &[usize], count: usize) -> (Vec<usize>, Vec<usize>) {
     };
     let moved = steps.iter().map(place).collect();
     (starts, moved)
+}
+
+/// The different modes in a word, which has the best one more often
+fn modes(word: u32) -> impl Iterator<Item = u8> {
+    let modes = word.to_le_bytes();
+    (0..4).filter(move |&i| i == 0 || modes[i] != modes[0]).map(move |i| modes[i])
 }
 
 impl Schedule {
@@ -300,36 +322,63 @@ impl Schedule {
         }
     }
 
-    /// The best superblocks
-    pub fn planned(&self, output: &TrialOutput) -> Vec<Planned> {
+    /// The superblocks that are left to compare. `lambda` is what a bit costs.
+    pub fn planned(&self, output: &TrialOutput, lambda: f32) -> Vec<Planned> {
         let shapes = self.shapes.iter().zip(&self.first);
-        shapes.map(|(shape, first)| self.best(output, shape, first)).collect()
+        shapes.map(|(shape, first)| self.best(output, shape, first, lambda)).collect()
     }
 
-    fn best(&self, output: &TrialOutput, shape: &Numbered, first: &[usize; 2]) -> Planned {
+    fn best(
+        &self,
+        output: &TrialOutput,
+        shape: &Numbered,
+        first: &[usize; 2],
+        lambda: f32,
+    ) -> Planned {
         match shape {
             Numbered::Block(area, number) => {
                 let [luma, chroma] = output.chosen[self.moved[0][first[0] + number]];
-                let (y_mode, angle_delta) = mode_and_angle(luma as u8);
-                let chroma = match chroma {
-                    0 => Chroma::Mode(mode::DC),
-                    1 => Chroma::Mode(mode::SMOOTH),
-                    2 => Chroma::Mode(mode::PAETH),
-                    3 => Chroma::Mode(mode::V),
-                    4 => Chroma::Mode(mode::H),
-                    5 => Chroma::Mode(y_mode),
-                    6 => Chroma::FromLuma(Cfl::Derived),
-                    direction => Chroma::FromLuma(Cfl::Multi(direction as u8 - 7)),
+                let luma = modes(luma).map(mode_and_angle).collect();
+                // `None` is the mode of luma.
+                let chroma = modes(chroma).map(|chroma| {
+                    Some(match chroma {
+                        0 => Chroma::Mode(mode::DC),
+                        1 => Chroma::Mode(mode::SMOOTH),
+                        2 => Chroma::Mode(mode::PAETH),
+                        3 => Chroma::Mode(mode::V),
+                        4 => Chroma::Mode(mode::H),
+                        5 => return None,
+                        6 => Chroma::FromLuma(Cfl::Derived),
+                        direction => Chroma::FromLuma(Cfl::Multi(direction - 7)),
+                    })
+                });
+                Planned::Block(*area, luma, chroma.collect())
+            }
+            Numbered::Parts(size, partition, bits, parts) => {
+                let parts =
+                    parts.iter().map(|part| self.best(output, part, first, lambda)).collect();
+                Planned::Parts(*size, *partition, *bits, parts)
+            }
+            Numbered::Best(area, number, ways) => {
+                let number = self.moved[1][first[1] + number];
+                let first_way = self.nodes[number].first_way as usize;
+                let cost = |i: usize| {
+                    let way = &self.ways[first_way + i];
+                    let items = &self.items[way.first_item as usize..][..way.item_count as usize];
+                    let totals = items.iter().map(|&item| output.totals[item as usize]);
+                    totals.sum::<f32>() + way.bits * lambda
                 };
-                Planned::Block(*area, Modes { y_mode, angle_delta, chroma })
-            }
-            Numbered::Parts(size, partition, parts) => {
-                let parts = parts.iter().map(|part| self.best(output, part, first)).collect();
-                Planned::Parts(*size, *partition, parts)
-            }
-            Numbered::Best(number, ways) => {
-                let way = output.ways[self.moved[1][first[1] + number]];
-                self.best(output, &ways[way as usize], first)
+                let mut costs: Vec<_> = (0..ways.len()).map(|i| (cost(i), i)).collect();
+                costs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let limit = MOST_LOSS * costs[0].0;
+                costs.retain(|(cost, _)| *cost <= limit);
+                costs.truncate(MOST_WAYS);
+                let mut best =
+                    costs.iter().map(|&(_, i)| self.best(output, &ways[i], first, lambda));
+                if costs.len() == 1 {
+                    return best.next().expect("there is one");
+                }
+                Planned::Best(*area, best.collect())
             }
         }
     }

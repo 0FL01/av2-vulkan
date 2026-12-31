@@ -27,9 +27,10 @@ struct Trial {
     // of their own. Else NONE.
     uint places[3];
 };
+// The best four of each, from the lowest byte
 struct Chosen {
     uint luma;   // IntraJointMode
-    uint chroma; // index of the candidate
+    uint chroma; // indices of candidates
 };
 struct Node {
     uint position, log2_size; // of the square
@@ -83,6 +84,9 @@ const int ssX = 1, ssY = 1, lumaFilter = 0;
 
 const uint NONE = 0xffffffff;
 const int PLACE = 64 * 64 * 3 / 2;
+
+// Modes that seem to cost more than this times the best are not worth another trial.
+const float MOST_LOSS = 1.3;
 
 Trial trial;
 ivec2 luma_at, luma_size;
@@ -301,11 +305,29 @@ void try_block() {
     luma_size = ivec2(1) << ivec2(trial.size & 255, trial.size >> 8);
 
     int mode = int(gl_WorkGroupID.x);
+    uint best_modes = 0;
     if (decodes) {
-        mode = 0;
-        for (int i = 1; i < modes; i++) {
-            if (mode_costs[costs + i] < mode_costs[costs + mode]) mode = i;
+        vec4 least = vec4(1e30);
+        uvec4 best = uvec4(0);
+        for (int i = 0; i < modes; i++) {
+            float own_cost = mode_costs[costs + i];
+            if (own_cost < least.x) {
+                least = vec4(own_cost, least.xyz);
+                best = uvec4(i, best.xyz);
+            } else if (own_cost < least.y) {
+                least.yzw = vec3(own_cost, least.yz);
+                best.yzw = uvec3(i, best.yz);
+            } else if (own_cost < least.z) {
+                least.zw = vec2(own_cost, least.z);
+                best.zw = uvec2(i, best.z);
+            } else if (own_cost < least.w) {
+                least.w = own_cost;
+                best.w = i;
+            }
         }
+        mode = int(best.x);
+        best = mix(best, best.xxxx, greaterThan(least, vec4(least.x * MOST_LOSS)));
+        best_modes = best.x | best.y << 8 | best.z << 16 | best.w << 24;
     }
     int luma_mode = is_chroma ? int(cell_at(luma_at) & 255) : 0;
     // Small blocks have no filters from luma.
@@ -334,13 +356,13 @@ void try_block() {
     if (is_chroma) {
         if (id == 0) {
             totals[index] += cost;
-            chosen[index].chroma = mode;
+            chosen[index].chroma = best_modes;
         }
         int joint = mode == 5 ? luma_mode : mode == 1 ? 1 : 0;
         if (joint < 1 || joint > 3) return;
     } else if (id == 0) {
         totals[index] = cost + lambda;
-        chosen[index].luma = mode;
+        chosen[index].luma = best_modes;
     }
     ivec2 size = luma_size / 8, at = ivec2(id % 8, id / 8);
     if (all(lessThan(at, size))) {

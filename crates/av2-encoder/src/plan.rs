@@ -87,7 +87,10 @@ fn intra_cost(costs: &[[f32; 2]; INTRA_MODES], lambda: f32) -> f32 {
 
 /// How many ways to divide a square are tried on the device for key frames, by its size: 16, 32 and
 /// 64 samples
-const WAYS: [usize; 3] = [4, 4, 4];
+const WAYS: [usize; 3] = [9, 16, 8];
+
+/// Ways that seem to cost more than this times the best are not tried.
+const MOST_LOSS: f32 = 1.1;
 
 /// Chooses the modes and the division of all superblocks of a key frame on a device.
 pub fn key_superblocks(
@@ -134,7 +137,11 @@ pub fn key_superblocks(
             places: schedule.places,
         })?;
         if decoded.is_some() {
-            return Ok(schedule.planned(&output).into_iter().map(Known::planned).collect());
+            return Ok(schedule
+                .planned(&output, quant.lambda)
+                .into_iter()
+                .map(Known::planned)
+                .collect());
         }
         decoded = Some(output.decoded);
     }
@@ -188,6 +195,8 @@ fn shape(areas: &Areas, costs: Vec<f32>, lambda: f32, ways: [usize; 3]) -> Shape
             list.extend(sums.into_iter().map(division));
         }
         list.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+        let limit = MOST_LOSS * list[0].cost;
+        list.retain(|division| division.cost <= limit);
         list.truncate(ways_of(i).unwrap_or(most));
         lists[i] = list;
     }

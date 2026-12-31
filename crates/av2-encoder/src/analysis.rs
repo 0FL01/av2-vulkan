@@ -251,6 +251,16 @@ pub fn best_from_luma(
     choices.into_iter().map(cost).min_by(|a, b| a.0.total_cmp(&b.0)).expect("there are choices")
 }
 
+/// About how many bits a luma mode takes. `likely` are the likely modes, the best first.
+fn mode_bits(likely: &[u8], (mode, delta): (u8, i8)) -> f32 {
+    match likely.iter().position(|&likely| likely == joint_mode(mode, delta)) {
+        Some(0) => 2.5,
+        Some(..7) => 3.8,
+        Some(_) => 6.0,
+        None => 7.0,
+    }
+}
+
 /// The difference between the source and a prediction in `plane`.
 pub fn residual(source: &Plane, plane: &Plane, site: &Site) -> Vec<f32> {
     let mut residual = Vec::with_capacity(site.w * site.h);
@@ -361,10 +371,14 @@ impl Hasher for Mixer {
 pub type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Mixer>>;
 pub type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<Mixer>>;
 
+/// The best trees for blocks (`true`) and for squares that may be divided, by the blocks of the
+/// superblock before them
+type Cache = HashMap<(bool, Area, Vec<Option<Cell>>), Best>;
+
 /// What is known about the areas of a superblock, which are reached in many ways
 #[derive(Clone, Default)]
 pub struct Known {
-    /// The whole superblock, if only its coefficients are left to find
+    /// The whole superblock, if few ways to code it are left to compare
     planned: Option<Planned>,
     /// The best trees, with the blocks of the superblock before them, their cost and samples
     trees: HashMap<(Area, Vec<Option<Cell>>), Best>,
@@ -866,7 +880,8 @@ impl<'a> Analysis<'a> {
 
     fn superblock(&self, state: &mut State, known: &mut Known, at: (usize, usize)) -> (f32, Tree) {
         if let Some(planned) = &known.planned {
-            return (0.0, self.planned(state, planned));
+            let found = self.planned(state, planned, &mut HashMap::default(), f32::INFINITY);
+            return found.expect("there is no limit");
         }
         let starts: Vec<_> = self.inter.map_or(Vec::new(), |inter| {
             inter.sources.iter().map(|source| source.search.starts(at).to_vec()).collect()
@@ -874,35 +889,141 @@ impl<'a> Analysis<'a> {
         self.tree(state, known, at, BlockSize::B64X64, &starts)
     }
 
-    /// [`Self::search`], unless the result is known.
-    /// Codes a part of a superblock whose division and modes are known.
-    fn planned(&self, state: &mut State, planned: &Planned) -> Tree {
-        let (((x, y), size), mut modes) = match planned {
-            Planned::Block(area, modes) => (*area, *modes),
-            Planned::Parts(size, partition, parts) => {
-                let parts = parts.iter().map(|part| self.planned(state, part)).collect();
-                return Tree::Parts { size: *size, partition: *partition, parts };
+    /// Codes a part of a superblock for which a few modes and divisions are left to compare. Also
+    /// returns the cost, unless it is above a limit.
+    fn planned(
+        &self,
+        state: &mut State,
+        planned: &Planned,
+        cache: &mut Cache,
+        limit: f32,
+    ) -> Option<(f32, Tree)> {
+        let lambda = self.quant.lambda;
+        let (is_block, (at, size)) = match planned {
+            Planned::Block(area, ..) => (true, *area),
+            Planned::Best(area, _) => (false, *area),
+            Planned::Parts(size, partition, bits, parts) => {
+                let (mut cost, mut trees) = (bits * lambda, Vec::new());
+                for part in parts {
+                    if cost >= limit {
+                        return None;
+                    }
+                    let (more, tree) = self.planned(state, part, cache, limit - cost)?;
+                    cost += more;
+                    trees.push(tree);
+                }
+                return Some((
+                    cost,
+                    Tree::Parts { size: *size, partition: *partition, parts: trees },
+                ));
             }
         };
-        let decode = |state: &mut State, modes, planes: Range<usize>| {
-            let choice = Choice::Intra(modes);
-            self.decode_planes(state, (x, y), size, choice, Tried::default(), planes)
-        };
-        let [luma, ..] = decode(state, modes, 0..1);
-        if matches!(modes.chroma, Chroma::FromLuma(_)) {
-            let is_coded = state.field.is_coded(true);
-            let half = (size.width() / 2, size.height() / 2);
-            let site = site(&self.source[1], true, (x / 2, y / 2), half, self.bit_depth, is_coded);
-            let best = best_from_luma(self.source, &mut state.planes, self.quant, size, &site);
-            modes.chroma = Chroma::FromLuma(best.1);
+        let key = (is_block, (at, size), state.field.superblock(at).collect());
+        if let Some((cost, tree, samples)) = cache.get(&key) {
+            paste(&mut state.planes, at, size, samples);
+            state.store(tree);
+            return Some((*cost, tree.clone()));
         }
-        let [_, u, v] = decode(state, modes, 1..3);
-        let levels = Arc::new([luma, u, v]);
-        let tree = Tree::Block { at: (x, y), size, choice: Choice::Intra(modes), levels };
-        state.store(&tree);
-        tree
+        let found = match planned {
+            Planned::Best(_, ways) => {
+                let mut best: Option<Best> = None;
+                for way in ways {
+                    state.field.fill(at, size, None);
+                    let limit = best.as_ref().map_or(limit, |best| best.0);
+                    let Some((cost, tree)) = self.planned(state, way, cache, limit) else {
+                        continue;
+                    };
+                    if cost < limit {
+                        best = Some((cost, tree, copy(&state.planes, at, size)));
+                    }
+                }
+                let (cost, tree, samples) = best?;
+                paste(&mut state.planes, at, size, &samples);
+                state.field.fill(at, size, None);
+                state.store(&tree);
+                (cost, tree)
+            }
+            Planned::Block(_, y_modes, uv_modes) => {
+                self.planned_block(state, (at, size), y_modes, uv_modes)
+            }
+            Planned::Parts(..) => unreachable!("parts are not kept"),
+        };
+        cache.insert(key, (found.0, found.1.clone(), copy(&state.planes, at, size)));
+        Some(found)
     }
 
+    /// Codes an intra block with the best of some modes. `None` is the mode of luma.
+    fn planned_block(
+        &self,
+        state: &mut State,
+        ((x, y), size): Area,
+        y_modes: &[(u8, i8)],
+        uv_modes: &[Option<Chroma>],
+    ) -> (f32, Tree) {
+        let (quant, lambda) = (self.quant, self.quant.lambda);
+        let (w, h) = (size.width(), size.height());
+        let State { planes, field, .. } = &mut *state;
+        let [smooth, uv_smooth] = [false, true].map(|chroma| field.smooth((x, y), chroma));
+        let near = [(x.wrapping_sub(1), y + h - 1), (x + w - 1, y.wrapping_sub(1))];
+        let likely: Vec<u8> = likely_y_modes(size, near.map(|at| field.joint_mode(at))).collect();
+        let luma =
+            site(&self.source[0], false, (x, y), (w, h), self.bit_depth, field.is_coded(false));
+        let tx = tx_size(&luma);
+        let code = |&mode: &(u8, i8)| {
+            let (cost, levels) =
+                self.with_mode(&mut planes[0], 0, &luma, mode, smooth, |residual| {
+                    quant.code_luma(tx, Some(mode), residual)
+                });
+            (cost + lambda * mode_bits(&likely, mode), mode, levels)
+        };
+        let tried = y_modes.iter().map(code).min_by(|a, b| a.0.total_cmp(&b.0));
+        let (luma_cost, (y_mode, angle_delta), levels) = tried.expect("there are modes");
+        let mut modes = Modes { y_mode, angle_delta, chroma: Chroma::Mode(y_mode) };
+        let tried = [Some(levels), None, None];
+        let choice = Choice::Intra(modes);
+        let [luma, ..] = self.decode_planes(state, (x, y), size, choice, tried, 0..1);
+
+        let State { planes, field, .. } = &mut *state;
+        let (at, half) = ((x / 2, y / 2), (w / 2, h / 2));
+        let chroma = site(&self.source[1], true, at, half, self.bit_depth, field.is_coded(true));
+        let tx = tx_size(&chroma);
+        let code = |mode: Chroma| match mode {
+            Chroma::Mode(mode) => {
+                let delta = if mode == y_mode { angle_delta } else { 0 };
+                let mut cost = lambda * if mode == y_mode { 2.5 } else { 5.4 };
+                let [u, v] = [1, 2].map(|plane| {
+                    let (scratch, mode) = (&mut planes[plane], (mode, delta));
+                    let (more, levels) =
+                        self.with_mode(scratch, plane, &chroma, mode, uv_smooth, |residual| {
+                            quant.code(plane, tx, residual)
+                        });
+                    cost += more;
+                    Some(levels)
+                });
+                (cost, Chroma::Mode(mode), [None, u, v])
+            }
+            Chroma::FromLuma(_) => {
+                let (cost, choice) = best_from_luma(self.source, planes, quant, size, &chroma);
+                (cost, Chroma::FromLuma(choice), Tried::default())
+            }
+        };
+        // All ways to predict from luma are compared together.
+        let from_luma = uv_modes.iter().flatten().find(|mode| matches!(mode, Chroma::FromLuma(_)));
+        let others = uv_modes.iter().map(|mode| mode.unwrap_or(modes.chroma));
+        let others = others.filter(|mode| matches!(mode, Chroma::Mode(_)));
+        let tried = others.chain(from_luma.copied()).map(code);
+        let (chroma_cost, chroma, tried) =
+            tried.min_by(|a, b| a.0.total_cmp(&b.0)).expect("there are modes");
+        modes.chroma = chroma;
+        let choice = Choice::Intra(modes);
+        let [_, u, v] = self.decode_planes(state, (x, y), size, choice, tried, 1..3);
+        let levels = Arc::new([luma, u, v]);
+        let tree = Tree::Block { at: (x, y), size, choice, levels };
+        state.store(&tree);
+        (luma_cost + chroma_cost + lambda, tree)
+    }
+
+    /// [`Self::search`], unless the result is known.
     fn tree(
         &self,
         state: &mut State,
@@ -1054,7 +1175,7 @@ impl<'a> Analysis<'a> {
         self.decode_planes(state, at, size, choice, tried, 0..3)
     }
 
-    /// [`Self::decode`] for some of the planes
+    /// [`Self::decode`] for some of the planes.
     fn decode_planes(
         &self,
         State { planes, field, .. }: &mut State,
@@ -1336,15 +1457,6 @@ impl<'a> Analysis<'a> {
             site(&self.source[0], false, (x, y), (w, h), self.bit_depth, field.is_coded(false));
         let near = [(x.wrapping_sub(1), y + h - 1), (x + w - 1, y.wrapping_sub(1))];
         let likely: Vec<u8> = likely_y_modes(size, near.map(|at| field.joint_mode(at))).collect();
-        let mode_bits = |mode: (u8, i8)| match likely
-            .iter()
-            .position(|&likely| likely == joint_mode(mode.0, mode.1))
-        {
-            Some(0) => 2.5,
-            Some(..7) => 3.8,
-            Some(_) => 6.0,
-            None => 7.0,
-        };
         let mut candidates: Vec<(f32, (u8, i8))> = Vec::new();
         let consider = |scratch: &mut Plane, candidates: &mut Vec<_>, mode: (u8, i8)| {
             if candidates.iter().any(|(_, known)| *known == mode) {
@@ -1352,7 +1464,7 @@ impl<'a> Analysis<'a> {
             }
             let satd =
                 self.with_mode(scratch, 0, &luma, mode, smooth, |residual| satd(residual, w));
-            candidates.push((satd + quant.lambda.sqrt() * mode_bits(mode), mode));
+            candidates.push((satd + quant.lambda.sqrt() * mode_bits(&likely, mode), mode));
         };
         let directions = DIRECTIONS.into_iter().map(|mode| (mode, 0));
         for mode in likely.iter().map(|&mode| mode_and_angle(mode)).chain(directions) {
@@ -1383,7 +1495,7 @@ impl<'a> Analysis<'a> {
                     self.with_mode(&mut scratch[0], 0, &luma, mode, smooth, |residual| {
                         quant.code_luma(tx, Some(mode), residual)
                     });
-                (cost + quant.lambda * mode_bits(mode), mode, levels)
+                (cost + quant.lambda * mode_bits(&likely, mode), mode, levels)
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .expect("there are candidates");

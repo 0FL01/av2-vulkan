@@ -83,12 +83,15 @@ pub struct TrialInput<'a> {
 }
 
 pub struct TrialOutput {
-    /// The best luma mode of each block, as IntraJointMode, and the best chroma candidate: DC,
-    /// smooth, Paeth, vertical, horizontal, the luma mode, or from luma: derived, or filtered in
-    /// three directions
+    /// The four best luma modes of each block, as IntraJointMode, and the four best chroma
+    /// candidates: DC, smooth, Paeth, vertical, horizontal, the luma mode, or from luma: derived, or
+    /// filtered in three directions. The best is in the lowest byte. Those that seem much worse are
+    /// replaced with the best.
     pub chosen: Vec<[u32; 2]>,
     /// The best way of each node
     pub ways: Vec<u32>,
+    /// The estimated cost of each block, and of each node with the best way
+    pub totals: Vec<f32>,
     /// About the decoded samples
     pub decoded: [Plane; 3],
 }
@@ -104,6 +107,7 @@ struct Buffers {
     chosen: Option<Buffer<[u32; 2]>>,
     costs: Option<Buffer<f32>>,
     totals: Option<Buffer<f32>>,
+    host_totals: Option<Buffer<f32>>,
     nodes: Option<Buffer<TrialNode>>,
     ways: Option<Buffer<TrialWay>>,
     items: Option<Buffer<u32>>,
@@ -180,8 +184,9 @@ impl TrialPass {
         let chosen = Buffer::reserve(&mut buffers.chosen, &context, count, back)?;
         let costs = most * (LUMA_MODES + CHROMA_MODES);
         let costs = Buffer::reserve(&mut buffers.costs, &context, costs, device)?;
-        let totals = count + input.nodes.len();
-        let totals = Buffer::reserve(&mut buffers.totals, &context, totals, device)?;
+        let total_count = count + input.nodes.len();
+        let totals = Buffer::reserve(&mut buffers.totals, &context, total_count, device)?;
+        let host_totals = Buffer::reserve(&mut buffers.host_totals, &context, total_count, back)?;
         let nodes = upload(&mut buffers.nodes, &context, input.nodes)?;
         let ways = upload(&mut buffers.ways, &context, input.ways)?;
         let items = upload(&mut buffers.items, &context, input.items)?;
@@ -260,6 +265,8 @@ impl TrialPass {
                 if part[1] == input.steps.len() {
                     let size = samples as u64 * 2;
                     context.copy_buffer(commands, decoded.raw, host_decoded.raw, size);
+                    let size = total_count as u64 * 4;
+                    context.copy_buffer(commands, totals.raw, host_totals.raw, size);
                     barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
                 }
             })?;
@@ -274,6 +281,7 @@ impl TrialPass {
         Ok(TrialOutput {
             chosen: chosen.slice(count)?.to_vec(),
             ways: best_ways.slice(input.nodes.len())?.to_vec(),
+            totals: host_totals.slice(total_count)?.to_vec(),
             decoded: planes,
         })
     }
