@@ -48,6 +48,15 @@ pub struct Fitted {
     pub satd: f32,
 }
 
+/// A warp that was tried
+struct Attempt {
+    cost: f32,
+    fitted: Fitted,
+    params: WarpParams,
+    is_affine: bool,
+    parts: [Part; 3],
+}
+
 /// About how many bits the differences of the parameters take
 fn delta_bits(delta: &[i32]) -> f32 {
     let bits = |v: i32| if v == 0 { 1.0 } else { 2.5 + 1.5 * (v.abs() as f32).log2() };
@@ -74,18 +83,20 @@ impl Target<'_> {
         let better = |a: Option<(f32, Fitted)>, b: Option<(f32, Fitted)>| {
             a.into_iter().chain(b).min_by(|a, b| a.0.total_cmp(&b.0))
         };
-        if known.is_some() && starts.len() > 1 {
-            // Only the best place to begin is worth the rounds.
-            let costs = starts.iter().enumerate().filter_map(|(i, &(model, moved))| {
-                Some((self.improve(&bases[0].1, near, model, moved, false, 0)?.0, i))
-            });
-            if let Some((_, i)) = costs.min_by(|a, b| a.0.total_cmp(&b.0)) {
-                starts = vec![starts[i]];
-            }
-        }
         let mut similar = None;
-        for (model, moved) in starts {
-            similar = better(similar, self.improve(&bases[0].1, near, model, moved, false, rounds));
+        if known.is_some() {
+            // Only the best place to begin is worth the rounds.
+            let tried = starts
+                .iter()
+                .filter_map(|&(model, moved)| self.attempt(&bases[0].1, near, model, moved, false));
+            let first = tried.min_by(|a, b| a.cost.total_cmp(&b.cost));
+            similar = first.and_then(|first| self.improve(&bases[0].1, near, first, rounds));
+        } else {
+            for (model, moved) in starts {
+                let first = self.attempt(&bases[0].1, near, model, moved, false);
+                let found = first.and_then(|first| self.improve(&bases[0].1, near, first, rounds));
+                similar = better(similar, found);
+            }
         }
         let mut found = Vec::new();
         if let (Some(&(_, base)), Some((_, fitted))) = (bases.get(1), &similar)
@@ -101,7 +112,9 @@ impl Target<'_> {
             };
             let mut affine = None;
             for (model, moved) in starts {
-                affine = better(affine, self.improve(&base, near, model, moved, true, rounds));
+                let first = self.attempt(&base, near, model, moved, true);
+                let found = first.and_then(|first| self.improve(&base, near, first, rounds));
+                affine = better(affine, found);
             }
             found.extend(affine.map(|(_, fitted)| fitted));
         }
@@ -109,68 +122,71 @@ impl Target<'_> {
         found
     }
 
+    /// Predicts the block with the nearest warp that can be coded.
+    fn attempt(
+        &self,
+        base: &WarpParams,
+        near: &[[Mv; 2]],
+        model: [f32; 4],
+        moved: [f32; 2],
+        is_affine: bool,
+    ) -> Option<Attempt> {
+        let base_of = deviation(base);
+        let units: [i32; 4] = [0, 1, 2, 3]
+            .map(|i| ((model[i] - base_of[i]) * UNITS).round().clamp(-MAX_DELTA, MAX_DELTA) as i32);
+        let (delta, delta_bits) = if is_affine {
+            (WarpDelta::Affine(units), delta_bits(&units) + 1.0)
+        } else {
+            (WarpDelta::Similar([units[0], units[1]]), delta_bits(&units[..2]))
+        };
+        let (candidate, difference, bits) = nearest(near, moved, self.inter.step)?;
+        let mv = [0, 1].map(|c| near[candidate][0][c] + difference[c]);
+        let params = warp_with(base, Some(delta), self.at, self.size, mv);
+        let refs = [self.reference as i8, -1];
+        let vectors = Vectors { refs, mvs: [mv, [0; 2]], warp: Some(params) };
+        let parts = [0, 1, 2].map(|plane| self.part(plane, &vectors));
+        let bits = bits + delta_bits;
+        let satd = parts.each_ref().map(|part| satd(&part.residual, part.width));
+        let cost = satd.iter().sum::<f32>() + self.lambda * bits;
+        let fitted = Fitted { delta, candidate, difference, vectors, bits, satd: satd[0] };
+        Some(Attempt { cost, fitted, params, is_affine, parts })
+    }
+
+    /// Goes on from a first attempt in a few rounds. Returns the best one with its cost.
     fn improve(
         &self,
         base: &WarpParams,
         near: &[[Mv; 2]],
-        mut model: [f32; 4],
-        mut moved: [f32; 2],
-        is_affine: bool,
+        mut last: Attempt,
         rounds: usize,
     ) -> Option<(f32, Fitted)> {
-        let (w, h) = (self.size.width(), self.size.height());
-        let base_of = deviation(base);
-        let mut best: Option<(f32, Fitted)> = None;
-        for round in 0..=rounds {
-            let units: [i32; 4] = [0, 1, 2, 3].map(|i| {
-                ((model[i] - base_of[i]) * UNITS).round().clamp(-MAX_DELTA, MAX_DELTA) as i32
-            });
-            let (delta, delta_bits) = if is_affine {
-                (WarpDelta::Affine(units), delta_bits(&units) + 1.0)
+        let dims = (self.size.width(), self.size.height());
+        let is_affine = last.is_affine;
+        let mut best = (last.cost, last.fitted.clone());
+        for round in 1..=rounds {
+            // From what can be coded
+            let (parts, model) = (&last.parts, deviation(&last.params));
+            let (change, [x, y]) = if is_affine {
+                let [x, y, change @ ..] = improvement(parts, dims, |g, d| {
+                    [g[0], g[1], g[0] * d[0], g[0] * d[1], g[1] * d[0], g[1] * d[1]]
+                })?;
+                (change, [x, y])
             } else {
-                (WarpDelta::Similar([units[0], units[1]]), delta_bits(&units[..2]))
+                let [x, y, zoom, turn] = improvement(parts, dims, |g, d| {
+                    [g[0], g[1], g[0] * d[0] + g[1] * d[1], g[0] * d[1] - g[1] * d[0]]
+                })?;
+                ([zoom, turn, -turn, zoom], [x, y])
             };
-            let (candidate, difference, bits) = nearest(near, moved, self.inter.step)?;
-            let mv = [0, 1].map(|c| near[candidate][0][c] + difference[c]);
-            let params = warp_with(base, Some(delta), self.at, self.size, mv);
-            let refs = [self.reference as i8, -1];
-            let vectors = Vectors { refs, mvs: [mv, [0; 2]], warp: Some(params) };
-            let parts: Vec<Part> = (0..3).map(|plane| self.part(plane, &vectors)).collect();
-            let bits = bits + delta_bits;
-            let satd: Vec<f32> =
-                parts.iter().map(|part| satd(&part.residual, part.width)).collect();
-            let cost = satd.iter().sum::<f32>() + self.lambda * bits;
-            let is_better = best.as_ref().is_none_or(|(known, _)| cost < *known);
-            if is_better {
-                best = Some((
-                    cost,
-                    Fitted { delta, candidate, difference, vectors, bits, satd: satd[0] },
-                ));
+            let moved = last.fitted.vectors.mvs[0].map(|v| v as f32 / 8.0);
+            let model = std::array::from_fn(|i| model[i] + change[i]);
+            last = self.attempt(base, near, model, [moved[0] + y, moved[1] + x], is_affine)?;
+            if last.cost < best.0 {
+                best = (last.cost, last.fitted.clone());
             } else if round > 1 {
                 break;
             }
-            if round == rounds {
-                break;
-            }
-            // Go on from what can be coded.
-            model = deviation(&params);
-            moved = mv.map(|v| v as f32 / 8.0);
-            let change = if is_affine {
-                let [x, y, change @ ..] = improvement(&parts, (w, h), |g, d| {
-                    [g[0], g[1], g[0] * d[0], g[0] * d[1], g[1] * d[0], g[1] * d[1]]
-                })?;
-                moved = [moved[0] + y, moved[1] + x];
-                change
-            } else {
-                let [x, y, zoom, turn] = improvement(&parts, (w, h), |g, d| {
-                    [g[0], g[1], g[0] * d[0] + g[1] * d[1], g[0] * d[1] - g[1] * d[0]]
-                })?;
-                moved = [moved[0] + y, moved[1] + x];
-                [zoom, turn, -turn, zoom]
-            };
-            model = std::array::from_fn(|i| model[i] + change[i]);
         }
-        best
+        Some(best)
     }
 
     fn part(&self, plane: usize, vectors: &Vectors) -> Part {

@@ -283,38 +283,19 @@ impl Warp<'_> {
         let (ix, iy) = ((x4 >> WARP_BITS) as i32, (y4 >> WARP_BITS) as i32);
         let (sx, sy) = ((x4 & 0xffff) as i32, (y4 & 0xffff) as i32);
         let bounds = Bounds::of(self.plane);
-        let mut intermediate = [[0i32; 8]; 15];
-        for (i, row) in intermediate.iter_mut().enumerate() {
-            let i = i as i32 - 7;
+        let mut samples = [[0; 15]; 15];
+        for (y, row) in (iy - 7..).zip(&mut samples) {
             let mut buffer = [0; 15];
-            let samples = bounds.row(self.plane, ix - 7, iy + i, &mut buffer);
-            // Samples have at most 12 bits.
-            let samples: [i16; 15] = std::array::from_fn(|k| samples[k] as i16);
-            for (j, value) in row.iter_mut().enumerate() {
-                let phase = sx + alpha * (j as i32 - 4) + beta * i;
-                let taps = &WARPED_FILTERS[warp_phase(phase)];
-                let mut sum = 0;
-                for t in 0..8 {
-                    sum += i32::from(i16::from(taps[t])) * i32::from(samples[j + t]);
-                }
-                *value = round2(sum, ROUND0);
-            }
+            row.copy_from_slice(bounds.row(self.plane, ix - 7, y, &mut buffer));
         }
+        let across = |i: i32, j: i32| sx + alpha * (j - 4) + beta * (i - 7);
+        let down = |i: i32, j: i32| sy + gamma * (j - 4) + delta * (i - 4);
         let round = self.precision.round();
-        for (i, out) in dst.chunks_mut(w).take(8).enumerate() {
-            let taps: [&[i8; 8]; 8] = std::array::from_fn(|j| {
-                let phase = sy + gamma * (j as i32 - 4) + delta * (i as i32 - 4);
-                &WARPED_FILTERS[warp_phase(phase)]
-            });
-            let mut sums = [1 << (round - 1); 8];
-            for (t, row) in intermediate[i..i + 8].iter().enumerate() {
-                for j in 0..8 {
-                    sums[j] += i32::from(taps[j][t]) * row[j];
-                }
-            }
-            for (out, sum) in out[..8].iter_mut().zip(sums) {
-                *out = sum >> round;
-            }
+        // Sums of products of 16 bits are much faster.
+        if samples.as_flattened().iter().fold(0, |all, sample| all | sample) < 1 << 10 {
+            warp_8x8(&samples, across, down, |sum| sum as i16, round, dst, w);
+        } else {
+            warp_8x8(&samples, across, down, |sum| sum, round, dst, w);
         }
     }
 
@@ -366,6 +347,55 @@ impl Warp<'_> {
                 let sum = (0..6).map(|t| i32::from(taps[t]) * intermediate[start + t][l]).sum();
                 dst[k * w + l] = round2(sum, self.precision.round());
             }
+        }
+    }
+}
+
+/// [`WARPED_FILTERS`] with 16 bits
+static WARP_TAPS: [[i16; 8]; WARPED_FILTERS.len()] = {
+    let mut taps = [[0; 8]; WARPED_FILTERS.len()];
+    let mut i = 0;
+    while i < taps.len() * 8 {
+        taps[i / 8][i % 8] = WARPED_FILTERS[i / 8][i % 8] as i16;
+        i += 1;
+    }
+    taps
+};
+
+/// The two filters of [`Warp::block_8x8`]. `across` and `down` have the positions between samples
+/// for each row and column. `keep` stores a sum of the first filter.
+#[inline(always)]
+fn warp_8x8<T: Copy + Default + Into<i32>>(
+    samples: &[[u16; 15]; 15],
+    across: impl Fn(i32, i32) -> i32,
+    down: impl Fn(i32, i32) -> i32,
+    keep: impl Fn(i32) -> T,
+    round: u32,
+    dst: &mut [i32],
+    w: usize,
+) {
+    let mut columns = [[T::default(); 15]; 8];
+    for (i, row) in samples.iter().enumerate() {
+        for (j, column) in columns.iter_mut().enumerate() {
+            let taps = &WARP_TAPS[warp_phase(across(i as i32, j as i32))];
+            let samples: &[u16; 8] = row[j..j + 8].try_into().expect("eight samples");
+            let mut sum = 0;
+            for t in 0..8 {
+                // Samples have at most 12 bits.
+                sum += i32::from(taps[t]) * i32::from(samples[t] as i16);
+            }
+            column[i] = keep(round2(sum, ROUND0));
+        }
+    }
+    for (i, out) in dst.chunks_mut(w).take(8).enumerate() {
+        for (j, out) in out[..8].iter_mut().enumerate() {
+            let taps = &WARP_TAPS[warp_phase(down(i as i32, j as i32))];
+            let values: &[T; 8] = columns[j][i..i + 8].try_into().expect("eight rows");
+            let mut sum = 0;
+            for t in 0..8 {
+                sum += i32::from(taps[t]) * values[t].into();
+            }
+            *out = round2(sum, round);
         }
     }
 }
@@ -848,6 +878,54 @@ mod tests {
                 let top = (y >> POSITION_BITS) + r - 3;
                 let sum = (0..8).map(|t| i32::from(down[t as usize]) * row(top + t)).sum();
                 assert_eq!(found, round2(sum, precision.round()), "{position:?} {size:?}");
+            }
+        }
+    }
+    #[test]
+    fn warps_match_the_sums_of_the_specification() {
+        let mut plane = plane();
+        let mut rng = Rng(3);
+        for i in 0..500 {
+            if i == 250 {
+                plane.data.iter_mut().for_each(|sample| *sample >>= 2);
+            }
+            // The extremes, too
+            if i % 10 == 9 {
+                let max = if i < 250 { 4095 } else { 1023 };
+                plane
+                    .data
+                    .iter_mut()
+                    .for_each(|sample| *sample = (rng.next_u32() >> 9 & 1) as u16 * max);
+            }
+            let mut change = |bits: u32| (rng.next_u32() >> 8) as i32 % (2 << bits) - (1 << bits);
+            let params = [
+                change(20),
+                change(20),
+                (1 << 16) + change(12),
+                change(12),
+                change(12),
+                (1 << 16) + change(12),
+            ];
+            let shear = [0; 4].map(|_| change(12) & !63);
+            let precision = [Precision::Single, Precision::Compound][i % 2];
+            let warp = Warp { plane: &plane, params, ss: (0, 0), precision };
+            let at = (i % 7 * 8, i % 6 * 8);
+            let mut found = [0; 80];
+            warp.block_8x8(at, shear, &mut found, 10);
+            let [x4, y4] = warp.target(at.0 + 4, at.1 + 4).map(|v| (v >> 16, (v & 0xffff) as i32));
+            let bounds = Bounds::of(&plane);
+            for (r, c) in (0..64).map(|k| (k / 8, k % 8)) {
+                let row = |k: i32| {
+                    let taps =
+                        &WARPED_FILTERS[warp_phase(x4.1 + shear[0] * (c - 4) + shear[1] * k)];
+                    let sample =
+                        |t: i32| bounds.sample(&plane, x4.0 as i32 + c - 7 + t, y4.0 as i32 + k);
+                    round2((0..8).map(|t| i32::from(taps[t as usize]) * sample(t)).sum(), ROUND0)
+                };
+                let taps =
+                    &WARPED_FILTERS[warp_phase(y4.1 + shear[2] * (c - 4) + shear[3] * (r - 4))];
+                let sum = (0..8).map(|t| i32::from(taps[t as usize]) * row(r + t - 7)).sum();
+                assert_eq!(found[(r * 10 + c) as usize], round2(sum, precision.round()), "{i}");
             }
         }
     }
