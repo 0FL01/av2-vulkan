@@ -340,6 +340,7 @@ impl Hasher for Mixer {
 }
 
 pub type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Mixer>>;
+pub type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<Mixer>>;
 
 /// What is known about the areas of a superblock, which are reached in many ways
 #[derive(Default)]
@@ -353,6 +354,8 @@ pub struct Known {
     /// Which kinds of motion are worth a trial, if not all are: the best reference and the second
     /// one, the interpolation, a pair, and warps of the best and the second reference
     pub kinds: HashMap<Area, [bool; 6]>,
+    /// Where intra modes are not worth a trial
+    pub never_intra: HashSet<Area>,
     /// Good warps for a reference
     pub warps: HashMap<(Area, usize), warp::Model>,
     /// The best vector for each reference, with its cost
@@ -868,6 +871,11 @@ impl<'a> Analysis<'a> {
         let (whole, choice) = match inter {
             // Nothing is left to code.
             Some(Block { cost, vectors, motion, trial: Trial { skip: true, .. } }) => {
+                (cost, Choice::Inter(vectors, motion))
+            }
+            Some(Block { cost, vectors, motion, .. })
+                if known.never_intra.contains(&((x, y), size)) =>
+            {
                 (cost, Choice::Inter(vectors, motion))
             }
             _ => {

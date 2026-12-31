@@ -15,10 +15,13 @@ use std::sync::OnceLock;
 const MARGIN: f32 = 0.05;
 /// The same for key frames, where the estimates are worse
 const KEY_MARGIN: f32 = 0.15;
-/// How many ways to divide an area of a key frame are tried at most
-const KEY_DIVISIONS: usize = 2;
+/// How many ways to divide an area are tried at most
+const DIVISIONS: usize = 2;
 /// Kinds of motion whose costs exceed the least by up to this part of it are tried.
 const KIND_MARGIN: f32 = 0.3;
+/// Intra modes are tried in inter frames if their cost exceeds that of motion by up to this part of
+/// it.
+const INTRA_MARGIN: f32 = 0.6;
 
 /// All areas that a superblock can be divided into
 struct Areas {
@@ -105,7 +108,7 @@ pub fn key_superblocks(
         let costs = costs.iter().map(|costs| intra_cost(costs, quant.lambda));
         let mut known = Known::default();
         let at = (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
-        let limits = (KEY_MARGIN, KEY_DIVISIONS);
+        let limits = (KEY_MARGIN, DIVISIONS);
         divide(areas, &mut known, at, costs.collect(), quant.lambda, limits);
         known
     };
@@ -200,13 +203,18 @@ fn known(
         known.kinds.insert(area(i), costs.map(|cost| cost <= most));
     }
     let intra = &output.intra_costs[superblock * count..][..count];
+    for (i, (costs, intra)) in costs.iter().zip(intra).enumerate() {
+        if intra_cost(intra, lambda) > least(costs) * (1.0 + INTRA_MARGIN) {
+            known.never_intra.insert(area(i));
+        }
+    }
     let costs = costs.iter().zip(intra).map(|(costs, intra)| {
         // Source samples around a block predict it better than decoded ones, which makes up for the
         // modes that the device does not know.
         (least(costs) + lambda).min(intra_cost(intra, lambda))
     });
     let costs = costs.collect();
-    divide(areas, &mut known, (x, y), costs, lambda, (MARGIN, usize::MAX));
+    divide(areas, &mut known, (x, y), costs, lambda, (MARGIN, DIVISIONS));
     known
 }
 
