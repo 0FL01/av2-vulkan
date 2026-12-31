@@ -21,6 +21,7 @@ mod importance;
 mod motion;
 mod recon;
 mod transform;
+mod warp;
 
 use av2_bitstream::{
     CdefParams, ChromaFormat, CodedFrame, FrameHeader, MotionCandidates, ObuIter, ObuType,

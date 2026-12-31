@@ -63,8 +63,18 @@ pub struct Motion {
     /// What is added to the candidate, in units of 1/8 sample: row, column. Without it, the vector
     /// is that of the candidate.
     pub differences: [Option<[i32; 2]>; 2],
-    /// The index of a warp that the block takes over (WARPMV), instead of all but the reference
-    pub warp: Option<u8>,
+    pub warp: Option<WarpChoice>,
+}
+
+/// How a block with one reference gets its warp
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WarpChoice {
+    /// It takes over the candidate with this index, with its translation (WARPMV). The motion
+    /// vector does not count.
+    Inherited(u8),
+    /// Its vector is new (WARP_NEWMV). What is added to the zoom and the rotation of the
+    /// first candidate, in units of 1/64
+    Difference([i32; 2]),
 }
 
 impl TileSymbols {
@@ -223,8 +233,14 @@ impl TileSymbols {
             if header.allow_warpmv_mode {
                 self.push(warp.is_some().into());
             }
-            if let Some(index) = warp {
-                // WARPMV
+            if let Some(WarpChoice::Difference(delta)) = warp {
+                self.push(0);
+                self.unary(0, 3);
+                self.unary(candidates[0], header.max_drl_bits.into());
+                self.mv_differences(new(), header.mv_precision);
+                return self.warp_difference(delta);
+            }
+            if let Some(WarpChoice::Inherited(index)) = warp {
                 self.push(1);
                 self.unary(index.into(), 3);
                 if index < 2 {
@@ -240,6 +256,22 @@ impl TileSymbols {
             self.unary(candidate, header.max_drl_bits.into());
         }
         self.mv_differences(new(), header.mv_precision);
+    }
+
+    /// The counterpart of read_warp_delta() without six parameters
+    fn warp_difference(&mut self, delta: [i32; 2]) {
+        let is_precise = delta.iter().any(|v| v % 2 != 0);
+        self.push(is_precise.into());
+        for value in delta {
+            let size = value.unsigned_abs() as usize >> usize::from(!is_precise);
+            self.push(size.min(7));
+            if is_precise && size >= 7 {
+                self.push(size - 7);
+            }
+            if value != 0 {
+                self.push(usize::from(value < 0));
+            }
+        }
     }
 
     /// The counterpart of read_mvds()

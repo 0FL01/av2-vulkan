@@ -3,10 +3,11 @@ use crate::SUPERBLOCK;
 use crate::motion::{self, Mv, ReferenceBits, Search, Vectors};
 use crate::recon::{Levels, Quantizers};
 use crate::transform::satd;
+use crate::warp;
 use av2_bitstream::ref_frame::TIP;
 use av2_bitstream::{
     BlockPartition, BlockSize, Cfl, DEFAULT_WARP_PARAMS, Motion, MotionCandidates, Moved, UNSCALED,
-    WarpParams, interp_filter, likely_y_modes, tip_part,
+    WarpChoice, WarpParams, interp_filter, likely_y_modes, tip_part,
 };
 use av2_decoder::warp_limits;
 use av2_dsp::cfl::{self, Alpha};
@@ -933,10 +934,32 @@ impl<'a> Analysis<'a> {
         for &reference in order.iter().take(2) {
             let base = reference_bits.single(reference);
             let warps = candidates.warps((at.1 / 4, at.0 / 4), size, reference as i8);
+            let target = warp::Target {
+                inter,
+                source: &self.source[0],
+                bit_depth: self.bit_depth,
+                at,
+                size,
+                reference,
+                lambda,
+            };
+            let refs = [reference as i8, -1];
+            if let Some(fitted) = target.fit(&warps[0].1, &find(refs), searches[reference].1) {
+                let vectors = fitted.vectors;
+                let trial = self.with_vectors(inter, at, size, &vectors);
+                let bits = base + motion::NEW_WARP_BITS + fitted.bits;
+                let cost = trial.cost + self.quant.lambda * bits;
+                let motion = Motion {
+                    refs,
+                    candidates: [fitted.candidate, 0],
+                    differences: [Some(fitted.difference), None],
+                    warp: Some(WarpChoice::Difference(fitted.delta)),
+                };
+                warped.push(Block { cost, vectors, motion, trial });
+            }
             for (i, (mv, params)) in warps.into_iter().enumerate() {
                 // The others are no better than vectors.
                 let is_warp = params[2..] != DEFAULT_WARP_PARAMS[2..];
-                let refs = [reference as i8, -1];
                 let vectors = Vectors { refs, mvs: [mv, [0; 2]], warp: Some(params) };
                 if !is_warp || warped.iter().any(|known| known.vectors == vectors) {
                     continue;
@@ -947,7 +970,7 @@ impl<'a> Analysis<'a> {
                     refs,
                     candidates: [0; 2],
                     differences: [None; 2],
-                    warp: Some(i as u8),
+                    warp: Some(WarpChoice::Inherited(i as u8)),
                 };
                 warped.push(Block { cost, vectors, motion, trial });
             }

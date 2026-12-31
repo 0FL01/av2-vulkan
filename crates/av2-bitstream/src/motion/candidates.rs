@@ -43,6 +43,28 @@ pub struct Moved {
     pub warp: Option<WarpParams>,
 }
 
+/// The warp of a block that moves by `mv`, from the zoom, rotation and shear of `params`. `delta`,
+/// in units of 1/64, is added to the zoom and the rotation of a model that has no more than
+/// these. The position is in luma samples.
+pub fn warp_with(
+    params: &WarpParams,
+    delta: Option<[i32; 2]>,
+    (x, y): (usize, usize),
+    size: BlockSize,
+    mv: Mv,
+) -> WarpParams {
+    let mut params = params.map(i64::from);
+    if let Some(delta) = delta {
+        params[2] += i64::from(delta[0]) << WARP_DELTA_BITS;
+        params[3] += i64::from(delta[1]) << WARP_DELTA_BITS;
+        (params[4], params[5]) = (-params[3], params[2]);
+    }
+    warp::with_translation(&params, Area { row: (y / 4) as i32, col: (x / 4) as i32, size }, mv)
+}
+
+/// The smallest steps of warp differences have this many fractional bits less than the parameters.
+const WARP_DELTA_BITS: u32 = 10;
+
 impl MotionCandidates {
     /// Needs the header of an inter frame. `saved` returns the stored motion of a reference of the
     /// frame. It is only called for those that matter.
@@ -103,7 +125,7 @@ impl MotionCandidates {
     pub fn start_superblock(&mut self, (row, col): (usize, usize)) {
         self.first = self.frame.parsed.blocks.len();
         let left = col.checked_sub(SB4).map(|col| self.superblock((row, col)));
-        let recent = left.map(|left| self.after[left].clone()).unwrap_or_default();
+        let recent = left.map(|left| self.after[left]).unwrap_or_default();
         let Some(header) = &self.frame.header.inter else { return };
         let trajectories = Trajectories::default();
         let mut deriver = self.deriver(header, &trajectories);
@@ -132,7 +154,7 @@ impl MotionCandidates {
         trajectories: &'d Trajectories<'static>,
     ) -> BlockDeriver<'d, 'static> {
         let mut deriver = self.deriver(header, trajectories);
-        (deriver.warp_banks, deriver.warp_hits) = self.recent.clone();
+        (deriver.warp_banks, deriver.warp_hits) = self.recent;
         (self.first..self.frame.parsed.blocks.len()).for_each(|i| deriver.update_warp_bank(i));
         deriver
     }

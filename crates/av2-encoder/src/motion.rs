@@ -93,6 +93,9 @@ pub fn options(
 /// How many bits it takes to take over a warp
 pub const WARP_BITS: [f32; 4] = [3.5, 4.5, 5.5, 6.0];
 
+/// How many bits it takes to say that a block has a new warp and a new vector
+pub const NEW_WARP_BITS: f32 = 3.5;
+
 /// Vectors are in units of 1/4 sample.
 pub const STEP: i32 = 2;
 /// Blocks can start this far outside of the picture.

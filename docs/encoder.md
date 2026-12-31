@@ -45,7 +45,8 @@ still run on the CPU.
 
 Used of AV2: all angles and smooth modes of intra prediction with edge filters and IBP, chroma
 from luma of all kinds, a quantizer of its own for chroma, CDFs from the last frame, up
-to 5 reference frames, compound prediction by averages, TIP frames and blocks, vectors of 1/4 sample with candidates from
+to 5 reference frames, compound prediction by averages, TIP frames and blocks, warps (those of
+neighbors, or with a new zoom and rotation), vectors of 1/4 sample with candidates from
 the motion of the references, transforms with 4 to 64 samples (DCT
 and both directions of the ADST, with a secondary transform for intra blocks), deblocking, and CDEF
 with one strength per frame. The sequence turns all other tools off.
@@ -81,7 +82,7 @@ luma to about 34 dB on key frames of the same film.
 
 - transforms with an identity, and transform partitions
 - blocks with three or four parts, or with sides of 4 samples
-- warped motion, and compound types other than averages
+- warps that are fitted to neighbors or continue them, and compound types other than averages
 - the analysis and the reconstruction on the GPU. The analysis needs an order of superblocks now.
 - speed: the analysis of a 320x192 picture takes about a second of CPU time
 

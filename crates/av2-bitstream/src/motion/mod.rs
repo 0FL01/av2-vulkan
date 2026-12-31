@@ -9,7 +9,7 @@ mod warp;
 
 use crate::{inter_mode::*, motion_mode, ref_frame::*, *};
 use av2_dsp::inter::wedge_mask;
-pub use candidates::{MotionCandidates, Moved};
+pub use candidates::{MotionCandidates, Moved, warp_with};
 pub use field::MotionField;
 use field::{Trajectories, project};
 use stack::{Target, lower_precision};
