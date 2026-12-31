@@ -43,7 +43,7 @@ still run on the CPU.
    both directions, and chooses intra modes, one motion vector, the average of two
    references, or the interpolation along the motion field (TIP). Costs are squared errors plus an estimate of the bits. All decisions use decoded
    neighbors and the candidate vectors that the decoder will have, so a superblock needs those to
-   the left, above, and above to the right: those on a diagonal are done at the same time. With
+   the left, above, and above to the right, and starts as soon as these are done. With
    source samples instead, which would need no order, key frames took about 25% more data.
    With a GPU, `plan.rs` first lets it look at all blocks that a frame can have at once
    (`PlanPass` in `crates/av2-gpu`): each of the 434 areas that a superblock can be divided into
