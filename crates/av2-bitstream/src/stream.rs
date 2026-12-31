@@ -178,6 +178,7 @@ pub enum Event<F = Box<CodedFrame>> {
 }
 
 /// A frame whose tiles are arriving.
+#[derive(Clone)]
 struct PendingFrame {
     task: FrameTask,
     header_bits: usize,
@@ -186,7 +187,7 @@ struct PendingFrame {
 }
 
 /// A frame whose symbols are not decoded yet.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FrameTask {
     id: u64,
     sequence: Arc<SequenceHeader>,
@@ -284,6 +285,7 @@ fn ref_symbols(cx: TileContext, parsed: &ParsedFrame, mut ends: Vec<Cdfs>) -> Re
 pub const DEFAULT_MAX_FRAME_PIXELS: u64 = 16384 * 9216;
 
 /// Decodes the headers and symbols of a stream.
+#[derive(Clone)]
 pub struct StreamParser {
     sequence: Option<Arc<SequenceHeader>>,
     current: Option<PendingFrame>,

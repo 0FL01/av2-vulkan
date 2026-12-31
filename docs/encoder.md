@@ -14,14 +14,16 @@ more take less data. The library has the same as `Encoder` in `crates/av2-encode
 The stages are made for a device that works on many blocks at the same time. Most of them
 still run on the CPU.
 
-0. `lib.rs` orders the pictures. In a group, the last picture is coded first, then the middle of
-   each part. Pictures that others refer to have a lower quantizer index, and are hidden until
+0. `schedule.rs` orders the pictures. In a group, the last picture is coded first, then the middle
+   of each part. Pictures that others refer to have a lower quantizer index, and are hidden until
    it is their turn (`implicit_output_frame`). A frame has up to 5 references.
-   Up to four frames without others that refer to them are coded at the same time, and so are the two
-   references before these. The header of the second one lists its references, because a decoder
-   would else also use the first one. The first references of a group are coded together with the
-   last pictures of the group before, and the next group is prepared in the meantime. So
-   an encoder with groups returns pictures up to two groups later.
+   The stream has the last picture of a group before the other pictures of the group before it.
+   Each frame starts as soon as a fixed part of the stream before it is done: the last picture of a
+   group needs the last one of the group before, and the others need the step before theirs. Up to
+   5 frames are coded at the same time. The headers list the references, because a decoder would
+   else also use frames that were not known. This does not depend on how long each frame takes, so
+   the stream is the same on every run. The next group is prepared in the meantime. An encoder
+   with groups returns pictures up to three groups later.
    For groups, `importance.rs` first searches where each 16x16 block comes from, and adds up
    how much later pictures save because of it. The quantizer of each frame follows from the
    average: if errors count twice as much, its index is 13 lower. Doing the same for each

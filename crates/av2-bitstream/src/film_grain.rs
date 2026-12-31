@@ -119,7 +119,7 @@ pub struct FilmGrain {
 }
 
 /// The models that the stream has sent, with their chroma formats.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct GrainModels([Option<(ChromaFormat, Arc<GrainModel>)>; MAX_MODELS]);
 
 impl GrainModels {

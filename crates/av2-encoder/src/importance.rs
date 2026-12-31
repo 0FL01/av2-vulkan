@@ -1,7 +1,7 @@
 //! Finds out how much the pictures of a group depend on each area of the others.
 use crate::motion::{Mv, Reference, Scratch, Search};
 use crate::transform::satd;
-use crate::{Error, Passes, Step, plan};
+use crate::{Error, Passes, plan, schedule::Step};
 use av2_dsp::plane::Plane;
 use rayon::prelude::*;
 

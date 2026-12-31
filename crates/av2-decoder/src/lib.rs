@@ -226,6 +226,7 @@ pub type Shown<R> = (R, Option<FilmGrain>);
 
 /// Keeps decoded frames as long as they are needed. `R` is what later frames need of a
 /// decoded frame.
+#[derive(Clone)]
 pub struct FrameStore<R> {
     parser: StreamParser,
     /// Decoded frames that are still referenced, by their id.
@@ -344,8 +345,8 @@ fn finished_picture((frame, grain): Shown<Reference>) -> Arc<Frame> {
     }
 }
 
-/// Decodes a stream to frames in output order.
-#[derive(Default)]
+/// Decodes a stream to frames in output order. A clone shares the frames that both have.
+#[derive(Clone, Default)]
 pub struct Decoder {
     store: FrameStore<Reference>,
 }

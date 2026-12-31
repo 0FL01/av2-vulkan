@@ -6,7 +6,7 @@ use crate::{BitReader, Error, Result, SegmentationParams};
 const MAX_HEADERS: usize = 16;
 
 /// Values that replace those of the sequence header or the frame header.
-#[derive(Debug)]
+#[derive(Clone)]
 pub(crate) struct MultiFrameHeader {
     pub seq_header_id: u32,
     pub size: Option<(u32, u32)>,
@@ -17,7 +17,7 @@ pub(crate) struct MultiFrameHeader {
 }
 
 /// The headers by their number. The one with number 0 is always missing.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct MultiFrameHeaders([Option<MultiFrameHeader>; MAX_HEADERS]);
 
 impl MultiFrameHeaders {
