@@ -46,8 +46,7 @@ still run on the CPU.
    (`PlanPass` in `crates/av2-gpu`): each of the 434 areas that a superblock can be divided into
    gets the best vector in each reference and in the interpolation, the best pair of vectors, warps
    in the two best references, and an estimate of what each of these costs, from the number and size
-   of the coefficients. In key frames it estimates 13 intra modes from the source samples around
-   each area. The estimate is within 5% of the exact cost of the same prediction. No area waits for
+   of the coefficients. It also estimates 13 intra modes from the source samples around each area. The estimate is within 5% of the exact cost of the same prediction. No area waits for
    its neighbors, only parts for the vector of the whole. The CPU then adds up the best way to divide
    each area, and the analysis only tries the ways within 5% of the best (in key frames 15%, and up
    to two divisions), and the kinds of motion within 30% of the best. This takes about 4 to 6% more
@@ -60,7 +59,7 @@ still run on the CPU.
    the decoder runs on these to find their contexts, while an arithmetic encoder writes them
    (`tile_writer.rs`, `symbol_writer.rs`).
 5. `filters.rs` tries parameters of the deblocking filter and CDEF for the whole frame, and
-   keeps the best ones.
+   keeps the best ones. With a GPU, these trials run on it.
 6. The next frames refer to the filtered samples. The CPU decoder only follows the headers and the
    motion of the frame.
 
@@ -107,7 +106,7 @@ luma to about 34 dB on key frames of the same film.
 - warps that are fitted to neighbors or continue them, and compound types other than averages
 - no gain in the comparison with AVM: brightness of blocks from their neighbors (BAWP), and data
   driven transforms (DDT)
-- on the GPU: intra blocks in the plan of inter frames, the filters, and the reconstruction
+- on the GPU: the reconstruction, and the averages of the noise filter
 - speed: the analysis of a 320x192 picture takes about a second of CPU time
 
 ## Tests

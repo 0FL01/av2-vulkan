@@ -77,6 +77,12 @@ fn list() -> Vec<PlanArea> {
     list.map(area).collect()
 }
 
+/// The least cost of an area with intra modes
+fn intra_cost(costs: &[[f32; 2]; INTRA_MODES], lambda: f32) -> f32 {
+    let least = |i: usize| costs.iter().map(|cost| cost[i]).fold(f32::INFINITY, f32::min);
+    least(0) + least(1) + INTRA_BITS * lambda
+}
+
 /// What a device finds out about each superblock of a key frame
 pub fn key_superblocks(
     pass: &mut PlanPass,
@@ -96,11 +102,7 @@ pub fn key_superblocks(
     })?;
     let columns = source[0].width / SUPERBLOCK;
     let known = |(i, costs): (usize, &[[[f32; 2]; INTRA_MODES]])| {
-        let least = |costs: &[[f32; 2]; INTRA_MODES], i: usize| {
-            costs.iter().map(|cost| cost[i]).fold(f32::INFINITY, f32::min)
-        };
-        let bits = quant.lambda * INTRA_BITS;
-        let costs = costs.iter().map(|costs| least(costs, 0) + least(costs, 1) + bits);
+        let costs = costs.iter().map(|costs| intra_cost(costs, quant.lambda));
         let mut known = Known::default();
         let at = (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
         let limits = (KEY_MARGIN, KEY_DIVISIONS);
@@ -180,6 +182,12 @@ fn known(
         if let Some(tip) = found.get(single_costs.len()) {
             known.tips.insert(area, tip.mv());
         }
+        for warp in &output.warps[at] {
+            if warp.reference >= 0 {
+                let [x, y] = warp.moved;
+                known.warps.insert((area, warp.reference as usize), (warp.model, [y, x]));
+            }
+        }
         if let Some((references, mvs)) = output.pairs[at].get() {
             let refs = references.map(|reference| reference as i8);
             known.pairs.insert((area, refs), Vectors { refs, mvs, warp: None });
@@ -191,7 +199,13 @@ fn known(
         let most = least(costs) * (1.0 + KIND_MARGIN);
         known.kinds.insert(area(i), costs.map(|cost| cost <= most));
     }
-    let costs = costs.iter().map(|costs| least(costs) + lambda).collect();
+    let intra = &output.intra_costs[superblock * count..][..count];
+    let costs = costs.iter().zip(intra).map(|(costs, intra)| {
+        // Source samples around a block predict it better than decoded ones, which makes up for the
+        // modes that the device does not know.
+        (least(costs) + lambda).min(intra_cost(intra, lambda))
+    });
+    let costs = costs.collect();
     divide(areas, &mut known, (x, y), costs, lambda, (MARGIN, usize::MAX));
     known
 }

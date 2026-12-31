@@ -5,6 +5,7 @@ use crate::motion::{Mv, Reference, Search};
 use av2_bitstream::UNSCALED;
 use av2_dsp::inter::{self, Bounds, Position, Precision};
 use av2_dsp::plane::Plane;
+use av2_gpu::MotionPass;
 use rayon::prelude::*;
 
 const BLOCK: usize = 16;
@@ -20,13 +21,14 @@ const TOLERANCE: f32 = 3.0;
 const QUIET: f32 = 0.4;
 
 /// Filters one of `pictures` with those up to `range` before and after it. `step` is the distance
-/// between levels.
+/// between levels. `pass` searches on the device.
 pub fn filter(
     pictures: &[&[Plane; 3]],
     index: usize,
     range: usize,
     bit_depth: u32,
     step: f32,
+    mut pass: Option<&mut MotionPass>,
 ) -> Result<[Plane; 3], Error> {
     let source = pictures[index];
     let columns = source[0].width / BLOCK;
@@ -42,7 +44,7 @@ pub fn filter(
     others.sort_by_key(|other| other.abs_diff(index));
     for other in others {
         let reference = Reference::new(&pictures[other][0], bit_depth);
-        let search = Search::new(&reference, &source[0], 0.3 * step, 1, None)?;
+        let search = Search::new(&reference, &source[0], 0.3 * step, 1, pass.as_deref_mut())?;
         let vectors: Vec<Mv> = (0..blocks)
             .into_par_iter()
             .map(|i| {

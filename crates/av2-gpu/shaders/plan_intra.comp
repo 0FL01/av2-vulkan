@@ -117,8 +117,7 @@ void main() {
         cost[plane] = plane_cost(plane, mode, at >> ss, size >> ss, inner);
     }
     if (gl_LocalInvocationIndex == 0) {
-        uint to = ((superblock * area_count + index) * MODES + mode) * 2;
-        costs[to] = cost[0];
-        costs[to + 1] = cost[1] + cost[2];
+        intra_costs[(superblock * area_count + index) * MODES + mode] =
+            vec2(cost[0], cost[1] + cost[2]);
     }
 }

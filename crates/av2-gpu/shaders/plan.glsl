@@ -50,6 +50,8 @@ layout(std430, binding = 7) buffer Costs { float costs[]; };
 
 // Two for each superblock and area: for the best reference and the second best one
 layout(std430, binding = 8) buffer Warps { Warp warps[]; };
+// Of luma and of chroma, for each intra mode
+layout(std430, binding = 9) writeonly buffer IntraCosts { vec2 intra_costs[]; };
 
 layout(push_constant) uniform Push {
     int first;           // the first area of the dispatch

@@ -72,11 +72,11 @@ fn pack([row, column]: [i32; 2]) -> i32 {
 /// Mirrors `Warp` in shaders/plan.glsl.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-struct Warp {
-    reference: i32,
-    bits: f32,
-    moved: [f32; 2],
-    model: [f32; 4],
+pub struct Warp {
+    pub reference: i32,
+    pub bits: f32,
+    pub moved: [f32; 2],
+    pub model: [f32; 4],
 }
 
 /// Mirrors `Numbers` in shaders/plan.glsl.
@@ -99,8 +99,8 @@ pub struct PlanNumbers {
 }
 
 pub struct PlanInput<'a> {
-    /// The source, the references, and the interpolation between them if there is one. Without
-    /// references, the costs are those of intra modes.
+    /// The source, the references, and the interpolation between them if there is one. There are
+    /// none for a key frame.
     pub pictures: &'a [&'a [Plane]],
     pub has_tip: bool,
     pub bit_depth: u32,
@@ -119,7 +119,9 @@ pub struct PlanOutput {
     pub found: Vec<Found>,
     pub pairs: Vec<Pair>,
     pub costs: Vec<[f32; KINDS]>,
-    /// Of luma and of chroma, for frames without references
+    /// For the two best references
+    pub warps: Vec<[Warp; 2]>,
+    /// Of luma and of chroma
     pub intra_costs: Vec<[[f32; 2]; INTRA_MODES]>,
 }
 
@@ -144,7 +146,8 @@ struct Buffers {
     numbers: Option<Buffer<PlanNumbers>>,
     found: Option<Buffer<Found>>,
     pairs: Option<Buffer<Pair>>,
-    costs: Option<Buffer<f32>>,
+    costs: Option<Buffer<[f32; KINDS]>>,
+    intra_costs: Option<Buffer<[[f32; 2]; INTRA_MODES]>>,
     warps: Option<Buffer<[Warp; 2]>>,
 }
 
@@ -177,7 +180,7 @@ impl PlanPass {
                 (shader!("plan_cost"), &[KINDS as u32, depth]),
                 (shader!("plan_intra"), &[INTRA_MODES as u32, depth]),
             ];
-            self.program = Some((depth, Program::new(&context, 9, 24, &shaders)?));
+            self.program = Some((depth, Program::new(&context, 10, 24, &shaders)?));
         }
         let program = &self.program.as_ref().expect("just made").1;
 
@@ -220,9 +223,9 @@ impl PlanPass {
         let result = MemoryUse::Readback;
         let found = Buffer::reserve(&mut buffers.found, &context, count * references, result)?;
         let pairs = Buffer::reserve(&mut buffers.pairs, &context, count, result)?;
-        let kinds = if references == 0 { 2 * INTRA_MODES } else { KINDS };
-        let costs = Buffer::reserve(&mut buffers.costs, &context, count * kinds, result)?;
-        let warps = Buffer::reserve(&mut buffers.warps, &context, count, MemoryUse::Device)?;
+        let costs = Buffer::reserve(&mut buffers.costs, &context, count, result)?;
+        let modes = Buffer::reserve(&mut buffers.intra_costs, &context, count, result)?;
+        let warps = Buffer::reserve(&mut buffers.warps, &context, count, MemoryUse::Readback)?;
         program.set_buffers(&[
             samples.raw,
             layout_buffer.raw,
@@ -233,6 +236,7 @@ impl PlanPass {
             pairs.raw,
             costs.raw,
             warps.raw,
+            modes.raw,
         ]);
 
         // The areas with the same number of areas around them do not need each other.
@@ -240,7 +244,7 @@ impl PlanPass {
         for (i, area) in input.areas.iter().enumerate() {
             depths.push(if i == 0 { 0 } else { depths[area.parent] + 1 });
         }
-        let levels = depths.chunk_by(|a, b| a == b).map(|level| level.len());
+        let levels: Vec<usize> = depths.chunk_by(|a, b| a == b).map(|level| level.len()).collect();
         self.submission.reset()?;
         self.submission.submit(0, [], |commands: Commands| {
             let push = [
@@ -252,16 +256,16 @@ impl PlanPass {
                 input.step,
             ];
             let wait = || barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
-            program.bind(commands, 0);
             program.push(commands, 0, &push);
+            program.bind(commands, 4);
+            program.dispatch(commands, (areas.len() * INTRA_MODES, superblocks));
             if references == 0 {
-                program.bind(commands, 4);
-                program.dispatch(commands, (areas.len() * INTRA_MODES, superblocks));
                 barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
                 return;
             }
+            program.bind(commands, 0);
             let mut first = 0;
-            for len in levels {
+            for len in &levels {
                 program.push(commands, 0, &[first as i32]);
                 program.dispatch(commands, (len * references, superblocks));
                 wait();
@@ -272,24 +276,27 @@ impl PlanPass {
             program.dispatch(commands, (areas.len(), superblocks));
             wait();
             program.bind(commands, 2);
-            program.dispatch(commands, (areas.len() * 2, superblocks));
-            wait();
+            let mut first = 0;
+            for len in &levels {
+                program.push(commands, 0, &[first as i32]);
+                program.dispatch(commands, (len * 2, superblocks));
+                wait();
+                first += len;
+            }
+            program.push(commands, 0, &[0]);
             program.bind(commands, 3);
             program.dispatch(commands, (areas.len() * KINDS, superblocks));
             barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
         })?;
         self.submission.wait()?;
-        let costs = costs.slice(count * kinds)?;
-        if references == 0 {
-            let intra_costs = costs.as_chunks::<2>().0.as_chunks().0.to_vec();
-            let (found, pairs, costs) = Default::default();
-            return Ok(PlanOutput { found, pairs, costs, intra_costs });
-        }
+        // Without references, only the intra modes have results.
+        let results = if references == 0 { 0 } else { count };
         Ok(PlanOutput {
             found: found.slice(count * references)?.to_vec(),
-            pairs: pairs.slice(count)?.to_vec(),
-            costs: costs.as_chunks().0.to_vec(),
-            intra_costs: Vec::new(),
+            pairs: pairs.slice(results)?.to_vec(),
+            costs: costs.slice(results)?.to_vec(),
+            intra_costs: modes.slice(count)?.to_vec(),
+            warps: warps.slice(results)?.to_vec(),
         })
     }
 }

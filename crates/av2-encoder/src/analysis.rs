@@ -353,6 +353,8 @@ pub struct Known {
     /// Which kinds of motion are worth a trial, if not all are: the best reference and the second
     /// one, the interpolation, a pair, and warps of the best and the second reference
     pub kinds: HashMap<Area, [bool; 6]>,
+    /// Good warps for a reference
+    pub warps: HashMap<(Area, usize), warp::Model>,
     /// The best vector for each reference, with its cost
     pub searches: HashMap<Area, Vec<(f32, Mv)>>,
     pub pairs: HashMap<(Area, [i8; 2]), Vectors>,
@@ -1037,7 +1039,7 @@ impl<'a> Analysis<'a> {
         let has_both = (1..count).any(|reference| is_past(reference) != is_past(0));
         let reference_bits = ReferenceBits::new(around, count, has_both, inter.has_tip);
         let find = |refs: [i8; 2]| candidates.find((at.1 / 4, at.0 / 4), size, refs);
-        let Known { searches, pairs, tips, trials, fits, kinds, .. } = known;
+        let Known { searches, pairs, tips, trials, fits, kinds, warps: models, .. } = known;
         let kinds = kinds.get(&(at, size)).copied().unwrap_or([true; 6]);
         let coarse = |mv: Mv| mv.map(|v| v / inter.step * inter.step);
         let near: Vec<[Mv; 2]> = (0..count as i8)
@@ -1126,7 +1128,12 @@ impl<'a> Analysis<'a> {
             let refs = [reference as i8, -1];
             let key = ((at, size), reference, warps.clone(), find(refs));
             let fitted = fits.entry(key).or_insert_with_key(|(_, _, warps, near)| {
-                target.fit(warps, near, searches[reference].1)
+                target.fit(
+                    warps,
+                    near,
+                    searches[reference].1,
+                    models.get(&((at, size), reference)).copied(),
+                )
             });
             for fitted in fitted {
                 let vectors = fitted.vectors;

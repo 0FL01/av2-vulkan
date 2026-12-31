@@ -15,6 +15,11 @@ const ONE: f32 = 65536.0;
 
 /// How often the model is improved
 const ROUNDS: usize = 3;
+/// The same for one that a device found
+const KNOWN_ROUNDS: usize = 1;
+
+/// The four parameters besides the movement, and the movement of the center in samples: y and x
+pub type Model = ([f32; 4], [f32; 2]);
 
 /// A block
 pub struct Target<'a> {
@@ -47,11 +52,19 @@ fn delta_bits(delta: &[i32]) -> f32 {
 
 impl Target<'_> {
     /// Finds a model that predicts the block better than its movement by `mv`. `bases` are the
-    /// candidates for the model, and `near` are those for the vector.
-    pub fn fit(&self, bases: &[(Mv, WarpParams)], near: &[[Mv; 2]], mv: Mv) -> Vec<Fitted> {
+    /// candidates for the model, and `near` are those for the vector. `known` is a good model if
+    /// there is one.
+    pub fn fit(
+        &self,
+        bases: &[(Mv, WarpParams)],
+        near: &[[Mv; 2]],
+        mv: Mv,
+        known: Option<Model>,
+    ) -> Vec<Fitted> {
+        let rounds = if known.is_some() { KNOWN_ROUNDS } else { ROUNDS };
         let samples = |mv: Mv| mv.map(|v| v as f32 / 8.0);
-        // From the movement alone, and from the first warp of a neighbor
-        let mut starts = vec![([0.0; 4], samples(mv))];
+        // From what is known or the movement alone, and from the first warp of a neighbor
+        let mut starts = vec![known.unwrap_or(([0.0; 4], samples(mv)))];
         let warp = bases.iter().find(|(_, params)| params[2..] != DEFAULT_WARP_PARAMS[2..]);
         starts.extend(warp.map(|(mv, params)| (deviation(params), samples(*mv))));
         let better = |a: Option<(f32, Fitted)>, b: Option<(f32, Fitted)>| {
@@ -59,7 +72,7 @@ impl Target<'_> {
         };
         let mut similar = None;
         for (model, moved) in starts {
-            similar = better(similar, self.improve(&bases[0].1, near, model, moved, false));
+            similar = better(similar, self.improve(&bases[0].1, near, model, moved, false, rounds));
         }
         let mut found = Vec::new();
         if let (Some(&(_, base)), Some((_, fitted))) = (bases.get(1), &similar)
@@ -69,7 +82,11 @@ impl Target<'_> {
             let mut affine = None;
             for (mv, params) in fitted.into_iter().chain(warp.copied()) {
                 let model = deviation(&params);
-                affine = better(affine, self.improve(&base, near, model, samples(mv), true));
+                affine =
+                    better(affine, self.improve(&base, near, model, samples(mv), true, rounds));
+            }
+            if let Some((model, moved)) = known {
+                affine = better(affine, self.improve(&base, near, model, moved, true, rounds));
             }
             found.extend(affine.map(|(_, fitted)| fitted));
         }
@@ -84,11 +101,12 @@ impl Target<'_> {
         mut model: [f32; 4],
         mut moved: [f32; 2],
         is_affine: bool,
+        rounds: usize,
     ) -> Option<(f32, Fitted)> {
         let (w, h) = (self.size.width(), self.size.height());
         let base_of = deviation(base);
         let mut best: Option<(f32, Fitted)> = None;
-        for round in 0..=ROUNDS {
+        for round in 0..=rounds {
             let units: [i32; 4] = [0, 1, 2, 3].map(|i| {
                 ((model[i] - base_of[i]) * UNITS).round().clamp(-MAX_DELTA, MAX_DELTA) as i32
             });
@@ -112,7 +130,7 @@ impl Target<'_> {
             } else if round > 1 {
                 break;
             }
-            if round == ROUNDS {
+            if round == rounds {
                 break;
             }
             // Go on from what can be coded.

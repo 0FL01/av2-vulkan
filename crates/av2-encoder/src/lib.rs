@@ -31,7 +31,7 @@ use av2_bitstream::{
 };
 use av2_decoder::{Decoder, Frame};
 use av2_dsp::plane::Plane;
-use av2_gpu::{Context, MotionPass, PlanPass};
+use av2_gpu::{Context, FilterPass, MotionPass, PlanPass};
 use motion::{Reference, Search};
 use std::sync::Arc;
 
@@ -202,6 +202,7 @@ pub struct Encoder {
     settings: Settings,
     motion_pass: Option<MotionPass>,
     plan_pass: Option<PlanPass>,
+    filter_pass: Option<FilterPass>,
     /// How many pictures came since the last key frame, with it. 0 if the next one is a key frame.
     position: u32,
     /// The last pictures, which are not coded yet
@@ -281,6 +282,7 @@ impl Encoder {
             settings,
             motion_pass: None,
             plan_pass: None,
+            filter_pass: None,
             position: 0,
             waiting: Vec::new(),
             key: None,
@@ -295,6 +297,7 @@ impl Encoder {
     pub fn use_device(&mut self, context: &Arc<Context>) -> Result<()> {
         self.motion_pass = Some(MotionPass::new(context)?);
         self.plan_pass = Some(PlanPass::new(context)?);
+        self.filter_pass = Some(FilterPass::new(context)?);
         Ok(())
     }
 
@@ -347,14 +350,22 @@ impl Encoder {
             let header = FrameHeader::simple_key_frame(&self.sequence, q_index)?;
             let step = recon::Quantizers::new(&header, q_index, recon::LAMBDA).step();
             let bit_depth = self.sequence.bit_depth.into();
-            weights = importance::weights(&pictures, &steps, bit_depth, step)?;
+            weights =
+                importance::weights(&pictures, &steps, bit_depth, step, self.motion_pass.as_mut())?;
             clean.resize_with(sources.len(), || None);
             let levels = steps.iter().map(|step| (step.offset, step.level));
             let first = key.is_some().then_some((0, 0));
             for (picture, level) in levels.chain(first) {
                 if level < FILTERED_LEVELS {
                     let range = if picture == 0 { KEY_FILTER_RANGE } else { FILTER_RANGE };
-                    let filtered = denoise::filter(&sources, picture, range, bit_depth, step)?;
+                    let filtered = denoise::filter(
+                        &sources,
+                        picture,
+                        range,
+                        bit_depth,
+                        step,
+                        self.motion_pass.as_mut(),
+                    )?;
                     clean[picture] = Some(filtered);
                 }
             }
@@ -522,7 +533,8 @@ impl Encoder {
             if self.plan_pass.is_some() {
                 tip_planes = Some([luma, interpolated(1), interpolated(2)]);
             }
-            inter.tip = Some(Search::new(&tip_reference, &source[0], lambda, inter.step, None)?);
+            let pass = self.motion_pass.as_mut();
+            inter.tip = Some(Search::new(&tip_reference, &source[0], lambda, inter.step, pass)?);
         }
         let analysis = analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref());
         let known = match (&mut self.plan_pass, &inter) {
@@ -544,7 +556,8 @@ impl Encoder {
         let symbols = coder.finish();
         let (tile, parsed) = symbols.encode(&seq, &header, self.decoder.refs(), 0)?;
         let frame = CodedFrame::of_encoder(&seq, &header, parsed);
-        let (header, mut filtered, errors) = filters::choose(&frame, &planes, source);
+        let (header, mut filtered, errors) =
+            filters::choose(self.filter_pass.as_mut(), &frame, &planes, source)?;
         let mut group =
             if is_key { header.write_key_frame(&seq)? } else { header.write_inter_frame(&seq)? };
 

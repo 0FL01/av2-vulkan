@@ -1,28 +1,46 @@
 //! Chooses the parameters of the in-loop filters by trying them.
+use crate::Result;
 use av2_bitstream::{CdefParams, CdefStrength, CodedFrame, FrameHeader};
-use av2_decoder::filter;
+use av2_decoder::{Stage, filter};
 use av2_dsp::plane::Plane;
+use av2_gpu::FilterPass;
 use rayon::prelude::*;
 use std::sync::Arc;
 
 /// Adds the filters to the header of a frame. `planes` are its samples without them. Also returns
-/// the filtered samples and the squared errors of each plane.
+/// the filtered samples and the squared errors of each plane. A device gets the same results.
 pub fn choose(
+    mut pass: Option<&mut FilterPass>,
     frame: &CodedFrame,
     planes: &[Plane; 3],
     source: &[Plane; 3],
-) -> (FrameHeader, [Plane; 3], [u64; 3]) {
+) -> Result<(FrameHeader, [Plane; 3], [u64; 3])> {
     let mut header = FrameHeader::clone(&frame.header);
     // Filters the planes for each header, and returns the squared errors of each plane.
-    let run = |planes: &[Plane], headers: Vec<FrameHeader>| -> Vec<(Vec<Plane>, [u64; 3])> {
+    let errors = |filtered: &[Plane]| -> [u64; 3] {
+        std::array::from_fn(|i| squared_errors(&filtered[i], &source[i]))
+    };
+    let mut run = |planes: &[Plane], headers: Vec<FrameHeader>| -> Result<Vec<_>> {
+        if let Some(pass) = &mut pass {
+            let mut frame = frame.clone();
+            let run = |header: FrameHeader| {
+                frame.header = Arc::new(header);
+                let mut filtered = planes.to_vec();
+                pass.run(&frame, &mut filtered, Stage::Cdef)?;
+                Ok((filtered, [0; 3]))
+            };
+            let mut results = headers.into_iter().map(run).collect::<Result<Vec<_>>>()?;
+            results.par_iter_mut().for_each(|(filtered, sums)| *sums = errors(filtered));
+            return Ok(results);
+        }
         let run = |header: FrameHeader| {
             let mut frame = frame.clone();
             frame.header = Arc::new(header);
             let filtered = filter(&frame, planes.to_vec(), &None, &mut |_, _| ()).planes;
-            let errors = std::array::from_fn(|i| squared_errors(&filtered[i], &source[i]));
+            let errors = errors(&filtered);
             (filtered, errors)
         };
-        headers.into_par_iter().map(run).collect()
+        Ok(headers.into_par_iter().map(run).collect())
     };
     let best = |results: &[(Vec<Plane>, [u64; 3])], planes: std::ops::Range<usize>| {
         let error = |i: &usize| results[*i].1[planes.clone()].iter().sum::<u64>();
@@ -35,7 +53,7 @@ pub fn choose(
         (header.deblock, header.deblock_delta_q, header.cdef) = ([true; 4], [delta; 4], None);
         header
     };
-    let results = run(planes, DEBLOCK_DELTAS.map(with_deblock).to_vec());
+    let results = run(planes, DEBLOCK_DELTAS.map(with_deblock).to_vec())?;
     let chosen: [usize; 3] = std::array::from_fn(|i| best(&results, i..i + 1));
     let deltas = [chosen[0], chosen[0], chosen[1], chosen[2]].map(|i| DEBLOCK_DELTAS[i]);
     let deblocked: Vec<Plane> = (0..3).map(|i| results[chosen[i]].0[i].clone()).collect();
@@ -51,11 +69,11 @@ pub fn choose(
     };
     let mut strength = CdefStrength { y_pri: 0, y_sec: 0, uv_pri: 0, uv_sec: 0 };
     let primary = PRIMARY.map(|v| CdefStrength { y_pri: v, uv_pri: v, ..strength });
-    let results = run(&deblocked, primary.map(with_cdef).to_vec());
+    let results = run(&deblocked, primary.map(with_cdef).to_vec())?;
     strength.y_pri = PRIMARY[best(&results, 0..1)];
     strength.uv_pri = PRIMARY[best(&results, 1..3)];
     let secondary = [0, 1, 2, 4].map(|v| CdefStrength { y_sec: v, uv_sec: v, ..strength });
-    let mut results = run(&deblocked, secondary.map(with_cdef).to_vec());
+    let mut results = run(&deblocked, secondary.map(with_cdef).to_vec())?;
     let (luma, chroma) = (best(&results, 0..1), best(&results, 1..3));
     strength.y_sec = secondary[luma].y_sec;
     strength.uv_sec = secondary[chroma].uv_sec;
@@ -69,7 +87,7 @@ pub fn choose(
     // The strengths of luma do not change chroma.
     let mut filtered = |i: usize, plane: usize| std::mem::take(&mut results[i].0[plane]);
     let filtered = [filtered(luma, 0), filtered(chroma, 1), filtered(chroma, 2)];
-    (header, filtered, errors)
+    Ok((header, filtered, errors))
 }
 
 pub fn squared_errors(a: &Plane, b: &Plane) -> u64 {

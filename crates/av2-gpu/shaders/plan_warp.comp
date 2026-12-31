@@ -151,10 +151,16 @@ bool improve(inout Model m, bool is_affine) {
 }
 
 // Improves a model of a movement, first with zoom and rotation, then with four free parameters.
-// Returns the bits.
-float fit(inout Model best) {
-    Model m = best;
+// It starts from the warp of the area around this one instead if that is better. Returns the bits.
+float fit(inout Model best, bool has_parent, Model parent) {
+    Model own = best, m = best;
     vec4 base = vec4(0.0);
+    if (has_parent) {
+        m = parent;
+        base = parent.model;
+    }
+    float parent_cost = 1e30;
+    int probes = has_parent ? 2 : 0;
     bool is_affine = false;
     float best_cost = 1e30, least = 1e30, best_bits = 0.0;
     int turn = 0;
@@ -172,6 +178,17 @@ float fit(inout Model best) {
             best_bits = bits;
         }
         bool is_done = cost >= least && turn > 1 || turn == ROUNDS;
+        if (probes > 0) {
+            probes--;
+            bool is_own = probes == 0;
+            if (!is_own) parent_cost = cost;
+            if (!is_own || parent_cost < cost) {
+                // The sums are those of the other start.
+                m = is_own ? parent : own;
+                base = is_own ? parent.model : vec4(0.0);
+                continue;
+            }
+        }
         least = min(least, cost);
         if (!is_done) is_done = !improve(m, is_affine);
         turn++;
@@ -200,7 +217,23 @@ void main() {
         starts_of(superblock, index, reference, near);
         ivec2 mv = unpack_mv(found[found_at(superblock, index, reference)].mv);
         Model best = Model(vec2(mv.yx) / 8.0, vec4(0.0));
-        result.bits = fit(best);
+        Model parent = Model(vec2(0.0), vec4(0.0));
+        bool has_parent = false;
+        if (index > 0) {
+            uint around = areas[index].y, packed_around = areas[around].x;
+            for (uint i = 0; i < 2; i++) {
+                Warp warp = warps[(superblock * area_count + around) * 2 + i];
+                if (warp.reference != reference || warp.model == vec4(0.0)) continue;
+                vec2 middle = vec2(at % 64) + 0.5 * vec2(size)
+                    - vec2(packed_around & 255, packed_around >> 8 & 255)
+                    - 0.5 * vec2(packed_around >> 16 & 255, packed_around >> 24);
+                parent.moved = warp.moved
+                    + vec2(dot(warp.model.xy, middle), dot(warp.model.zw, middle));
+                parent.model = warp.model;
+                has_parent = true;
+            }
+        }
+        result.bits = fit(best, has_parent, parent);
         result.moved = best.moved;
         result.model = best.model;
     }
