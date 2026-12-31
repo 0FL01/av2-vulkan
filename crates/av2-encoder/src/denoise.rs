@@ -34,17 +34,15 @@ pub fn filter(
     let columns = source[0].width / BLOCK;
     let blocks = columns * (source[0].height / BLOCK);
     let around = index.saturating_sub(range)..(index + range + 1).min(pictures.len());
-    let mut sums: [Vec<[f32; 2]>; 3] = std::array::from_fn(|i| {
-        let rows = (0..source[i].height).flat_map(|y| &source[i].row(y)[..source[i].width]);
-        rows.map(|&v| [f32::from(v), 1.0]).collect()
-    });
-    // The variance of the noise in both pictures
-    let mut noise: Option<[f32; 3]> = None;
     let mut others: Vec<usize> = around.filter(|&other| other != index).collect();
     others.sort_by_key(|other| other.abs_diff(index));
-    for other in others {
-        let reference = Reference::new(&pictures[other][0], bit_depth);
-        let search = Search::new(&reference, &source[0], 0.3 * step, 1, pass.as_deref_mut())?;
+    let reference = |&other: &usize| Reference::new(&pictures[other][0], bit_depth);
+    let references: Vec<Reference> = others.par_iter().map(reference).collect();
+    let search = |reference| Search::new(reference, &source[0], 0.3 * step, 1, pass.as_deref_mut());
+    let searches: Vec<Search> = references.iter().map(search).collect::<Result<_, Error>>()?;
+
+    // What each picture has for this one, and how much it differs
+    let moved = |(&other, search): (&usize, &Search)| {
         let vectors: Vec<Mv> = (0..blocks)
             .into_par_iter()
             .map(|i| {
@@ -53,41 +51,43 @@ pub fn filter(
                 search.block(at, (BLOCK, BLOCK), &starts).1
             })
             .collect();
-        let predicted: Vec<Vec<f32>> = (0..3)
-            .into_par_iter()
-            .map(|plane| moved(&pictures[other][plane], plane, &vectors, columns, bit_depth))
-            .collect();
-        let differences: Vec<Vec<f32>> =
-            (0..3).into_par_iter().map(|i| around_each(&source[i], &predicted[i])).collect();
-        let noise = *noise.get_or_insert_with(|| {
-            std::array::from_fn(|i| {
-                let mut sorted: Vec<f32> = differences[i].iter().step_by(7).copied().collect();
-                sorted.sort_by(f32::total_cmp);
-                sorted[(sorted.len() as f32 * QUIET) as usize].max(0.1)
-            })
+        let planes = (0..3).into_par_iter().map(|i| {
+            let predicted = moved(&pictures[other][i], i, &vectors, columns, bit_depth);
+            let differences = around_each(&source[i], &predicted);
+            (predicted, differences)
         });
-        for (i, sums) in sums.iter_mut().enumerate() {
-            let scale = 1.0 / noise[i];
-            for ((sum, value), difference) in
-                sums.iter_mut().zip(&predicted[i]).zip(&differences[i])
-            {
-                // Differences like those of noise do not matter.
-                let excess = (difference * scale - 1.0).max(0.0);
-                let weight = SHARE * (-excess / TOLERANCE).exp();
-                sum[0] += weight * value;
-                sum[1] += weight;
-            }
-        }
-    }
+        planes.collect()
+    };
+    let moved: Vec<Vec<(Vec<f32>, Vec<f32>)>> =
+        others.par_iter().zip(&searches).map(moved).collect();
+
     Ok(std::array::from_fn(|i| {
         let mut plane = source[i].clone();
-        let (width, height) = (plane.width, plane.height);
-        for y in 0..height {
-            let row = &sums[i][y * width..][..width];
-            for (out, [sum, weight]) in plane.block_mut(0, y)[..width].iter_mut().zip(row) {
+        let Some(nearest) = moved.first() else { return plane };
+        // The variance of the noise in both pictures
+        let mut sorted: Vec<f32> = nearest[i].1.iter().step_by(7).copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        let noise = sorted[(sorted.len() as f32 * QUIET) as usize].max(0.1);
+        let scale = 1.0 / noise;
+        let (width, height, stride) = (plane.width, plane.height, plane.stride);
+        let rows = plane.block_mut(0, 0).par_chunks_mut(stride).take(height);
+        rows.enumerate().for_each(|(y, row)| {
+            let mut sums: Vec<[f32; 2]> = row[..width].iter().map(|&v| [v.into(), 1.0]).collect();
+            for planes in &moved {
+                let [values, differences] =
+                    [&planes[i].0, &planes[i].1].map(|samples| &samples[y * width..][..width]);
+                for ((sum, value), difference) in sums.iter_mut().zip(values).zip(differences) {
+                    // Differences like those of noise do not matter.
+                    let excess = (difference * scale - 1.0).max(0.0);
+                    let weight = SHARE * (-excess / TOLERANCE).exp();
+                    sum[0] += weight * value;
+                    sum[1] += weight;
+                }
+            }
+            for (out, [sum, weight]) in row.iter_mut().zip(sums) {
                 *out = (sum / weight + 0.5) as u16;
             }
-        }
+        });
         plane
     }))
 }
