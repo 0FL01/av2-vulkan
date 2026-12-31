@@ -2,8 +2,8 @@
 //! block, the motion vector with the smallest SAD against the reference plane, and the same for
 //! each 16x16 block of smaller pictures.
 use crate::{
-    Buffer, Context, Error, MemoryUse, Result,
-    context::{ANY_ACCESS, Commands, HOST_READ, Submission, barrier},
+    Context, Error, MemoryUse, Result,
+    context::{Commands, Staged, Submission},
     program::{Program, shader},
 };
 use std::sync::Arc;
@@ -31,10 +31,9 @@ pub struct MeBlock {
 pub struct MotionPass {
     context: Arc<Context>,
     program: Program,
-    planes: Option<Buffer<u16>>,
-    blocks: Option<Buffer<MeBlock>>,
-    /// The shader writes here; the buffer is host-coherent, so the host reads it directly.
-    out: Option<Buffer<i32>>,
+    planes: Staged<u16>,
+    blocks: Staged<MeBlock>,
+    out: Staged<i32>,
     submission: Submission,
 }
 
@@ -54,9 +53,9 @@ impl MotionPass {
                 &[(shader!("me"), &[RADIUS, 64, 2, 0]), (shader!("me"), &[SMALL_RADIUS, 16, 1, 1])],
             )?,
             context: context.clone(),
-            planes: None,
-            blocks: None,
-            out: None,
+            planes: Staged::default(),
+            blocks: Staged::default(),
+            out: Staged::default(),
             submission: Submission::new(context)?,
         })
     }
@@ -76,26 +75,24 @@ impl MotionPass {
             return Ok(());
         }
         let context = self.context.clone();
-        let plane_buf =
-            Buffer::reserve(&mut self.planes, &context, planes.len(), MemoryUse::Upload)?;
-        plane_buf.write(0, planes);
-        let block_buf =
-            Buffer::reserve(&mut self.blocks, &context, blocks.len(), MemoryUse::Upload)?;
-        block_buf.write(0, blocks);
-        let out_buf = Buffer::reserve(&mut self.out, &context, out.len(), MemoryUse::Upload)?;
-        self.program.set_buffers(&[plane_buf.raw, block_buf.raw, out_buf.raw]);
+        let samples = self.planes.upload(&context, planes)?;
+        let inputs = self.blocks.upload(&context, blocks)?;
+        let vectors = self.out.reserve(&context, out.len(), MemoryUse::Readback)?;
+        self.program.set_buffers(&[samples.device, inputs.device, vectors.device]);
 
         let count = blocks.len();
         self.submission.reset()?;
         self.submission.submit(0, [], |commands: Commands| {
+            samples.to_device(&context, commands);
+            inputs.to_device(&context, commands);
             for (shader, blocks) in [0..small, small..count].into_iter().enumerate() {
                 self.program.bind(commands, shader);
                 self.program.dispatch_range(commands, blocks);
             }
-            barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
+            vectors.to_host(&context, commands);
         })?;
         self.submission.wait()?;
-        out_buf.read(0, out)?;
+        out.copy_from_slice(vectors.host.slice(out.len())?);
         Ok(())
     }
 }

@@ -2,8 +2,8 @@
 //! each reference, and what each kind of prediction costs. Areas are the blocks that a superblock
 //! can be divided into.
 use crate::{
-    Buffer, Context, MemoryUse, Result,
-    context::{ANY_ACCESS, Commands, HOST_READ, SHADER_ACCESS, SHADER_WRITE, Submission, barrier},
+    Context, MemoryUse, Result,
+    context::{Commands, SHADER_ACCESS, SHADER_WRITE, Staged, Submission, barrier},
     program::{Program, shader},
 };
 use av2_dsp::plane::Plane;
@@ -156,16 +156,16 @@ fn with_border(plane: &Plane) -> Vec<u16> {
 
 #[derive(Default)]
 struct Buffers {
-    samples: Option<Buffer<u16>>,
-    layouts: Option<Buffer<[u32; 4]>>,
-    areas: Option<Buffer<[u32; 2]>>,
-    starts: Option<Buffer<i32>>,
-    numbers: Option<Buffer<PlanNumbers>>,
-    found: Option<Buffer<Found>>,
-    pairs: Option<Buffer<Pair>>,
-    costs: Option<Buffer<[f32; KINDS]>>,
-    intra_costs: Option<Buffer<[[f32; 2]; INTRA_MODES]>>,
-    warps: Option<Buffer<[Warp; 2]>>,
+    samples: Staged<u16>,
+    layouts: Staged<[u32; 4]>,
+    areas: Staged<[u32; 2]>,
+    starts: Staged<i32>,
+    numbers: Staged<PlanNumbers>,
+    found: Staged<Found>,
+    pairs: Staged<Pair>,
+    costs: Staged<[f32; KINDS]>,
+    intra_costs: Staged<[[f32; 2]; INTRA_MODES]>,
+    warps: Staged<[Warp; 2]>,
 }
 
 pub struct PlanPass {
@@ -209,15 +209,14 @@ impl PlanPass {
         let planes = || input.pictures.iter().copied().chain(input.decoded).flatten();
         let len = |plane: &Plane| (plane.width + 2 * BORDER) * (plane.height + 2 * BORDER);
 
-        let upload = MemoryUse::Upload;
         let buffers = &mut self.buffers;
-        let samples = planes().map(len).sum();
-        let samples = Buffer::reserve(&mut buffers.samples, &context, samples, upload)?;
+        let count_samples = planes().map(len).sum();
+        let samples = buffers.samples.reserve(&context, count_samples, MemoryUse::Upload)?;
         let mut layouts = Vec::new();
         let mut start = 0;
         for picture in input.pictures.iter().copied().chain(input.decoded) {
             for plane in picture {
-                samples.write(start, &with_border(plane));
+                samples.host.write(start, &with_border(plane));
                 let stride = plane.width + 2 * BORDER;
                 let offset = start + BORDER * stride + BORDER;
                 layouts.push([offset, stride, plane.width, plane.height].map(|v| v as u32));
@@ -226,38 +225,34 @@ impl PlanPass {
             // The shaders expect three.
             layouts.resize(layouts.len().next_multiple_of(3), [0; 4]);
         }
-        let layout_buffer = Buffer::reserve(&mut buffers.layouts, &context, layouts.len(), upload)?;
-        layout_buffer.write(0, &layouts);
+        let layouts = buffers.layouts.upload(&context, &layouts)?;
         let areas = input.areas.iter().map(|area| {
             let bytes = [area.at.0, area.at.1, area.size.0, area.size.1].map(|v| v as u8);
             [u32::from_le_bytes(bytes), area.parent as u32]
         });
         let areas: Vec<[u32; 2]> = areas.collect();
-        let area_buffer = Buffer::reserve(&mut buffers.areas, &context, areas.len(), upload)?;
-        area_buffer.write(0, &areas);
+        let area_buffer = buffers.areas.upload(&context, &areas)?;
         let starts: Vec<i32> = input.starts.iter().flatten().map(|&mv| pack(mv)).collect();
         assert_eq!(starts.len(), 2 * superblocks * references);
-        let start_buffer = Buffer::reserve(&mut buffers.starts, &context, starts.len(), upload)?;
-        start_buffer.write(0, &starts);
-        let number_buffer = Buffer::reserve(&mut buffers.numbers, &context, 1, upload)?;
-        number_buffer.write(0, &[*input.numbers]);
+        let start_buffer = buffers.starts.upload(&context, &starts)?;
+        let numbers = buffers.numbers.upload(&context, &[*input.numbers])?;
         let result = MemoryUse::Readback;
-        let found = Buffer::reserve(&mut buffers.found, &context, count * references, result)?;
-        let pairs = Buffer::reserve(&mut buffers.pairs, &context, count, result)?;
-        let costs = Buffer::reserve(&mut buffers.costs, &context, count, result)?;
-        let modes = Buffer::reserve(&mut buffers.intra_costs, &context, count, result)?;
-        let warps = Buffer::reserve(&mut buffers.warps, &context, count, MemoryUse::Readback)?;
+        let found = buffers.found.reserve(&context, count * references, result)?;
+        let pairs = buffers.pairs.reserve(&context, count, result)?;
+        let costs = buffers.costs.reserve(&context, count, result)?;
+        let modes = buffers.intra_costs.reserve(&context, count, result)?;
+        let warps = buffers.warps.reserve(&context, count, result)?;
         program.set_buffers(&[
-            samples.raw,
-            layout_buffer.raw,
-            area_buffer.raw,
-            start_buffer.raw,
-            number_buffer.raw,
-            found.raw,
-            pairs.raw,
-            costs.raw,
-            warps.raw,
-            modes.raw,
+            samples.device,
+            layouts.device,
+            area_buffer.device,
+            start_buffer.device,
+            numbers.device,
+            found.device,
+            pairs.device,
+            costs.device,
+            warps.device,
+            modes.device,
         ]);
 
         // The areas with the same number of areas around them do not need each other.
@@ -278,11 +273,16 @@ impl PlanPass {
                 if input.decoded.is_some() { 3 * input.pictures.len() as i32 } else { 0 },
             ];
             let wait = || barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
+            samples.to_device(&context, commands);
+            layouts.to_device(&context, commands);
+            area_buffer.to_device(&context, commands);
+            start_buffer.to_device(&context, commands);
+            numbers.to_device(&context, commands);
             program.push(commands, 0, &push);
             let intra = || {
                 program.bind(commands, 4);
                 program.dispatch(commands, (areas.len() * INTRA_MODES, superblocks));
-                barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
+                modes.to_host(&context, commands);
             };
             if references == 0 {
                 return intra();
@@ -296,7 +296,7 @@ impl PlanPass {
                 first += len;
             }
             if input.only_vectors {
-                return barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
+                return found.to_host(&context, commands);
             }
             program.push(commands, 0, &[0]);
             program.bind(commands, 1);
@@ -315,16 +315,20 @@ impl PlanPass {
             program.dispatch(commands, (areas.len() * KINDS, superblocks));
             wait();
             intra();
+            found.to_host(&context, commands);
+            pairs.to_host(&context, commands);
+            costs.to_host(&context, commands);
+            warps.to_host(&context, commands);
         })?;
         self.submission.wait()?;
         // Without references, only the intra modes have results.
         let results = if references == 0 || input.only_vectors { 0 } else { count };
         Ok(PlanOutput {
-            found: found.slice(count * references)?.to_vec(),
-            pairs: pairs.slice(results)?.to_vec(),
-            costs: costs.slice(results)?.to_vec(),
-            intra_costs: modes.slice(if input.only_vectors { 0 } else { count })?.to_vec(),
-            warps: warps.slice(results)?.to_vec(),
+            found: found.host.slice(count * references)?.to_vec(),
+            pairs: pairs.host.slice(results)?.to_vec(),
+            costs: costs.host.slice(results)?.to_vec(),
+            intra_costs: modes.host.slice(if input.only_vectors { 0 } else { count })?.to_vec(),
+            warps: warps.host.slice(results)?.to_vec(),
         })
     }
 }

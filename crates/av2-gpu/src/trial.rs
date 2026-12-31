@@ -3,7 +3,7 @@
 //! kept.
 use crate::{
     Buffer, Context, MemoryUse, PlanNumbers, PlaneLayout, Result,
-    context::{ANY_ACCESS, Commands, HOST_READ, SHADER_ACCESS, SHADER_WRITE, Submission, barrier},
+    context::{Commands, SHADER_ACCESS, SHADER_WRITE, Staged, Submission, barrier},
     predict::table_data,
     program::{Program, shader},
 };
@@ -98,22 +98,20 @@ pub struct TrialOutput {
 
 #[derive(Default)]
 struct Buffers {
-    source: Option<Buffer<u16>>,
-    decoded: Option<Buffer<u16>>,
-    host_decoded: Option<Buffer<u16>>,
+    source: Staged<u16>,
+    decoded: Staged<u16>,
     scratch: Option<Buffer<u16>>,
     cells: Option<Buffer<u32>>,
-    blocks: Option<Buffer<TrialBlock>>,
-    chosen: Option<Buffer<[u32; 2]>>,
+    blocks: Staged<TrialBlock>,
+    chosen: Staged<[u32; 2]>,
     costs: Option<Buffer<f32>>,
-    totals: Option<Buffer<f32>>,
-    host_totals: Option<Buffer<f32>>,
-    nodes: Option<Buffer<TrialNode>>,
-    ways: Option<Buffer<TrialWay>>,
-    items: Option<Buffer<u32>>,
-    best_ways: Option<Buffer<u32>>,
-    tables: Option<Buffer<i32>>,
-    numbers: Option<Buffer<PlanNumbers>>,
+    totals: Staged<f32>,
+    nodes: Staged<TrialNode>,
+    ways: Staged<TrialWay>,
+    items: Staged<u32>,
+    best_ways: Staged<u32>,
+    tables: Staged<i32>,
+    numbers: Staged<PlanNumbers>,
 }
 
 pub struct TrialPass {
@@ -122,16 +120,6 @@ pub struct TrialPass {
     program: Option<(u32, Program)>,
     buffers: Buffers,
     submission: Submission,
-}
-
-fn upload<'a, T: Copy>(
-    slot: &'a mut Option<Buffer<T>>,
-    context: &Arc<Context>,
-    data: &[T],
-) -> Result<&'a Buffer<T>> {
-    let buffer = Buffer::reserve(slot, context, data.len(), MemoryUse::Upload)?;
-    buffer.write(0, data);
-    Ok(buffer)
 }
 
 impl TrialPass {
@@ -167,60 +155,58 @@ impl TrialPass {
         let most = input.steps.iter().map(|step| step.blocks.len()).max().unwrap_or(0);
 
         let buffers = &mut self.buffers;
-        let source = Buffer::reserve(&mut buffers.source, &context, samples, MemoryUse::Upload)?;
+        let source = buffers.source.reserve(&context, samples, MemoryUse::Upload)?;
         for (layout, plane) in layouts.iter().zip(input.source) {
             assert_eq!(plane.data.len(), layout.len);
-            source.write(layout.offset, &plane.data);
+            source.host.write(layout.offset, &plane.data);
         }
         let (device, back) = (MemoryUse::Device, MemoryUse::Readback);
-        let decoded = Buffer::reserve(&mut buffers.decoded, &context, samples, device)?;
-        let host_decoded = Buffer::reserve(&mut buffers.host_decoded, &context, samples, back)?;
+        let decoded = buffers.decoded.reserve(&context, samples, back)?;
         let scratch = input.places * PLACE_SAMPLES;
         let scratch = Buffer::reserve(&mut buffers.scratch, &context, scratch, device)?;
         let cells = place_cells + input.places * PLACE_CELLS;
         let cells = Buffer::reserve(&mut buffers.cells, &context, cells, device)?;
-        let blocks = upload(&mut buffers.blocks, &context, input.blocks)?;
+        let blocks = buffers.blocks.upload(&context, input.blocks)?;
         let count = input.blocks.len();
-        let chosen = Buffer::reserve(&mut buffers.chosen, &context, count, back)?;
+        let chosen = buffers.chosen.reserve(&context, count, back)?;
         let costs = most * (LUMA_MODES + CHROMA_MODES);
         let costs = Buffer::reserve(&mut buffers.costs, &context, costs, device)?;
         let total_count = count + input.nodes.len();
-        let totals = Buffer::reserve(&mut buffers.totals, &context, total_count, device)?;
-        let host_totals = Buffer::reserve(&mut buffers.host_totals, &context, total_count, back)?;
-        let nodes = upload(&mut buffers.nodes, &context, input.nodes)?;
-        let ways = upload(&mut buffers.ways, &context, input.ways)?;
-        let items = upload(&mut buffers.items, &context, input.items)?;
-        let best_ways = Buffer::reserve(&mut buffers.best_ways, &context, input.nodes.len(), back)?;
-        let tables = upload(&mut buffers.tables, &context, &table_data())?;
-        let numbers = upload(&mut buffers.numbers, &context, &[*input.numbers])?;
+        let totals = buffers.totals.reserve(&context, total_count, back)?;
+        let nodes = buffers.nodes.upload(&context, input.nodes)?;
+        let ways = buffers.ways.upload(&context, input.ways)?;
+        let items = buffers.items.upload(&context, input.items)?;
+        let best_ways = buffers.best_ways.reserve(&context, input.nodes.len(), back)?;
+        let tables = buffers.tables.upload(&context, &table_data())?;
+        let numbers = buffers.numbers.upload(&context, &[*input.numbers])?;
         program.set_buffers(&[
-            source.raw,
-            decoded.raw,
+            source.device,
+            decoded.device,
             scratch.raw,
             cells.raw,
-            blocks.raw,
-            chosen.raw,
+            blocks.device,
+            chosen.device,
             costs.raw,
-            totals.raw,
-            nodes.raw,
-            ways.raw,
-            items.raw,
-            best_ways.raw,
-            tables.raw,
-            numbers.raw,
+            totals.device,
+            nodes.device,
+            ways.device,
+            items.device,
+            best_ways.device,
+            tables.device,
+            numbers.device,
         ]);
 
         let mut push = vec![0, count as i32, cell_columns as i32, place_cells as i32, 0];
         push.extend(layouts.iter().flat_map(PlaneLayout::words));
         // Devices stop programs that seem to hang, so there are several submissions.
         let mut parts = vec![0];
-        let mut blocks = 0;
+        let mut submitted = 0;
         for (i, step) in input.steps.iter().enumerate() {
-            if blocks > SUBMITTED_BLOCKS {
+            if submitted > SUBMITTED_BLOCKS {
                 parts.push(i);
-                blocks = 0;
+                submitted = 0;
             }
-            blocks += step.blocks.len();
+            submitted += step.blocks.len();
         }
         parts.push(input.steps.len());
         self.submission.reset()?;
@@ -228,6 +214,15 @@ impl TrialPass {
         for part in parts.windows(2) {
             self.submission.submit(0, [], |commands: Commands| {
                 let wait = || barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
+                if part[0] == 0 {
+                    source.to_device(&context, commands);
+                    blocks.to_device(&context, commands);
+                    nodes.to_device(&context, commands);
+                    ways.to_device(&context, commands);
+                    items.to_device(&context, commands);
+                    tables.to_device(&context, commands);
+                    numbers.to_device(&context, commands);
+                }
                 program.push(commands, 0, &push);
                 let chroma_costs = (most * LUMA_MODES) as i32;
                 for step in &input.steps[part[0]..part[1]] {
@@ -263,25 +258,24 @@ impl TrialPass {
                     before = luma;
                 }
                 if part[1] == input.steps.len() {
-                    let size = samples as u64 * 2;
-                    context.copy_buffer(commands, decoded.raw, host_decoded.raw, size);
-                    let size = total_count as u64 * 4;
-                    context.copy_buffer(commands, totals.raw, host_totals.raw, size);
-                    barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
+                    decoded.to_host(&context, commands);
+                    totals.to_host(&context, commands);
+                    chosen.to_host(&context, commands);
+                    best_ways.to_host(&context, commands);
                 }
             })?;
         }
         self.submission.wait()?;
-        let samples = host_decoded.slice(samples)?;
+        let samples = decoded.host.slice(samples)?;
         let planes = std::array::from_fn(|i| {
             let mut plane = input.source[i].clone();
             plane.data.copy_from_slice(&samples[layouts[i].offset..][..layouts[i].len]);
             plane
         });
         Ok(TrialOutput {
-            chosen: chosen.slice(count)?.to_vec(),
-            ways: best_ways.slice(input.nodes.len())?.to_vec(),
-            totals: host_totals.slice(total_count)?.to_vec(),
+            chosen: chosen.host.slice(count)?.to_vec(),
+            ways: best_ways.host.slice(input.nodes.len())?.to_vec(),
+            totals: totals.host.slice(total_count)?.to_vec(),
             decoded: planes,
         })
     }

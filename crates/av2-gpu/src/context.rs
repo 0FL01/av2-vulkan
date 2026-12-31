@@ -1048,6 +1048,64 @@ impl MemoryUse {
     }
 }
 
+/// A buffer in device memory with another one that the host can use, for data that shaders read or
+/// write often.
+pub(crate) struct Staged<T: Copy> {
+    host: Option<Buffer<T>>,
+    device: Option<Buffer<T>>,
+}
+
+impl<T: Copy> Default for Staged<T> {
+    fn default() -> Self {
+        Self { host: None, device: None }
+    }
+}
+
+impl<T: Copy> Staged<T> {
+    /// Makes room for `len` values that the host writes (`MemoryUse::Upload`) or reads
+    /// (`MemoryUse::Readback`).
+    pub fn reserve(
+        &mut self,
+        context: &Arc<Context>,
+        len: usize,
+        host_use: MemoryUse,
+    ) -> Result<StagedParts<'_, T>> {
+        let host = Buffer::reserve(&mut self.host, context, len, host_use)?;
+        let device = Buffer::reserve(&mut self.device, context, len, MemoryUse::Device)?;
+        Ok(StagedParts { host, device: device.raw, len })
+    }
+
+    /// Makes a copy of `data` that commands can put into device memory.
+    pub fn upload(&mut self, context: &Arc<Context>, data: &[T]) -> Result<StagedParts<'_, T>> {
+        let parts = self.reserve(context, data.len(), MemoryUse::Upload)?;
+        parts.host.write(0, data);
+        Ok(parts)
+    }
+}
+
+/// The first `len` values of [`Staged`]
+pub(crate) struct StagedParts<'a, T: Copy> {
+    pub host: &'a mut Buffer<T>,
+    /// What shaders use
+    pub device: vk::Buffer,
+    len: usize,
+}
+
+impl<T: Copy> StagedParts<'_, T> {
+    fn size(&self) -> u64 {
+        (self.len * size_of::<T>()) as u64
+    }
+
+    pub fn to_device(&self, context: &Context, commands: Commands) {
+        context.copy_buffer(commands, self.host.raw, self.device, self.size());
+    }
+
+    pub fn to_host(&self, context: &Context, commands: Commands) {
+        context.copy_buffer(commands, self.device, self.host.raw, self.size());
+        barrier(&context.device, commands, TRANSFER_WRITE, HOST_READ);
+    }
+}
+
 /// A storage buffer with room for `capacity` values of `T`. It is mapped unless
 /// it is for [`MemoryUse::Device`].
 pub struct Buffer<T: Copy> {
