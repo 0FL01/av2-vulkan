@@ -281,7 +281,7 @@ pub fn parts(size: BlockSize, partition: Partition) -> Option<Vec<((usize, usize
 const INTRA_BITS: f32 = 2.0;
 
 /// A block with inter prediction
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Block {
     cost: f32,
     vectors: Vectors,
@@ -289,9 +289,14 @@ struct Block {
     trial: Trial,
 }
 
+/// The levels of each plane, as far as a trial has found them
+type Tried = [Option<Option<Levels>>; 3];
+
 /// What a prediction from other frames leads to
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Trial {
+    /// Of each plane
+    levels: Arc<[Option<Levels>; 3]>,
     /// Without the bits for the vectors
     cost: f32,
     /// Whether there are no coefficients
@@ -898,31 +903,28 @@ impl<'a> Analysis<'a> {
         let lambda = self.quant.lambda;
         let inter =
             self.inter.map(|inter| self.inter_block(inter, state, known, (x, y), size, starts));
-        let (whole, choice) = match inter {
+        let of_inter = |block: &Block| {
+            let levels = block.trial.levels.each_ref().map(|levels| Some(levels.clone()));
+            (block.cost, Choice::Inter(block.vectors, block.motion), levels)
+        };
+        let (whole, choice, tried) = match &inter {
             // Nothing is left to code.
-            Some(Block { cost, vectors, motion, trial: Trial { skip: true, .. } }) => {
-                (cost, Choice::Inter(vectors, motion))
-            }
-            Some(Block { cost, vectors, motion, .. })
-                if known.never_intra.contains(&((x, y), size)) =>
-            {
-                (cost, Choice::Inter(vectors, motion))
+            Some(block) if block.trial.skip || known.never_intra.contains(&((x, y), size)) => {
+                of_inter(block)
             }
             _ => {
-                let limit = inter.map_or([f32::INFINITY; 2], |inter| {
+                let limit = inter.as_ref().map_or([f32::INFINITY; 2], |inter| {
                     [inter.cost - INTRA_BITS * lambda, 1.3 * inter.trial.satd]
                 });
-                let (intra, modes) = self.block(state, (x, y), size, limit);
-                match inter {
-                    Some(inter) if inter.cost < intra + INTRA_BITS * lambda => {
-                        (inter.cost, Choice::Inter(inter.vectors, inter.motion))
-                    }
-                    Some(_) => (intra + INTRA_BITS * lambda, Choice::Intra(modes)),
-                    None => (intra, Choice::Intra(modes)),
+                let (intra, modes, tried) = self.block(state, (x, y), size, limit);
+                match &inter {
+                    Some(inter) if inter.cost < intra + INTRA_BITS * lambda => of_inter(inter),
+                    Some(_) => (intra + INTRA_BITS * lambda, Choice::Intra(modes), tried),
+                    None => (intra, Choice::Intra(modes), tried),
                 }
             }
         };
-        let levels = Arc::new(self.decode(state, (x, y), size, choice));
+        let levels = Arc::new(self.decode(state, (x, y), size, choice, tried));
         let tree = Tree::Block { at: (x, y), size, choice, levels };
         state.store(&tree);
         let mut best = (whole + lambda, tree);
@@ -992,12 +994,14 @@ impl<'a> Analysis<'a> {
     }
 
     /// Leaves the decoded samples of a block in `state`, and returns the levels of each plane.
+    /// Those in `tried` are not searched again.
     fn decode(
         &self,
         State { planes, field, .. }: &mut State,
         (x, y): (usize, usize),
         size: BlockSize,
         choice: Choice,
+        mut tried: Tried,
     ) -> [Option<Levels>; 3] {
         let (w, h) = (size.width(), size.height());
         [0, 1, 2].map(|plane| {
@@ -1042,12 +1046,14 @@ impl<'a> Analysis<'a> {
                 }
                 (Choice::Inter(..), None) => unreachable!("motion without a reference"),
             }
-            let residual = residual(&self.source[plane], &planes[plane], &site);
             let tx = tx_size(&site);
-            let (_, levels) = match plane {
-                0 => self.quant.code_luma(tx, luma_mode, &residual),
-                _ => self.quant.code(plane, tx, &residual),
-            };
+            let levels = tried[plane].take().unwrap_or_else(|| {
+                let residual = residual(&self.source[plane], &planes[plane], &site);
+                match plane {
+                    0 => self.quant.code_luma(tx, luma_mode, &residual).1,
+                    _ => self.quant.code(plane, tx, &residual).1,
+                }
+            });
             self.quant.add_residual(&mut planes[plane], plane, (x, y), tx, &levels);
             levels
         })
@@ -1107,12 +1113,12 @@ impl<'a> Analysis<'a> {
                 if i >= limit && !is_wanted(&vectors) {
                     continue;
                 }
-                let trial = *trials
+                let trial = trials
                     .entry(((at, size), vectors))
                     .or_insert_with(|| self.with_vectors(inter, at, size, &vectors));
                 let cost = trial.cost + self.quant.lambda * (base + bits);
-                if best.is_none_or(|best| cost < best.cost) {
-                    best = Some(Block { cost, vectors, motion, trial });
+                if best.as_ref().is_none_or(|best| cost < best.cost) {
+                    best = Some(Block { cost, vectors, motion, trial: trial.clone() });
                 }
             }
         };
@@ -1148,7 +1154,7 @@ impl<'a> Analysis<'a> {
         }
         let mut trial = |vectors: Vectors| {
             let new = || self.with_vectors(inter, at, size, &vectors);
-            *trials.entry(((at, size), vectors)).or_insert_with(new)
+            trials.entry(((at, size), vectors)).or_insert_with(new).clone()
         };
         let mut warped: Vec<Block> = Vec::new();
         for (&reference, _) in order.iter().zip(&kinds[4..]).filter(|(_, kind)| **kind) {
@@ -1218,7 +1224,8 @@ impl<'a> Analysis<'a> {
         let dims = (size.width(), size.height());
         let residuals = inter.residuals(self.source, self.bit_depth, (at, dims), vectors);
         let (mut cost, mut skip) = (0.0, true);
-        for (plane, residual) in residuals.iter().enumerate() {
+        let levels = std::array::from_fn(|plane| {
+            let residual = &residuals[plane];
             let tx = tx_of(dims, plane > 0);
             let (plane_cost, levels) = match plane {
                 0 => self.quant.code_luma(tx, None, residual),
@@ -1226,8 +1233,9 @@ impl<'a> Analysis<'a> {
             };
             cost += plane_cost;
             skip &= levels.is_none();
-        }
-        Trial { cost, skip, satd: satd(&residuals[0], dims.0) }
+            levels
+        });
+        Trial { levels: Arc::new(levels), cost, skip, satd: satd(&residuals[0], dims.0) }
     }
 
     /// Calls `f` with the residual of a mode.
@@ -1256,7 +1264,7 @@ impl<'a> Analysis<'a> {
         (x, y): (usize, usize),
         size: BlockSize,
         limit: [f32; 2],
-    ) -> (f32, Modes) {
+    ) -> (f32, Modes, Tried) {
         let quant = self.quant;
         let (w, h) = (size.width(), size.height());
         let [smooth, uv_smooth] = [false, true].map(|chroma| field.smooth((x, y), chroma));
@@ -1289,7 +1297,7 @@ impl<'a> Analysis<'a> {
         let least = candidates.iter().map(|candidate| candidate.0).fold(f32::INFINITY, f32::min);
         if least > limit[1] {
             let modes = Modes { y_mode: mode::DC, angle_delta: 0, chroma: Chroma::Mode(mode::DC) };
-            return (f32::INFINITY, modes);
+            return (f32::INFINITY, modes, Default::default());
         }
         let by_cost = |a: &(f32, (u8, i8)), b: &(f32, (u8, i8))| a.0.total_cmp(&b.0);
         candidates.sort_by(by_cost);
@@ -1304,19 +1312,21 @@ impl<'a> Analysis<'a> {
         }
         candidates.sort_by(by_cost);
         let tx = tx_size(&luma);
-        let (luma_cost, (y_mode, angle_delta)) = candidates[..INTRA_TRIALS]
+        let (luma_cost, (y_mode, angle_delta), luma_levels) = candidates[..INTRA_TRIALS]
             .iter()
             .map(|&(_, mode)| {
-                let cost = self.with_mode(&mut scratch[0], 0, &luma, mode, smooth, |residual| {
-                    quant.code_luma(tx, Some(mode), residual).0
-                });
-                (cost + quant.lambda * mode_bits(mode), mode)
+                let (cost, levels) =
+                    self.with_mode(&mut scratch[0], 0, &luma, mode, smooth, |residual| {
+                        quant.code_luma(tx, Some(mode), residual)
+                    });
+                (cost + quant.lambda * mode_bits(mode), mode, levels)
             })
-            .min_by(by_cost)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
             .expect("there are candidates");
 
         if luma_cost > limit[0] {
-            return (luma_cost, Modes { y_mode, angle_delta, chroma: Chroma::Mode(y_mode) });
+            let modes = Modes { y_mode, angle_delta, chroma: Chroma::Mode(y_mode) };
+            return (luma_cost, modes, [Some(luma_levels), None, None]);
         }
         let (at, half) = ((x / 2, y / 2), (w / 2, h / 2));
         let chroma = site(&self.source[1], true, at, half, self.bit_depth, field.is_coded(true));
@@ -1342,14 +1352,17 @@ impl<'a> Analysis<'a> {
         }
         let uv_mode = best.1;
         let delta = if uv_mode == y_mode { angle_delta } else { 0 };
-        let chroma_cost: f32 = (1..=2)
-            .map(|plane| {
-                let scratch = &mut scratch[plane];
-                self.with_mode(scratch, plane, &chroma, (uv_mode, delta), uv_smooth, |residual| {
-                    quant.code(plane, tx, residual).0
-                })
-            })
-            .sum();
+        let mut chroma_cost = 0.0;
+        let chroma_levels = [1, 2].map(|plane| {
+            let scratch = &mut scratch[plane];
+            let mode = (uv_mode, delta);
+            let (cost, levels) =
+                self.with_mode(scratch, plane, &chroma, mode, uv_smooth, |residual| {
+                    quant.code(plane, tx, residual)
+                });
+            chroma_cost += cost;
+            Some(levels)
+        });
         let mut best = (
             chroma_cost + quant.lambda * if uv_mode == y_mode { 2.5 } else { 5.4 },
             Chroma::Mode(uv_mode),
@@ -1358,9 +1371,13 @@ impl<'a> Analysis<'a> {
         for (source, scratch) in self.source.iter().zip(scratch).skip(1) {
             restore(source, scratch, &chroma);
         }
+        let [mut u, mut v] = chroma_levels;
         if cost < best.0 {
             best = (cost, Chroma::FromLuma(choice));
+            // These depend on decoded luma.
+            (u, v) = (None, None);
         }
-        (luma_cost + best.0, Modes { y_mode, angle_delta, chroma: best.1 })
+        let modes = Modes { y_mode, angle_delta, chroma: best.1 };
+        (luma_cost + best.0, modes, [Some(luma_levels), u, v])
     }
 }

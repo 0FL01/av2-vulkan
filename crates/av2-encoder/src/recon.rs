@@ -39,7 +39,7 @@ const ADST: u8 = 3;
 const LAST_TX_TYPE: u8 = 8;
 
 /// The quantized coefficients of a block
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Levels {
     pub values: Vec<i32>,
     tx_type: u8,

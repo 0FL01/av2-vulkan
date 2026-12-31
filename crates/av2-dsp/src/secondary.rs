@@ -94,11 +94,11 @@ pub fn forward(size: TxSize, secondary: &Secondary, coefs: &[f32]) -> (Vec<f32>,
     (result, outside.max(0.0) + energy(&rest))
 }
 
-/// The coefficients of [`forward`] in the order of the kernel, and then zeros.
+/// About the coefficients of [`forward`] in the order of the kernel, and then zeros.
 pub fn coefficients(size: TxSize, secondary: &Secondary, coefs: &[f32]) -> [f32; 32] {
     let kernel = Kernel::new(size, secondary);
-    let mut rest = kernel.gather(size.coded_dims().0, coefs);
-    kernel.forward(count(size, secondary.adst), &mut rest)
+    let values = kernel.gather(size.coded_dims().0, coefs);
+    kernel.apply(count(size, secondary.adst), &values)
 }
 
 fn energy(values: &[f32]) -> f32 {
