@@ -128,8 +128,9 @@ impl Default for Settings {
 /// The largest group of pictures
 pub const MAX_GROUP: usize = 16;
 
-/// The pictures before and after a group, and its hidden frames that can be in use at the same time
-const SLOTS: usize = 6;
+/// The pictures before and after a group, its hidden frames that can be in use at the same time, and
+/// the first two frames of the next group
+const SLOTS: usize = 8;
 /// How many references a frame has at most
 const REFERENCES: usize = 5;
 
@@ -197,6 +198,50 @@ fn coding_order(count: usize) -> Vec<Vec<Step>> {
     let mut order = vec![vec![Step { offset: count, level: 0, is_reference: true }]];
     between(&[(0, count)], 1, &mut order);
     order
+}
+
+/// Pictures that are coded together, except a key frame before them
+struct Group {
+    pictures: Vec<[Plane; 3]>,
+    /// Those without noise, as far as others need them, after the picture before the group
+    cleaned: Vec<Option<[Plane; 3]>>,
+    /// How much other pictures depend on each, beginning with the one before the group
+    weights: Vec<f32>,
+    /// The order hint of the first picture
+    first: i32,
+    steps: Vec<Vec<Step>>,
+    /// How many lists of `steps` are coded
+    position: usize,
+}
+
+impl Group {
+    /// How many lists of steps come before the next group begins. The last ones are coded at the
+    /// same time as the first ones of the next group, which do not keep all processors busy.
+    fn alone(&self) -> usize {
+        let count = self.steps.len();
+        count.saturating_sub(2).max(count.div_ceil(2))
+    }
+
+    /// The next pictures to code, if there are any
+    fn next(&mut self) -> &[Step] {
+        self.position += 1;
+        self.steps.get(self.position - 1).map_or(&[], |steps| steps)
+    }
+
+    fn task(&self, &Step { offset, is_reference, .. }: &Step, q_index: i32) -> Task<'_> {
+        let clean = self.cleaned.get(offset).and_then(|clean| clean.as_ref());
+        Task {
+            source: clean.unwrap_or(&self.pictures[offset - 1]),
+            q_index: (q_index - boost(&self.weights, offset).unwrap_or(0)).max(1),
+            order_hint: self.first + offset as i32 - 1,
+            is_reference,
+        }
+    }
+}
+
+/// By how much the quantizer index of a picture is lower
+fn boost(weights: &[f32], picture: usize) -> Option<i32> {
+    weights.get(picture).map(|weight| (weight * WEIGHT_BOOST).round() as i32)
 }
 
 /// A picture that others can refer to
@@ -270,6 +315,10 @@ pub struct Encoder {
     key: Option<[Plane; 3]>,
     /// The last picture of the group before
     before: Option<[Plane; 3]>,
+    /// The group before, which is not coded completely
+    group: Option<Group>,
+    /// The order hint of the first picture of the next group
+    next_hint: i32,
     /// The order hint of the picture that a decoder shows next
     next_shown: i32,
     /// Has the pictures that later frames refer to
@@ -346,6 +395,8 @@ impl Encoder {
             waiting: Vec::new(),
             key: None,
             before: None,
+            group: None,
+            next_hint: 0,
             next_shown: 0,
             decoder: Decoder::default(),
             slots: Default::default(),
@@ -384,7 +435,7 @@ impl Encoder {
             self.waiting.push(source);
             self.position += 1;
             let is_full = self.waiting.len() == self.settings.group;
-            return if is_full { self.finish() } else { Ok(Vec::new()) };
+            return if is_full { self.start_group() } else { Ok(Vec::new()) };
         }
         let mut encoded = self.finish()?;
         self.key = Some(source);
@@ -397,8 +448,57 @@ impl Encoder {
 
     /// Codes the pictures that still wait for others, at the end of the stream.
     pub fn finish(&mut self) -> Result<Vec<Encoded>> {
+        let is_empty = self.key.is_none() && self.waiting.is_empty();
+        let mut encoded = if is_empty { Vec::new() } else { self.start_group()? };
+        if let Some(mut group) = self.group.take() {
+            self.code_groups(None, &mut group, usize::MAX, &mut encoded)?;
+        }
+        Ok(encoded)
+    }
+
+    /// Codes the pictures that wait, except those that can be coded together with the next group,
+    /// and what is left of the last group.
+    fn start_group(&mut self) -> Result<Vec<Encoded>> {
+        let mut encoded = Vec::new();
+        let mut group = self.prepare(&mut encoded)?;
+        let last = self.group.take();
+        let alone = group.alone();
+        self.code_groups(last, &mut group, alone, &mut encoded)?;
+        self.group = Some(group);
+        Ok(encoded)
+    }
+
+    /// Codes what is left of the group `last` together with `group`, and this until `end` lists of
+    /// its steps are done.
+    fn code_groups(
+        &mut self,
+        mut last: Option<Group>,
+        group: &mut Group,
+        end: usize,
+        encoded: &mut Vec<Encoded>,
+    ) -> Result<()> {
+        let q_index = self.settings.q_index;
+        loop {
+            let is_done = last.as_ref().is_none_or(|last| last.position >= last.steps.len());
+            if is_done && group.position >= end.min(group.steps.len()) {
+                return Ok(());
+            }
+            let steps = last.as_mut().map(|last| last.next().to_vec()).unwrap_or_default();
+            let mut tasks: Vec<Task> = Vec::new();
+            if let Some(last) = &last {
+                tasks.extend(steps.iter().map(|step| last.task(step, q_index)));
+            }
+            let steps = group.next().to_vec();
+            tasks.extend(steps.iter().map(|step| group.task(step, q_index)));
+            encoded.extend(self.encode_frames(&tasks)?);
+        }
+    }
+
+    /// Finds out what is needed to code the pictures that wait. Codes the key frame if there is
+    /// one.
+    fn prepare(&mut self, encoded: &mut Vec<Encoded>) -> Result<Group> {
         let key = self.key.take();
-        let mut group = std::mem::take(&mut self.waiting);
+        let group = std::mem::take(&mut self.waiting);
         let steps = if group.is_empty() { Vec::new() } else { coding_order(group.len()) };
         let Settings { q_index, key_interval, group: size } = self.settings;
         let before = self.before.take();
@@ -433,35 +533,23 @@ impl Encoder {
             }
             Ok(cleaned)
         };
-        let task = |picture: usize, source, order_hint, is_reference, other: i32| {
-            let boost =
-                weights.get(picture).map_or(other, |weight| (weight * WEIGHT_BOOST).round() as i32);
-            let q_index = (q_index - boost).max(1);
-            Task { source, q_index, order_hint, is_reference }
-        };
-        let mut encoded = Vec::new();
         // The key frame does not keep all processors busy.
         let cleaned = std::thread::scope(|scope| {
             let Some(key) = &key else { return clean_later() };
             let later = scope.spawn(clean_later);
             let is_copied = size == 1 && key_interval != 1;
-            let boost = if is_copied { KEY_FRAME_BOOST } else { 0 };
-            let key = clean_key.as_ref().unwrap_or(key);
-            encoded.extend(self.encode_frames(&[task(0, key, 0, true, boost)])?);
+            let other = if is_copied { KEY_FRAME_BOOST } else { 0 };
+            let q_index = (q_index - boost(&weights, 0).unwrap_or(other)).max(1);
+            let source = clean_key.as_ref().unwrap_or(key);
+            let task = Task { source, q_index, order_hint: 0, is_reference: true };
+            encoded.extend(self.encode_frames(&[task])?);
+            self.next_hint = 1;
             later.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         })?;
-        let first = self.next_shown;
-        for steps in &steps {
-            let task = |&Step { offset, is_reference, .. }: &Step| {
-                let order_hint = first + offset as i32 - 1;
-                let source = cleaned.get(offset).and_then(|clean| clean.as_ref());
-                let source = source.unwrap_or(&group[offset - 1]);
-                task(offset, source, order_hint, is_reference, 0)
-            };
-            encoded.extend(self.encode_frames(&steps.iter().map(task).collect::<Vec<_>>())?);
-        }
-        self.before = group.pop().or(key).or(before);
-        Ok(encoded)
+        let first = self.next_hint;
+        self.next_hint += group.len() as i32;
+        self.before = group.last().cloned().or(key).or(before);
+        Ok(Group { pictures: group, cleaned, weights, first, steps, position: 0 })
     }
 
     /// The header of a frame, without in-loop filters.
