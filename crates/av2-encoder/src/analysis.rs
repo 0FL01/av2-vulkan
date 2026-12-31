@@ -417,6 +417,12 @@ impl Known {
     /// The same for each way to divide a superblock that is worth a trial, so that these can be
     /// tried at the same time
     fn ways(mut self, at: (usize, usize)) -> Vec<Self> {
+        if let Some(planned) = self.planned {
+            return match planned {
+                Planned::Best(_, ways) => ways.into_iter().map(Self::planned).collect(),
+                other => vec![Self::planned(other)],
+            };
+        }
         let area = (at, BlockSize::B64X64);
         let Some(allowed) = self.allowed.remove(&area) else { return vec![self] };
         let plan = |way: Partition| {
