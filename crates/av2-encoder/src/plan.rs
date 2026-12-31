@@ -87,10 +87,10 @@ fn intra_cost(costs: &[[f32; 2]; INTRA_MODES], lambda: f32) -> f32 {
 
 /// How many ways to divide a square are tried on the device for key frames, by its size: 16, 32 and
 /// 64 samples
-const WAYS: [usize; 3] = [9, 16, 8];
+const WAYS: [usize; 3] = [4, 8, 8];
 
 /// Ways that seem to cost more than this times the best are not tried.
-const MOST_LOSS: f32 = 1.1;
+const MOST_LOSS: f32 = 1.03;
 
 /// Chooses the modes and the division of all superblocks of a key frame on a device.
 pub fn key_superblocks(

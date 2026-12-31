@@ -10,8 +10,8 @@ use rayon::prelude::*;
 
 /// How many of the ways to divide a square that a device tried are compared exactly, and how much
 /// they may cost compared to the best by its estimate
-const MOST_WAYS: usize = 4;
-const MOST_LOSS: f32 = 1.1;
+const MOST_WAYS: usize = 3;
+const MOST_LOSS: f32 = 1.05;
 
 /// How an area may be divided
 #[derive(Clone, Debug)]
