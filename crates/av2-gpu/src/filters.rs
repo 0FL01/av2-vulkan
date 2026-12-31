@@ -18,6 +18,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod trials;
+pub use trials::FilterTrials;
+
 const _: () = assert!(cfg!(target_endian = "little"));
 
 /// Mirrors `Plane` in shaders/filters.glsl.
@@ -123,6 +126,12 @@ fn pack_filter(filter: &[i8; 18]) -> impl Iterator<Item = i32> + '_ {
 
 impl FilterInput {
     pub fn new(frame: &CodedFrame, planes: &[PlaneLayout]) -> Self {
+        Self::with_lists(frame, planes, None)
+    }
+
+    /// `known` are the lengths of the lists if the shaders have already read these, which are
+    /// then empty.
+    fn with_lists(frame: &CodedFrame, planes: &[PlaneLayout], known: Option<ListCounts>) -> Self {
         let CodedFrame { sequence: seq, header: h, parsed, .. } = frame;
         let tip = tip_output(h);
         let bit_depth = u32::from(seq.bit_depth);
@@ -268,7 +277,9 @@ impl FilterInput {
         let mut counts =
             ListCounts { units: planes.iter().take(2).map(units).sum(), ..ListCounts::default() };
         let mut lists = Vec::new();
-        if tip.is_none() {
+        if let Some(known) = known {
+            counts = known;
+        } else if tip.is_none() {
             counts.transforms = parsed.tx_areas.each_ref().map(Vec::len);
             (counts.blocks, counts.parts) = add_lists(frame, planes.len() > 1, &mut lists);
         }
@@ -543,17 +554,23 @@ impl FilterPass {
             buffer.write(at, list);
             at += list.len();
         }
-        let lists = buffer.raw;
         let device = MemoryUse::Device;
-        let raw = Buffer::reserve(&mut self.raw_units, context, counts.units, device)?.raw;
-        let units = Buffer::reserve(&mut self.units, context, counts.units, device)?.raw;
-        let buffer = Buffer::reserve(&mut self.side, context, side.len(), upload)?;
-        buffer.write(0, side);
-        let side = buffer.raw;
-        let [a, b, c] = self.raw_samples;
-        let tables = self.tables.raw;
-        self.program.set_buffers(&[self.frame.raw, units, a, b, c, side, tables, lists, raw]);
+        Buffer::reserve(&mut self.raw_units, context, counts.units, device)?;
+        Buffer::reserve(&mut self.units, context, counts.units, device)?;
+        Buffer::reserve(&mut self.side, context, side.len(), upload)?.write(0, side);
+        self.set_buffers();
         Ok(())
+    }
+
+    /// Tells the program about the buffers, after all of them exist.
+    fn set_buffers(&self) {
+        let word =
+            |buffer: &Option<Buffer<u32>>| buffer.as_ref().map_or(vk::Buffer::null(), |b| b.raw);
+        let side = self.side.as_ref().map_or(vk::Buffer::null(), |b| b.raw);
+        let raw = self.raw_units.as_ref().map_or(vk::Buffer::null(), |b| b.raw);
+        let [a, b, c] = self.raw_samples;
+        let (units, lists, tables) = (word(&self.units), word(&self.lists), self.tables.raw);
+        self.program.set_buffers(&[self.frame.raw, units, a, b, c, side, tables, lists, raw]);
     }
 
     fn sample_count(&self) -> usize {
@@ -582,6 +599,21 @@ impl FilterPass {
     /// Each step leaves out some rows at the end of the band, because it needs rows below
     /// that are not complete yet. The next band makes up for that.
     pub(crate) fn record(
+        &self,
+        commands: Commands,
+        h: &FrameHeader,
+        last: Stage,
+        (bands, band): (Bands, usize),
+        timestamp: Option<u32>,
+    ) {
+        if band == 0 {
+            self.record_units(commands);
+        }
+        self.record_stages(commands, h, last, (bands, band), timestamp);
+    }
+
+    /// The part of [`FilterPass::record`] after the words of the units
+    fn record_stages(
         &self,
         commands: Commands,
         h: &FrameHeader,
@@ -627,9 +659,6 @@ impl FilterPass {
             context.copy_ranges(commands, from, to, ranges);
         };
 
-        if band == 0 {
-            self.record_units(commands);
-        }
         let tip = tip_output(h);
         let result = result_index(h, last);
         let deblock = tip.map_or(h.deblock[0] || h.deblock[1], |tip| tip.deblock);

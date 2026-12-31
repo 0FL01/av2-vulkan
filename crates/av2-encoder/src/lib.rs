@@ -32,7 +32,7 @@ use av2_bitstream::{
 };
 use av2_decoder::{Decoder, Frame};
 use av2_dsp::plane::Plane;
-use av2_gpu::{Context, FilterPass, MotionPass, PlanPass, TrialPass};
+use av2_gpu::{Context, FilterTrials, MotionPass, PlanPass, TrialPass};
 use motion::{Reference, Search};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -234,7 +234,7 @@ struct Passes {
     /// While the device works for one frame, the host prepares another.
     plans: [Mutex<PlanPass>; 2],
     trial: Mutex<TrialPass>,
-    filter: Mutex<FilterPass>,
+    filter: Mutex<FilterTrials>,
 }
 
 impl Passes {
@@ -358,7 +358,7 @@ impl Encoder {
             motion: Mutex::new(MotionPass::new(context)?),
             plans: [Mutex::new(PlanPass::new(context)?), Mutex::new(PlanPass::new(context)?)],
             trial: Mutex::new(TrialPass::new(context)?),
-            filter: Mutex::new(FilterPass::new(context)?),
+            filter: Mutex::new(FilterTrials::new(context)?),
         }));
         Ok(())
     }

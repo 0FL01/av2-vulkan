@@ -27,7 +27,7 @@ pub use block_cache::BlockCache;
 pub use context::{Buffer, Context, Error, MemoryUse};
 pub use decoder::{Decoder, Waits};
 pub use download::{Downloader, HostPicture, HostPlane};
-pub use filters::{FilterPass, FilterTimes};
+pub use filters::{FilterPass, FilterTimes, FilterTrials};
 pub use forward::{ForwardBlock, ForwardPass, LOG2_SIZES, coded, dct_shifts};
 pub use frame::{DecodedFrame, FramePass, FrameTimes, Picture};
 pub use grain::GrainPass;

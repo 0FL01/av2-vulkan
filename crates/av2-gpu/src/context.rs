@@ -346,12 +346,22 @@ impl Context {
             let copy = vk::BufferCopy::default().src_offset(range.start).dst_offset(range.start);
             copy.size(range.end - range.start)
         });
-        let regions: Vec<_> = ranges.collect();
+        self.copy_regions(commands, from, to, &ranges.collect::<Vec<_>>());
+    }
+
+    /// Like [`Context::copy_buffer`] for parts that can move.
+    pub(crate) fn copy_regions(
+        &self,
+        commands: Commands,
+        from: vk::Buffer,
+        to: vk::Buffer,
+        regions: &[vk::BufferCopy],
+    ) {
         if regions.is_empty() {
             return;
         }
         barrier(&self.device, commands, commands.all_writes, COPY_ACCESS);
-        unsafe { self.device.cmd_copy_buffer(commands.raw, from, to, &regions) };
+        unsafe { self.device.cmd_copy_buffer(commands.raw, from, to, regions) };
         barrier(&self.device, commands, TRANSFER_WRITE, commands.any_access);
     }
 
