@@ -293,8 +293,8 @@ power profile `low-power`):
 
 | | Time | Pictures per second | Data | Luma PSNR |
 |---|---|---|---|---|
-| before | 286 s | 10.2 | 25.92 MB | 42.78 dB |
-| after | 184 s | 15.9 | 26.32 MB | 42.74 dB |
+| before | 274 s | 10.7 | 25.90 MB | 42.78 dB |
+| after | 174 s | 16.7 | 26.32 MB | 42.74 dB |
 
 Five different clips with 49 pictures each: 11.6 instead of 7.5 pictures per second, for 1.6% more data
 at the same PSNR on average (0.7% to 2.6%). The host needs 2.6 instead of 4.5 billion instructions for
