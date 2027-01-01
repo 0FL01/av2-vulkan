@@ -118,23 +118,29 @@ impl Quantizers {
     }
 
     /// [`Self::code`] for luma, with the best type of transform. `intra` are the mode and the
-    /// angle of a block with intra prediction. If it `is_quick`, this only tries the DCT.
+    /// angle of a block with intra prediction. If it `is_quick`, this only tries the DCT. From `limit`
+    /// on, the cost does not matter, and may be anything above it.
     pub fn code_luma(
         &self,
         size: TxSize,
         intra: Option<(u8, i8)>,
         residual: &[f32],
         is_quick: bool,
+        limit: f32,
     ) -> (f32, Option<Levels>) {
         let empty = self.empty_cost(0, residual);
-        let mut best: (f32, Option<Levels>) = (empty, None);
+        let mut best: (f32, Option<Levels>) = (empty.min(limit), None);
         // Coefficients would take more bits than this.
+        // With rounding, `limit` itself might seem to be less.
+        let without = if empty < limit { empty } else { f32::INFINITY };
         if empty < 6.0 * self.lambda {
-            return best;
+            return (without, None);
         }
         let steps = self.orthonormal_steps(0, size);
         let mut residual = Residual::new(size, residual);
         let lost = residual.lost;
+        // What is worth a try, with about what it costs
+        let mut trials: Vec<(f32, Trial)> = Vec::with_capacity(16);
         for (tx_type, symbols) in transform_types(size, intra) {
             if is_quick && tx_type != DCT {
                 continue;
@@ -145,38 +151,28 @@ impl Quantizers {
             };
             let coefs = residual.forward((row, col));
             let type_bits = if tx_type == DCT { 1.0 } else { 4.0 };
-            let mut consider =
-                |coefs: &[f32], lost: f32, secondary: Option<Secondary>, has: Option<usize>| {
-                    let bits = type_bits + if secondary.is_some() { 4.0 } else { 0.5 };
-                    let bits = self.lambda * bits;
-                    let (cost, levels) = self.levels(0, size, coefs, lost, best.0 - bits);
-                    let cost = cost + bits;
-                    let Some(values) = levels.filter(|_| cost < best.0) else { return };
-                    // Intra blocks with only the first coefficient always have the DCT.
-                    let is_simple = tx_type == DCT && secondary.is_none();
-                    if is_simple || intra.is_none() || values[1..].iter().any(|&v| v != 0) {
-                        let secondary_symbols = has.map(|count| match secondary {
-                            Some(secondary) => (secondary.kind, secondary.set, count),
-                            None => (0, 0, count),
-                        });
-                        let luma = Some(LumaTransform { symbols, secondary: secondary_symbols });
-                        best = (cost, Some(Levels { values, tx_type, secondary, luma }));
-                    }
-                };
+            let mut add = |coefs: Vec<f32>,
+                           lost: f32,
+                           secondary: Option<Secondary>,
+                           has: Option<usize>| {
+                let bits = type_bits + if secondary.is_some() { 4.0 } else { 0.5 };
+                let bits = self.lambda * bits;
+                let cost = self.about(&coefs, steps[1]) + lost + bits;
+                trials.push((cost, Trial { tx_type, symbols, coefs, lost, secondary, has, bits }));
+            };
             let adst = tx_type == ADST;
             let mode = intra.filter(|(mode, _)| *mode != mode::PAETH && (tx_type == DCT || adst));
             let Some((mode, delta)) = mode else {
-                consider(&coefs, lost, None, None);
+                add(coefs, lost, None, None);
                 continue;
             };
             let count = secondary::count(size, adst);
-            consider(&coefs, lost, None, Some(count));
             let mode = mode::angle(mode, delta)
                 .map_or(mode, |angle| mode::wide_angle(mode, size.dims(), angle).0);
             // The one that seems to keep most with few coefficients. Sets are ordered by how
             // likely they are for the mode.
             let mut found = Vec::new();
-            for set in 0..if adst { 4 } else { 2 } {
+            for set in 0..if adst { 2 } else { 1 } {
                 for kind in 1..=3 {
                     let secondary = Secondary { kind, set, adst, mode };
                     let coefs = secondary::coefficients(size, &secondary, &coefs);
@@ -189,10 +185,41 @@ impl Quantizers {
             let best = found.iter().max_by(|a, b| a.0.total_cmp(&b.0));
             if let Some((_, secondary)) = best {
                 let (coefs, more) = secondary::forward(size, secondary, &coefs);
-                consider(&coefs, lost + more, Some(*secondary), Some(count));
+                add(coefs, lost + more, Some(*secondary), Some(count));
+            }
+            add(coefs, lost, None, Some(count));
+        }
+        trials.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, trial) in trials.into_iter().take(MOST_TRIALS) {
+            let Trial { tx_type, symbols, coefs, lost, secondary, has, bits } = trial;
+            let (cost, levels) = self.levels(0, size, &coefs, lost, best.0 - bits);
+            let cost = cost + bits;
+            let Some(values) = levels.filter(|_| cost < best.0) else { continue };
+            // Intra blocks with only the first coefficient always have the DCT.
+            let is_simple = tx_type == DCT && secondary.is_none();
+            if is_simple || intra.is_none() || values[1..].iter().any(|&v| v != 0) {
+                let secondary_symbols = has.map(|count| match secondary {
+                    Some(secondary) => (secondary.kind, secondary.set, count),
+                    None => (0, 0, count),
+                });
+                let luma = Some(LumaTransform { symbols, secondary: secondary_symbols });
+                best = (cost, Some(Levels { values, tx_type, secondary, luma }));
             }
         }
-        best
+        if best.1.is_some() { best } else { (without, None) }
+    }
+
+    /// About what coefficients of luma cost, to compare some: each either its square or the bits of a
+    /// level, whose number grows with it.
+    fn about(&self, coefs: &[f32], step: f32) -> f32 {
+        let (scale, mut sums) = (1.0 / step, [0.0f32; 8]);
+        for coefs in coefs.as_chunks::<8>().0 {
+            for (sum, v) in sums.iter_mut().zip(coefs) {
+                let more = (v.abs() * scale - 1.0).max(0.0);
+                *sum += (v * v).min(self.lambda * (ABOUT_BITS[0] + ABOUT_BITS[1] * more));
+            }
+        }
+        sums.iter().sum()
     }
 
     /// Chooses the levels of coefficients. Also returns the cost, which includes the squared errors
@@ -374,6 +401,26 @@ impl Quantizers {
         };
         levels.iter().enumerate().map(dequantize).collect()
     }
+}
+
+/// How many types of transforms get levels, of those that seem best
+const MOST_TRIALS: usize = 2;
+
+/// About how many bits a level of 1 takes, and each more, for [`Quantizers::about`]
+const ABOUT_BITS: [f32; 2] = [4.0, 1.5];
+
+/// A transform of a block of luma
+struct Trial {
+    tx_type: u8,
+    symbols: [Option<u8>; 2],
+    coefs: Vec<f32>,
+    /// The squared errors that it leaves without quantization
+    lost: f32,
+    secondary: Option<Secondary>,
+    /// How many coefficients a secondary transform keeps, if there can be one
+    has: Option<usize>,
+    /// The cost of the bits that say so
+    bits: f32,
 }
 
 /// The fewest bits of a level other than 0 in [`LEVEL_BITS`]

@@ -40,8 +40,8 @@ of the work as possible; the CPU only keeps what pays there.
   is tested against. Binary `av2dec` (`.obu`/`.ivf`, `--y4m`, `-`, `--null`, `--info`)
   lives here.
 - `crates/av2-gpu` — Vulkan 1.3 compute device handling and stages, for decoding
-  (inverse transform, prediction, filters, grain) and for encoding (motion search,
-  `me.comp` / `MotionPass`, and the forward transform and quantization,
+  (inverse transform, prediction, filters, grain) and for encoding (`PlanPass` in `plan.rs` with
+  `plan*.comp`, `ModePass` in `modes.rs`, `FilterTrials`, and the forward transform and quantization,
   `forward_transform.comp` / `ForwardPass`). Binary
   `av2dec-gpu` lives here. Shaders in
   `crates/av2-gpu/shaders/*.comp` with checked-in compiled `*.spv` next to them.

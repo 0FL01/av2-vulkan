@@ -23,7 +23,7 @@ from enum import Enum
 from collections import deque
 
 # Образ с энкодером, ffmpeg и драйверами Vulkan
-DOCKER_IMAGE = os.environ.get('AV2_IMAGE', '0fl01/av2-vulkan-encode:0.1.0')
+DOCKER_IMAGE = os.environ.get('AV2_IMAGE', '0fl01/av2-vulkan-encode:0.2.0')
 
 # Качество: 1..255, меньше — лучше и больше. 150 даёт VMAF около 95.
 DEFAULT_QUALITY = 150

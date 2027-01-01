@@ -316,9 +316,12 @@ impl Program {
     }
 
     pub fn dispatch(&self, commands: Commands, groups: (usize, usize)) {
-        unsafe {
-            self.context.device.cmd_dispatch(commands.raw, groups.0 as u32, groups.1 as u32, 1);
-        }
+        self.dispatch_layers(commands, groups, 1);
+    }
+
+    pub fn dispatch_layers(&self, commands: Commands, groups: (usize, usize), layers: usize) {
+        let (columns, rows) = (groups.0 as u32, groups.1 as u32);
+        unsafe { self.context.device.cmd_dispatch(commands.raw, columns, rows, layers as u32) };
     }
 }
 

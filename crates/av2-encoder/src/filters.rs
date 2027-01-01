@@ -21,40 +21,24 @@ pub fn choose(
         frame.header = Arc::new(header.clone());
         filter(&frame, planes.to_vec(), &None, &mut |_, _| ()).planes
     };
-    // The squared errors of each plane for each header
-    let on_host = |planes: &[Plane], headers: &[FrameHeader]| -> Vec<[u64; 3]> {
-        let errors = |header: &FrameHeader| {
-            let filtered = run(planes, header);
-            std::array::from_fn(|i| squared_errors(&filtered[i], &source[i]))
-        };
-        headers.par_iter().map(errors).collect()
-    };
     let best = |errors: &[[u64; 3]], planes: std::ops::Range<usize>| {
         let error = |i: &usize| errors[*i][planes.clone()].iter().sum::<u64>();
         (0..errors.len()).min_by_key(error).unwrap_or(0)
     };
 
-    const DEBLOCK_DELTAS: [i32; 3] = [0, 2, -2];
-    let with_deblock = |deltas: [i32; 4]| {
-        let mut header = header.clone();
-        (header.deblock, header.deblock_delta_q, header.cdef) = ([true; 4], deltas, None);
-        header
-    };
-    let headers = DEBLOCK_DELTAS.map(|delta| with_deblock([delta; 4]));
-    let errors = match &mut device {
+    // Other strengths of deblocking than the normal ones gain less than 0.1%.
+    let mut deblocking = header.clone();
+    (deblocking.deblock, deblocking.cdef) = ([true; 4], None);
+    let deblocked = match &mut device {
         Some(device) => {
             device.start(frame, planes, source)?;
-            device.errors(frame, None, &headers, Stage::Deblocking)?
+            Vec::new()
         }
-        None => on_host(planes, &headers),
+        None => run(planes, &deblocking),
     };
-    let chosen: [usize; 3] = std::array::from_fn(|i| best(&errors, i..i + 1));
-    let deltas = [chosen[0], chosen[0], chosen[1], chosen[2]].map(|i| DEBLOCK_DELTAS[i]);
-    let deblocking = with_deblock(deltas);
-    let deblocked = if device.is_some() { Vec::new() } else { run(planes, &deblocking) };
 
     // The primary strengths, then the secondary ones
-    const PRIMARY: [u8; 9] = [0, 1, 2, 3, 4, 6, 8, 11, 15];
+    const PRIMARY: [u8; 6] = [0, 1, 2, 4, 7, 12];
     let damping = 3 + (header.quant.base_q_idx / 64).clamp(0, 3) as u8;
     let with_cdef = |strength: CdefStrength| {
         let mut header = header.clone();
@@ -90,7 +74,8 @@ pub fn choose(
 
     let filtered = match &mut device {
         Some(device) => {
-            let mut filtered = planes.to_vec();
+            let new = |plane: &Plane| Plane::new(plane.width, plane.height);
+            let mut filtered: Vec<Plane> = planes.iter().map(new).collect();
             device.finish(frame, &with_cdef(strength), &mut filtered, Stage::Cdef)?;
             filtered
         }
@@ -99,7 +84,6 @@ pub fn choose(
     let filtered = <[Plane; 3]>::try_from(filtered).expect("there are three planes");
     let errors = std::array::from_fn(|i| squared_errors(&filtered[i], &source[i]));
     header.deblock = [true; 4];
-    header.deblock_delta_q = deltas;
     let has_cdef = [strength.y_pri, strength.y_sec, strength.uv_pri, strength.uv_sec] != [0; 4];
     header.cdef =
         has_cdef.then(|| CdefParams { damping, on_skip_txfm: true, strengths: vec![strength] });

@@ -1,5 +1,6 @@
-//! An encoder for AV2: key frames, and inter frames that refer to up to two others. It mostly runs
-//! on the CPU, as a model for one on the GPU, which can search motion vectors already.
+//! An encoder for AV2: key frames, and inter frames that refer to up to two others. With a device,
+//! all that looks at whole pictures runs there, and the CPU chooses between the few ways that are left
+//! for each block.
 //!
 //! Its stages are made for a device that works on many blocks at the same time:
 //!
@@ -36,10 +37,11 @@ use av2_bitstream::{
 };
 use av2_decoder::{Decoder, Frame};
 use av2_dsp::plane::Plane;
-use av2_gpu::{Context, FilterTrials, MotionPass, PlanPass, TrialPass};
+use av2_gpu::{Context, FilterTrials, ModePass, PlanPass};
 use motion::{Reference, Search};
 use schedule::Schedule;
 use stages::stage;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Width and height of a superblock in luma samples
@@ -152,8 +154,35 @@ const CHROMA_DELTA_Q: i32 = -4;
 
 /// A picture that others can refer to
 struct Slot {
+    id: u64,
     picture: Arc<Frame>,
     reference: Reference,
+}
+
+/// A picture that is not coded, with whole superblocks
+struct Original {
+    id: u64,
+    planes: [Plane; 3],
+}
+
+impl Original {
+    fn new(planes: [Plane; 3]) -> Self {
+        Self { id: next_id(), planes }
+    }
+}
+
+impl std::ops::Deref for Original {
+    type Target = [Plane; 3];
+
+    fn deref(&self) -> &[Plane; 3] {
+        &self.planes
+    }
+}
+
+/// Another number each time, for [`av2_gpu::PlanPicture::id`]
+fn next_id() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// What is known about a picture before it is coded
@@ -184,16 +213,32 @@ const MOST_TIP_COST: f32 = 1.1;
 /// two.
 const LEAST_INTERVAL: u32 = 4;
 
+/// The fewest pictures that a device has room for to plan a frame: the source, the references, the
+/// interpolation, and one that it may need again
+const PLANNED_SLOTS: usize = REFERENCES + 3;
+
 /// What runs on a device. Frames that are coded at the same time take turns.
 struct Passes {
-    motion: Mutex<MotionPass>,
+    /// Has the pictures of a group.
+    prepare: Mutex<PlanPass>,
     /// While the device works for one frame, the host prepares another.
     plans: [Mutex<PlanPass>; 2],
-    trial: Mutex<TrialPass>,
+    modes: Mutex<ModePass>,
     filter: Mutex<FilterTrials>,
 }
 
 impl Passes {
+    /// `group` is how many pictures are coded together.
+    fn new(context: &Arc<Context>, group: usize) -> Result<Self> {
+        let plan = || PlanPass::new(context, PLANNED_SLOTS).map(Mutex::new);
+        Ok(Self {
+            prepare: Mutex::new(PlanPass::new(context, 2 + group)?),
+            plans: [plan()?, plan()?],
+            modes: Mutex::new(ModePass::new(context)?),
+            filter: Mutex::new(FilterTrials::new(context)?),
+        })
+    }
+
     /// A plan that no other frame uses, if there is one. Tasks of the thread pool wait for it, so
     /// nothing may use the pool while it is locked.
     fn plan(&self) -> MutexGuard<'_, PlanPass> {
@@ -231,11 +276,11 @@ pub struct Encoder {
     /// How many pictures came since the last key frame, with it. 0 if the next one is a key frame.
     position: u32,
     /// The last pictures, which are not coded yet
-    waiting: Vec<Arc<[Plane; 3]>>,
+    waiting: Vec<Arc<Original>>,
     /// The key frame before them, if it waits too
-    key: Option<Arc<[Plane; 3]>>,
+    key: Option<Arc<Original>>,
     /// The last picture of the group before
-    before: Option<Arc<[Plane; 3]>>,
+    before: Option<Arc<Original>>,
     /// A small version of the last picture
     last: Option<scene::Small>,
     bit_depth: u8,
@@ -323,12 +368,7 @@ impl Encoder {
 
     /// Plans how to code pictures on a device. This is much faster, but takes a few percent more data.
     pub fn use_device(&mut self, context: &Arc<Context>) -> Result<()> {
-        self.schedule.use_device(Passes {
-            motion: Mutex::new(MotionPass::new(context)?),
-            plans: [Mutex::new(PlanPass::new(context)?), Mutex::new(PlanPass::new(context)?)],
-            trial: Mutex::new(TrialPass::new(context)?),
-            filter: Mutex::new(FilterTrials::new(context)?),
-        });
+        self.schedule.use_device(Passes::new(context, self.settings.group)?);
         Ok(())
     }
 
@@ -347,7 +387,7 @@ impl Encoder {
 
     /// Takes the next picture. Returns the pictures that are coded now, in the order of the stream.
     pub fn push(&mut self, picture: &Picture) -> Result<Vec<Encoded>> {
-        let source = Arc::new(picture.padded());
+        let source = Arc::new(Original::new(picture.padded()));
         let interval = self.settings.key_interval;
         if interval > 0 && self.settings.group > 1 {
             // Scenes begin with a key frame, which costs no more than other frames there.
@@ -365,11 +405,10 @@ impl Encoder {
                 return Ok(Vec::new());
             }
             self.start_group();
-            // The first frames of later groups do not have to wait for all of this one.
-            let limit = if self.settings.group > 1 { 2 * self.settings.group } else { 0 };
-            return self.schedule.advance(limit);
+            return self.schedule.advance(self.most_waiting());
         }
-        let mut encoded = self.finish()?;
+        self.end_group();
+        let mut encoded = self.schedule.advance(self.most_waiting())?;
         self.key = Some(source);
         self.position = 1;
         if self.settings.group == 1 || interval == 1 {
@@ -380,11 +419,22 @@ impl Encoder {
 
     /// Codes the pictures that still wait for others, at the end of the stream.
     pub fn finish(&mut self) -> Result<Vec<Encoded>> {
+        self.end_group();
+        self.schedule.advance(0)
+    }
+
+    /// How many frames may be left to do. The first ones of later groups do not have to wait for all
+    /// of one.
+    fn most_waiting(&self) -> usize {
+        if self.settings.group > 1 { 2 * self.settings.group } else { 0 }
+    }
+
+    /// Lets all pictures that are there be coded. What follows is a key frame.
+    fn end_group(&mut self) {
         if self.key.is_some() || !self.waiting.is_empty() {
             self.start_group();
         }
         self.schedule.end_group();
-        self.schedule.advance(0)
     }
 
     /// Lets the pictures that wait be coded.
@@ -507,7 +557,6 @@ impl Past {
         let quant = recon::Quantizers::new(&header, base, recon::LAMBDA);
         let lambda = quant.lambda.sqrt();
         let tip_reference;
-        let mut tip_planes: Option<[Plane; 3]> = None;
         let mut inter = match &header.inter {
             Some(inter) => {
                 let step = if inter.mv_precision > QUARTER_SAMPLE { 1 } else { 2 };
@@ -518,14 +567,18 @@ impl Past {
                 let slots = slots.collect::<Result<Vec<_>>>()?;
                 let references: Vec<&Reference> =
                     slots.iter().map(|slot| &slot.reference).collect();
-                let pass = self.device.as_ref().map(|passes| &passes.motion);
-                let searches = stage("1 search references", || {
-                    Search::of_all(&references, &source[0], lambda, step, pass)
-                })?;
-                let sources = searches.into_iter().zip(slots).zip(inter.frame_distance);
+                let search = match &self.device {
+                    Some(_) => Search::after_plan,
+                    None => Search::new,
+                };
+                let searches = references
+                    .into_iter()
+                    .map(|reference| search(reference, &source[0], lambda, step));
+                let sources = searches.zip(slots).zip(inter.frame_distance);
                 let sources = sources.map(|((search, slot), distance)| analysis::Source {
                     search,
                     planes: &slot.picture.planes,
+                    id: slot.id,
                     distance,
                 });
                 let sources: Vec<_> = sources.collect();
@@ -544,36 +597,28 @@ impl Past {
 
         if let Some(inter) = inter.as_mut().filter(|inter| inter.has_tip) {
             let interpolated = |i: usize| inter.interpolated(i, &source[i], bit_depth);
-            let luma = stage("2 interpolate tip", || interpolated(0));
-            tip_reference = stage("2 tip reference", || self.motion_reference(&luma));
-            if self.device.is_some() {
-                tip_planes =
-                    Some(stage("2 interpolate tip", || [luma, interpolated(1), interpolated(2)]));
+            if self.device.is_none() {
+                tip_reference = self.motion_reference(&interpolated(0));
+                let search = Search::new(&tip_reference, &source[0], lambda, inter.step);
+                inter.tip = Some(search);
             }
-            let pass = self.device.as_ref().map(|passes| &passes.motion);
-            inter.tip = Some(stage("1 search tip", || {
-                Search::new(&tip_reference, &source[0], lambda, inter.step, pass)
-            })?);
         }
         let analysis =
             analysis::Analysis::new(source, bit_depth, &quant, inter.as_ref(), &self.unused);
         let plan = || -> Result<_> {
             Ok(match (self.device.as_deref(), &inter) {
-                (Some(device), Some(inter)) => Some(plan::superblocks(
-                    device,
-                    inter,
-                    source,
-                    bit_depth,
-                    &quant,
-                    tip_planes.as_ref(),
-                )?),
-                (Some(device), None) => {
-                    Some(plan::key_superblocks(device, source, bit_depth, &quant)?)
+                (Some(device), Some(inter)) => {
+                    let (known, error) =
+                        plan::superblocks(device, inter, source, bit_depth, &quant)?;
+                    (Some(known), error)
                 }
-                _ => None,
+                (Some(device), None) => {
+                    (Some(plan::key_superblocks(device, source, bit_depth, &quant)?), None)
+                }
+                _ => (None, None),
             })
         };
-        let known = stage(if is_key { "3 plan key" } else { "3 plan inter" }, plan)?;
+        let (known, tip_error) = stage(if is_key { "3 plan key" } else { "3 plan inter" }, plan)?;
         let name = if is_key { "4 analysis key" } else { "4 analysis inter" };
         let (trees, planes) = stage(name, || analysis.frame(known));
         let size = (source[0].width, source[0].height);
@@ -600,10 +645,9 @@ impl Past {
         data.extend(write_obu(kind, &group));
         let mut planes = planes;
         // The interpolation that blocks use is almost the same as what such a frame shows.
-        let seems_good = tip_planes.as_ref().is_none_or(|tip| {
-            let errors = std::array::from_fn(|i| filters::squared_errors(&tip[i], &source[i]));
-            quant.frame_cost(errors, 0)
-                < MOST_TIP_COST * quant.frame_cost(errors_of_frame, data.len())
+        let seems_good = tip_error.is_none_or(|error| {
+            let coded = quant.frame_cost([errors_of_frame[0], 0, 0], data.len());
+            quant.frame_cost([error as u64, 0, 0], 0) < MOST_TIP_COST * coded
         });
         if !task.is_reference
             && seems_good
@@ -655,7 +699,8 @@ impl Past {
         }
         if is_reference {
             let reference = self.motion_reference(&picture.planes[0]);
-            self.slots[slot] = Some(Arc::new(Slot { picture: picture.clone(), reference }));
+            self.slots[slot] =
+                Some(Arc::new(Slot { id: next_id(), picture: picture.clone(), reference }));
         }
         Ok(Encoded { data, is_key, order_hint, planes, picture })
     }

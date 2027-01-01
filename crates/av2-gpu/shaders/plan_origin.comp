@@ -1,0 +1,93 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// How well each block of 16x16 samples is predicted from one or two references, and from the samples
+// around it: sums of transformed differences. These go to costs[]: the best of DC and two directions,
+// the references, and the average of two.
+#include "atomics.glsl"
+#include "plan.glsl"
+
+layout(local_size_x = 64) in; // with 16 lanes for each block
+
+const uint KINDS = 6, SUMS = 6;
+const uint BLOCKS = 16; // in a superblock. They are the areas after the first one.
+shared uint sums[SLOTS * SUMS];
+shared uint edges[SLOTS];
+// The sums of the differences in each 4x4 samples
+shared float averages[SLOTS * SUMS * LANES];
+
+// Adds the cost of the prediction in `unit`. The averages are transformed again in main().
+void add_cost(uint kind) {
+    vec4 rows = vec4(0);
+    [[unroll]] for (int y = 0; y < 4; y++) rows += target[y] - unit[y];
+    float sum = dot(rows, vec4(1));
+    averages[(slot() * SUMS + kind) * LANES + lane()] = sum;
+    ADD(sums[slot() * SUMS + kind], transformed() - uint(abs(sum)));
+}
+
+void main() {
+    uint item = gl_WorkGroupID.x * SLOTS + slot();
+    uint superblock = item / BLOCKS, index = superblock * area_count + 1 + item % BLOCKS;
+    bool has_item = superblock < superblock_count;
+    if (!has_item) index = superblock = 0;
+    ivec2 at = 64 * ivec2(superblock % columns, superblock / columns)
+        + 16 * ivec2(item % BLOCKS % 4, item % BLOCKS / 4);
+    PlaneLayout source = layouts[0];
+    for (uint i = lane(); i < SUMS; i += LANES) sums[slot() * SUMS + i] = 0;
+    if (lane() == 0) edges[slot()] = 0;
+    barrier();
+    uint first_sum = slot() * SUMS;
+    bvec2 has_edge = greaterThan(at, ivec2(0)); // left and above
+    uint edge = 0;
+    if (has_edge.y) edge += uint(samples_at(source, at + ivec2(lane(), -1)).x);
+    if (has_edge.x) edge += uint(samples_at(source, at + ivec2(-1, lane())).x);
+    ADD(edges[slot()], edge);
+    barrier();
+    uint count = 16 * (uint(has_edge.x) + uint(has_edge.y));
+    float dc = count == 0 ? float(1 << (BIT_DEPTH - 1)) : floor(float(edges[slot()]) / count + 0.5);
+
+    ivec2 own = at + 4 * ivec2(lane() % 4, lane() / 4);
+    [[unroll]] for (int y = 0; y < 4; y++) {
+        target[y] = samples_at(source, own + ivec2(0, y));
+        unit[y] = vec4(dc);
+    }
+    add_cost(0);
+    vec4 above = samples_at(source, ivec2(own.x, at.y - 1));
+    [[unroll]] for (int y = 0; y < 4; y++) unit[y] = above;
+    add_cost(1);
+    [[unroll]] for (int y = 0; y < 4; y++) {
+        unit[y] = samples_at(source, ivec2(at.x - 1, own.y + y)).xxxx;
+    }
+    add_cost(2);
+    vec4 sum[4] = {vec4(0.5), vec4(0.5), vec4(0.5), vec4(0.5)};
+    [[dont_unroll]] for (int i = 0; i < min(reference_count, 2); i++) {
+        ivec2 mv = unpack_mv(found[index * reference_count + i].mv);
+        predict_unit(layouts[3 * (i + 1)], own * 16 + mv.yx * 2, 0);
+        add_cost(3 + i);
+        [[unroll]] for (int y = 0; y < 4; y++) sum[y] += 0.5 * unit[y];
+    }
+    [[unroll]] for (int y = 0; y < 4; y++) unit[y] = floor(sum[y]);
+    add_cost(5);
+    barrier();
+    if (lane() < SUMS) {
+        uint at = (first_sum + lane()) * LANES;
+        [[unroll]] for (int y = 0; y < 4; y++) {
+            [[unroll]] for (int x = 0; x < 4; x++) target[y][x] = averages[at + 4 * y + x];
+            unit[y] = vec4(0);
+        }
+        float first = 0.0;
+        [[unroll]] for (int y = 0; y < 4; y++) first += dot(target[y], vec4(1));
+        ADD(sums[first_sum + lane()], (transformed() + uint(abs(first))) / 4);
+    }
+    barrier();
+    if (lane() != 0 || !has_item) return;
+    float found_[SUMS];
+    for (int i = 0; i < SUMS; i++) found_[i] = float(sums[first_sum + i]) / 8.0;
+    if (has_edge.y) found_[0] = min(found_[0], found_[1]);
+    if (has_edge.x) found_[0] = min(found_[0], found_[2]);
+    costs[index * KINDS] = found_[0];
+    for (int i = 0; i < 3; i++) {
+        bool is_known = reference_count > (i == 2 ? 1 : i);
+        costs[index * KINDS + 1 + i] = is_known ? found_[3 + i] : UNKNOWN;
+    }
+}

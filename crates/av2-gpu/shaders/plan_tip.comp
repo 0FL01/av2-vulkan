@@ -1,0 +1,43 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// Interpolates between two references, like blocks of the decoder do (TIP), but with the regular
+// filters. An invocation makes a unit of 4x4 samples of a plane, or of the border around it.
+#include "atomics.glsl"
+#define WRITES_SAMPLES
+#include "plan.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+    // The push constants have another meaning here.
+    int plane = first, a = list, b = list_size;
+    PlaneLayout target_ = layouts[3 * reference_count + plane];
+    ivec2 size = ivec2(target_.width, target_.height);
+    ivec2 own = ivec2(gl_GlobalInvocationID.xy) * 4 - BORDER;
+    if (any(greaterThanEqual(own, size + BORDER))) return;
+    ivec2 at = clamp(own, ivec2(0), size - 4);
+    // Each 8x8 samples of luma have two vectors.
+    ivec2 block = plane == 0 ? at / 8 : at / 4;
+    int columns_ = plane == 0 ? size.x / 8 : size.x / 4;
+    ivec2 mvs = tip_vectors[block.y * columns_ + block.x];
+    vec4 sum[4] = {vec4(0.5), vec4(0.5), vec4(0.5), vec4(0.5)};
+    [[dont_unroll]] for (int i = 0; i < 2; i++) {
+        ivec2 moved = unpack_mv(mvs[i]).yx * 2 >> min(plane, 1);
+        predict_unit(layouts[3 * ((i == 0 ? a : b) + 1) + plane], at * 16 + moved, min(plane, 1));
+        [[unroll]] for (int y = 0; y < 4; y++) sum[y] += 0.5 * unit[y];
+    }
+    // The border repeats the outermost samples.
+    ivec4 columns_of = clamp(own.x + ivec4(0, 1, 2, 3), 0, size.x - 1) - at.x;
+    [[dont_unroll]] for (int y = 0; y < 4; y++) {
+        vec4 row = sum[clamp(own.y + y, 0, size.y - 1) - at.y];
+        uvec4 v = uvec4(row[columns_of.x], row[columns_of.y], row[columns_of.z], row[columns_of.w]);
+        uint word = (target_.offset + (own.y + y) * target_.stride + own.x) / PER_WORD;
+        if (BIT_DEPTH == 8) {
+            samples[word] = v.x | v.y << 8 | v.z << 16 | v.w << 24;
+        } else {
+            samples[word] = v.x | v.y << 16;
+            samples[word + 1] = v.z | v.w << 16;
+        }
+    }
+}

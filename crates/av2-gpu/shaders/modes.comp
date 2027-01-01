@@ -1,0 +1,290 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// What the intra modes of blocks cost next to a picture that is about like the decoded one. So no
+// block waits for another. Transforms are DCTs in floating point. Mirrors src/modes.rs.
+#include "atomics.glsl"
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint STAGE = 0;
+layout(constant_id = 1) const int bitDepth = 8;
+
+// What a dispatch does: find the costs of the luma modes, and then choose, which also compares modes
+// of chroma. DECODE only decodes each block with a given mode.
+const uint COMPARE = 0, CHOOSE = 1, DECODE = 2;
+const int MODES = 61;
+
+struct Plane {
+    int width, height, stride, offset;
+};
+struct Tried {
+    uint position; // of the luma block: x | y << 16
+    uint size;     // log2 of width | log2 of height << 8 | IntraJointMode for DECODE << 16
+    // Decoded samples above right | below left << 16, for luma and for chroma
+    uint beyond[2];
+    // What the best motion costs, or a huge number without any, and about what the chroma of an intra
+    // block costs
+    float motion, chroma_cost;
+};
+struct Chosen {
+    uint luma;   // the best four as IntraJointMode, from the lowest byte
+    uint chroma; // 1 if the prediction from luma is better than the mode of luma
+    float costs[2]; // of luma and chroma
+};
+
+// Two 16-bit samples per word
+layout(std430, binding = 0) readonly buffer Source { uint source[]; };
+layout(std430, binding = 1) readonly buffer Around { uint around[]; };
+layout(std430, binding = 2) writeonly buffer Decoded { uint decoded[]; };
+layout(std430, binding = 3) readonly buffer Blocks { Tried blocks[]; };
+layout(std430, binding = 4) writeonly buffer Choices { Chosen chosen[]; };
+// Of each block
+layout(std430, binding = 5) buffer Costs { float mode_costs[][MODES]; };
+layout(std430, binding = 6) readonly buffer Tables { int tables[]; };
+layout(std430, binding = 7) readonly buffer Numbers {
+    float steps[5 * 5 * 3 * 2]; // by log2 of width and height minus 2, plane, and DC or AC
+    float weights[3];
+    float lambda; // squared errors for a bit
+};
+
+layout(push_constant) uniform Push {
+    int first; // block of the dispatch
+    int count; // of blocks
+    Plane planes[3];
+};
+const uint COLUMNS = 1024; // workgroups in a row, as in src/modes.rs
+
+const int ssX = 1, ssY = 1, lumaFilter = 0;
+
+#include "lanes.glsl"
+#define INTRA_SLOTS
+#include "intra.glsl"
+const uint BIT_DEPTH = uint(bitDepth);
+#define KEEP_COEFFICIENTS
+// Only this stage uses them.
+const bool KEEPS_COEFFICIENTS = STAGE == DECODE;
+#include "plan_transform.glsl"
+
+// Modes that seem to cost more than this times the best are not worth another trial.
+const float MOST_LOSS = 1.3;
+// Intra modes that cost more than this times the best motion are not worth it, as in src/modes.rs.
+const float NEAR_MOTION = 1.15;
+
+Tried tried;
+ivec2 luma_at, luma_size;
+
+int sampleAt(int index, int x, int y) {
+    int at = planes[index].offset + y * planes[index].stride + x;
+    return int(around[at >> 1] >> ((at & 1) * 16) & 0xffffu);
+}
+
+// ----- Modes. They have the numbers of IntraJointMode. -----
+
+const int ANGLES[8] = {45, 67, 90, 113, 135, 157, 180, 203};
+const uint BASIC[5] = {DC, SMOOTH, SMOOTH_V, SMOOTH_H, PAETH};
+const int JOINT_V = 5 + 7 * 2 + 3, JOINT_H = 5 + 7 * 6 + 3;
+
+// For blocks between those without smooth modes
+int edge_strength(int size, int angle) {
+    ivec3 limits = ivec3(0);
+    if (size <= 8) limits = ivec3(56, 999, 999);
+    else if (size <= 16) limits = ivec3(40, 999, 999);
+    else if (size <= 24) limits = ivec3(8, 16, 32);
+    else if (size <= 32) limits = ivec3(0, 4, 32);
+    ivec3 reached = ivec3(greaterThanEqual(ivec3(angle), limits));
+    return reached.x + reached.y + reached.z;
+}
+
+// Sets up `block` for a plane and a mode.
+void set_mode(int index, int joint) {
+    ivec2 at = luma_at >> min(index, 1), size = luma_size >> min(index, 1);
+    ivec2 log2_size = findMSB(size);
+    block.position = at.x | at.y << 16;
+    block.beyond = tried.beyond[min(index, 1)];
+    block.direction = 0;
+    block.edgeFilter = 0;
+    uint flags = log2_size.x | log2_size.y << 3 | index << 6;
+    if (at.y > 0) flags |= HAVE_ABOVE;
+    if (at.x > 0) flags |= HAVE_LEFT;
+    bool is_small = size == ivec2(4);
+    if (joint < 5) {
+        block.info = flags | BASIC[joint] << 8 | (joint == 0 && !is_small ? IBP : 0);
+        return;
+    }
+    int angle = ANGLES[(joint - 5) / 7], delta = (joint - 5) % 7 - 3;
+    angle += 3 * delta;
+    int ratio = findMSB(max(size.x, size.y) / min(size.x, size.y));
+    int limit = ratio == 1 ? 61 : ratio == 2 ? 73 : ratio == 3 ? 82 : 86;
+    if (ratio > 0) {
+        if (size.y > size.x && angle < limit) angle += 180;
+        else if (size.x > size.y && angle > 270 - limit) angle -= 180;
+    }
+    flags |= DIRECTIONAL << 8;
+    if (angle != 90 && angle != 180) {
+        ivec2 angles = angle - ivec2(90, 180);
+        bool outside = angle < 90 || angle > 180;
+        bvec2 longer = bvec2(angle < 90, angle > 180);
+        if (!is_small) {
+            longer = bvec2(outside);
+            if (angles.x > 90) angles.x -= 180;
+            if (angles.y < -90) angles.y += 180;
+        }
+        int sum = size.x + size.y;
+        if ((!is_small || !outside) && sum >= 24) flags |= CORNER;
+        ivec2 end = ivec2(planes[index].width, planes[index].height) - at;
+        ivec2 count_ = min(size, end) + ivec2(longer) * size.yx + 1;
+        if (at.y > 0) block.edgeFilter = count_.x | edge_strength(sum, abs(angles.x)) << 8;
+        if (at.x > 0) {
+            block.edgeFilter |= (count_.y | edge_strength(sum, abs(angles.y)) << 8) << 16;
+        }
+        if (!is_small && (delta & 1) == 0 && index == 0 && outside) flags |= IBP;
+    }
+    block.info = flags;
+    block.direction = angle;
+}
+
+// About how many bits a luma mode takes. The main directions are likely next to blocks without one.
+float mode_bits(int joint) {
+    if (joint == 0) return 2.5;
+    if (joint < 5 || joint == JOINT_V || joint == JOINT_H) return 3.8;
+    return (joint - 5) % 7 == 3 ? 6.0 : 7.0;
+}
+
+// Sets up `block` for a chroma candidate: the mode of luma, or from luma. Returns its bits.
+float set_chroma(int index, int candidate, int luma_mode) {
+    if (candidate == 0) {
+        set_mode(index, luma_mode);
+        return 2.5;
+    }
+    set_mode(index, 1);
+    block.info = block.info & ~(15u << 8) | CFL_DERIVED << 8;
+    block.superblockTop = luma_at.y & ~63;
+    return 1.5;
+}
+
+vec4 source_row(int index, ivec2 at) {
+    int word = planes[index].offset + at.y * planes[index].stride + at.x >> 1;
+    uvec2 v = uvec2(source[word], source[word + 1]);
+    return vec4(v.x & 0xffff, v.x >> 16, v.y & 0xffff, v.y >> 16);
+}
+
+// Predicts `block`. Returns the cost of its residual, which is in `values` then.
+float predicted_cost() {
+    uint id = lane();
+    loadBlock();
+    if (STAGE == COMPARE) prepare_luma(id);
+    else prepare(id);
+    ivec2 size = ivec2(w, h), units = size / 4;
+    own_energy = 0.0;
+    for (int i = int(id); i < units.x * units.y; i += int(LANES)) {
+        ivec2 offset = 4 * ivec2(i % units.x, i / units.x);
+        vec4 residual[4];
+        [[dont_unroll]] for (int k = 0; k < 16; k++) {
+            residual[k >> 2][k & 3] = float(intraSample(offset.x + (k & 3), offset.y + (k >> 2)));
+        }
+        [[unroll]] for (int y = 0; y < 4; y++) {
+            residual[y] = source_row(planeIndex, ivec2(x0, y0) + offset + ivec2(0, y)) - residual[y];
+        }
+        store_unit(size, offset, residual);
+    }
+    return coded_cost(planeIndex, size);
+}
+
+// Stores the prediction of `block` with the residual in `values`.
+void decode_block(bool has_residual) {
+    ivec2 size = ivec2(w, h);
+    if (has_residual) inverse_transform(size);
+    [[dont_unroll]] for (int i = int(gl_LocalInvocationIndex); i < w * h / 2; i += 64) {
+        ivec2 at = ivec2(i % (w / 2) * 2, i / (w / 2)), pair;
+        [[dont_unroll]] for (int k = 0; k < 2; k++) {
+            ivec2 own = at + ivec2(k, 0);
+            float more = has_residual ? residual_at(size, own) : 0.0;
+            pair[k] = clamp(intraSample(own.x, own.y) + int(floor(more + 0.5)), 0, maxSample());
+        }
+        at += ivec2(x0, y0);
+        decoded[plane.offset + at.y * plane.stride + at.x >> 1] = pair.x | pair.y << 16;
+    }
+    // The next plane needs the shared variables.
+    barrier();
+}
+
+// ----- Stages -----
+
+// The best four modes so far
+vec4 least = vec4(1e30);
+uvec4 best = uvec4(0);
+
+void consider(uint mode, float cost) {
+    if (cost < least.x) {
+        least = vec4(cost, least.xyz);
+        best = uvec4(mode, best.xyz);
+    } else if (cost < least.y) {
+        least.yzw = vec3(cost, least.yz);
+        best.yzw = uvec3(mode, best.yz);
+    } else if (cost < least.z) {
+        least.zw = vec2(cost, least.z);
+        best.zw = uvec2(mode, best.z);
+    } else if (cost < least.w) {
+        least.w = cost;
+        best.w = mode;
+    }
+}
+
+void set_block(uint index) {
+    tried = blocks[index];
+    luma_at = ivec2(tried.position & 0xffff, tried.position >> 16);
+    luma_size = ivec2(1) << ivec2(tried.size & 255, tried.size >> 8 & 255);
+}
+
+void compare() {
+    uint item = (gl_WorkGroupID.y * COLUMNS + gl_WorkGroupID.x) * SLOTS + slot();
+    bool has_item = item < count * MODES;
+    if (SLOTS == 1 && !has_item) return;
+    // Something for the other lanes to wait for
+    if (!has_item) item = 0;
+    uint index = first + item / MODES;
+    int mode = int(item % MODES);
+    set_block(index);
+    set_mode(0, mode);
+    float cost = predicted_cost() + lambda * mode_bits(mode);
+    if (lane() == 0 && has_item) mode_costs[index][mode] = cost;
+}
+
+void choose() {
+    uint index = first + gl_WorkGroupID.y * COLUMNS + gl_WorkGroupID.x;
+    if (index >= first + count) return;
+    set_block(index);
+    for (int i = 0; i < MODES; i++) consider(i, mode_costs[index][i]);
+    best = mix(best, best.xxxx, greaterThan(least, vec4(least.x * MOST_LOSS)));
+    float luma = least.x + lambda;
+    vec2 chroma = vec2(tried.chroma_cost);
+    if (luma + tried.chroma_cost <= NEAR_MOTION * tried.motion) {
+        chroma = vec2(0.0);
+        [[dont_unroll]] for (int i = 0; i < 4; i++) {
+            float bits = set_chroma(1 + (i & 1), i >> 1, int(best.x));
+            chroma[i >> 1] += predicted_cost() + (i & 1) * lambda * bits;
+        }
+    }
+    if (gl_LocalInvocationIndex != 0) return;
+    chosen[index].luma = best.x | best.y << 8 | best.z << 16 | best.w << 24;
+    chosen[index].chroma = chroma.y < chroma.x ? 1 : 0;
+    chosen[index].costs = float[2](luma, min(chroma.x, chroma.y));
+}
+
+void decode() {
+    uint index = first + gl_WorkGroupID.y * COLUMNS + gl_WorkGroupID.x;
+    if (index >= first + count) return;
+    set_block(index);
+    [[dont_unroll]] for (int i = 0; i < 3; i++) {
+        if (i == 0) set_mode(0, int(tried.size >> 16));
+        else set_chroma(i, 1, 0);
+        predicted_cost();
+        decode_block(has_coefficients);
+    }
+}
+
+void main() {
+    if (STAGE == CHOOSE) choose();
+    else if (STAGE == DECODE) decode();
+    else compare();
+}

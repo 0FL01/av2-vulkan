@@ -13,15 +13,18 @@ To convert whole files with their sound, see [convert.md](convert.md).
 
 ## How it works
 
-The stages are made for a device that works on many blocks at the same time. Most of them
-still run on the CPU.
+The stages are made for a device that works on many blocks at the same time. With
+`AV2_ENC_GPU=1` all that looks at whole pictures runs there: how much pictures depend on each other, the
+noise filter, the motion search, the plan of all blocks, and the trials of the filters. The CPU compares
+the few ways that are left for each block, quantizes, and writes the symbols.
 
 0. `schedule.rs` orders the pictures. In a group, the last picture is coded first, then the middle
    of each part. Pictures that others refer to have a lower quantizer index, and are hidden until
    it is their turn (`implicit_output_frame`). A frame has up to 5 references.
    The stream has the last picture of a group before the other pictures of the group before it.
    Each frame starts as soon as a fixed part of the stream before it is done: the last picture of a
-   group needs the last one of the group before, and the others need the step before theirs. Up to
+   group needs the last one of the group before, and the others need the references of the step before
+   theirs, but not its frames that no other refers to. Key frames need nothing. Up to
    5 frames are coded at the same time. The headers list the references, because a decoder would
    else also use frames that were not known. This does not depend on how long each frame takes, so
    the stream is the same on every run. The next group is prepared in the meantime. An encoder
@@ -44,10 +47,10 @@ still run on the CPU.
    because the trials of a key frame take as long as about ten other frames.
 1. `motion.rs` interpolates each reference between its samples, and finds two
    vectors for each superblock: the best of a dense search within 8 samples, and that of a
-   wider search in pictures with a quarter of the width and height. With `AV2_ENC_GPU=1` the
-   dense search runs on the GPU (`MotionPass`). The interpolation of the
+   wider search in pictures with a quarter of the width and height. The interpolation of the
    whole frame (TIP) is searched like another reference. Vectors have 1/8 sample up to a
-   quantizer index of 130, and 1/4 sample above it.
+   quantizer index of 130, and 1/4 sample above it. A device does the same in `plan_search.comp`, but
+   searches blocks in the interpolation without these vectors, because there is little movement left.
    `warp.rs` fits warps to blocks: from the gradients of the prediction and what is left of the
    source, it solves for the movement and either zoom and rotation, or four free parameters. It
    starts from the vector and from the warp of a neighbor. A difference of brightness is left out
@@ -61,7 +64,7 @@ still run on the CPU.
    source samples instead, which would need no order, key frames took about 25% more data.
    With a GPU, `plan.rs` first lets it look at all blocks that a frame can have at once
    (`PlanPass` in `crates/av2-gpu`): each of the areas that a superblock can be divided into
-   gets the best vector in each reference and in the interpolation, the best pair of vectors, warps
+   gets the best vector in each reference and in the interpolation (which `plan_tip.comp` makes), the best pair of vectors, warps
    in the two best references, and an estimate of what each of these costs, from the number and size
    of the coefficients. It also estimates the intra modes from the samples around each area: all 13 in key frames, and
    the 5 most useful ones in others. The estimate is within 5% of the exact cost of the same prediction. No area waits for
@@ -82,26 +85,28 @@ still run on the CPU.
    tried at the same time. Trying only the best way takes about 10% more, for a small part of
    the work. The streams therefore differ from those without a GPU.
 
-   Key frames depend on decoded neighbors more than inter frames do, so the GPU also decodes them
-   (`TrialPass`, planned by `trial.rs`). In each step it takes the blocks whose neighbors are
-   complete, also if the rest of the superblocks around them is not, compares all 61 luma modes for
-   each, and the mode of luma with the prediction from luma for chroma, and
-   decodes the block with the best. Small blocks share workgroups. Squares of 16, 32 and 64 samples can be divided in up to 2, 3
-   and 3 ways at the same time, each in memory of its own, and the best one is copied to the
-   picture. A first round with one way for each superblock and only one mode for each block gives an
-   approximate decoded picture.
-   `PlanPass` then estimates the modes again next to these samples, which decides what ways the
-   second round tries. The CPU gets the best four modes and three ways and compares only these, with the
-   exact costs. Without that last comparison key frames take 10% more luma data than those of the
-   CPU, and with it about 4%.
-3. `recon.rs` transforms and quantizes. Each level is the one with the least cost, by a table of
+   The device keeps the pictures that it has seen (`PlanPicture::id`), so each is only copied to it
+   once. The same pass finds the vectors for `importance.rs` and `denoise.rs` and does their work with
+   samples (`PlanGoal`).
+
+   Intra modes predict from the samples around a block, which are not decoded yet. `ModePass`
+   (`modes.comp`, planned by `trial.rs`) therefore takes samples that are close to them. In inter
+   frames these are those of the source. For key frames it first decodes the picture roughly, with DC
+   prediction of 32x32 blocks: all blocks in one step, next to the source. This is much better than the
+   source, and all blocks of the plan can then be compared at the same time. For each block that may be
+   worth intra modes it compares all 61 luma modes, and for chroma the mode of luma with the prediction
+   from luma. Squares of 16, 32 and 64 samples can be divided in up to 2, 3 and 3 ways. The CPU gets
+   the best four modes and up to three ways and compares these next to the samples that it has really
+   decoded, with the exact costs.
+3. `recon.rs` transforms and quantizes. Of all types of transforms for a block of luma, the two that
+   seem best by a simple sum over their coefficients get levels. Each level is the one with the least cost, by a table of
    bits that was measured with streams of this encoder. The squared errors of chroma count more,
    because its quantizer is finer.
 4. `coder.rs` and `TileSymbols` in the bitstream crate turn the decisions into symbols. The tile parser of
    the decoder runs on these to find their contexts, while an arithmetic encoder writes them
    (`tile_writer.rs`, `symbol_writer.rs`).
-5. `filters.rs` tries parameters of the deblocking filter and CDEF for the whole frame, and
-   keeps the best ones. With a GPU, these trials run on it.
+5. `filters.rs` tries strengths of CDEF for the whole frame, and keeps the best ones. With a GPU,
+   these trials run on it. Deblocking has its normal strength.
 6. The next frames refer to the filtered samples. The CPU decoder only follows the headers and the
    motion of the frame.
 
@@ -250,7 +255,7 @@ Where the device finds intra modes as good as motion, the encoder does not try m
 ten such areas ended with intra modes anyway. The CPU needs 11% fewer cycles, for 0.2% more data.
 
 Not worth it (1% of data should buy 17% of speed): fewer intra modes or transform types on the CPU,
-fewer ways to divide an area, no search in the second reference, and only one deblocking strength.
+fewer ways to divide an area, and no search in the second reference.
 
 The CPU needs 3.4 instead of 4.0 billion cycles for an inter frame since the inverse transform,
 chroma from luma and directional prediction work with whole rows of 32-bit values, and motion
@@ -280,6 +285,41 @@ frames of different scenes take 17.5 instead of 30.3 s with the 780M, for 0.5% m
 those next to the best) save 8% of the time of a key frame for 0.9% of its data, which is not worth it.
 Neither are sums of transformed differences instead of costs: the prediction takes most of the time.
 
+### Without waves
+
+On 2027-01-01 more of the work moved to the device, and what made it wait went away. Two minutes of an
+episode as above (2917 pictures, `q` 150, five parts of 240 pictures at the same time, 780M in the
+power profile `low-power`):
+
+| | Time | Pictures per second | Data | Luma PSNR |
+|---|---|---|---|---|
+| before | 286 s | 10.2 | 25.92 MB | 42.78 dB |
+| after | 184 s | 15.9 | 26.32 MB | 42.74 dB |
+
+Five different clips with 49 pictures each: 11.6 instead of 7.5 pictures per second, for 1.6% more data
+at the same PSNR on average (0.7% to 2.6%). The host needs 2.6 instead of 4.5 billion instructions for
+an inter frame. What did this, in the order of the gain:
+
+- The trials of intra modes do not wait for decoded neighbors any more. Before, blocks
+  became ready in hundreds of steps, each too small to fill the device, and it decoded all ways of a
+  key frame. Modes that are compared next to a rough picture are as good, because the CPU compares the
+  best four again. 20 key frames take 7.2 instead of 17.5 s. This is cheap enough for inter frames,
+  where the CPU does not search intra modes on its own any more.
+- `importance.rs` and `denoise.rs` were a fifth of the work of the CPU.
+- The dense search is a part of the plan instead of a pass of its own, which copied all references
+  again for each frame.
+- The normal strength of deblocking instead of the best of three: 3 ms of the device for each frame,
+  for less than 0.1% of data.
+- Two instead of all types of transforms get levels (0.25% more data), and half of the secondary ones
+  are compared (0.2%). Both were 18% of the instructions.
+- Frames do not wait for others that nobody refers to, and key frames for none. This matters for
+  one file alone: 15.6 instead of 12.5 pictures per second.
+- Each superblock copied the four superblocks around it, but only needs their edges.
+
+Not worth it: decoded neighbors also in inter frames, fewer angles of intra modes (2.5% more data on key
+frames), only vectors that the plan wants, fewer starts or rounds of the vector search, fewer candidates in the small
+pictures, lower limits for warps and pairs, more than five files at once.
+
 ## What is missing
 
 - transforms with an identity, and transform partitions
@@ -287,7 +327,7 @@ Neither are sums of transformed differences instead of costs: the prediction tak
 - warps that are fitted to neighbors or continue them, and compound types other than averages
 - no gain in the comparison with AVM: brightness of blocks from their neighbors (BAWP), and data
   driven transforms (DDT)
-- on the GPU: the reconstruction of inter frames, and the averages of the noise filter
+- on the GPU: the final choice and the quantization of blocks, which depend on those before them
 - not tried here yet: superblocks of 128x128 samples (with AVM at 320x192 they made one of three
   clips better, one worse, and one the same), and palettes for screen recordings
 - speed: without a GPU, a 320x192 picture takes about a second of CPU time

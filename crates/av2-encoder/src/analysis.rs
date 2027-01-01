@@ -97,11 +97,10 @@ const LARGEST_FINAL_SKIP: usize = 32;
 /// How many ways to code the vectors are tried for each reference or pair of them.
 const OPTIONS: usize = 4;
 
-/// The number of intra modes whose residual is coded to find the best one, and that after the plan of
-/// a device
-const INTRA_TRIALS: [usize; 2] = [3, 2];
+/// The number of intra modes whose residual is coded to find the best one
+const INTRA_TRIALS: usize = 3;
 
-/// The same for ways to predict a block from other pictures
+/// The same for ways to predict a block from other pictures, and that after the plan of a device
 const MOTION_TRIALS: [usize; 2] = [4, 2];
 
 pub fn tx_size(site: &Site) -> TxSize {
@@ -381,7 +380,6 @@ impl Hasher for Mixer {
 }
 
 pub type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Mixer>>;
-pub type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<Mixer>>;
 
 /// The best trees for blocks (`true`) and for squares that may be divided, by the blocks of the
 /// superblock before them
@@ -391,22 +389,16 @@ type Cache = HashMap<(bool, Area, Vec<Cell>), Best>;
 #[derive(Clone, Default)]
 pub struct Known {
     /// The whole superblock, if few ways to code it are left to compare
-    planned: Option<Planned>,
+    pub planned: Option<Planned>,
     /// Whether a device looked at the areas of an inter frame
     pub has_plan: bool,
     /// The best trees, with the blocks of the superblock before them, their cost and samples
     trees: HashMap<(Area, Vec<Cell>), Best>,
     /// How areas were divided when they were reached first
     pub plans: HashMap<Area, (Partition, f32)>,
-    /// The ways to divide areas that are worth a trial, if not all are
-    pub allowed: HashMap<Area, Vec<Partition>>,
     /// Which kinds of motion are worth a trial, if not all are: the best reference and the second
     /// one, the interpolation, a pair, and warps of the best and the second reference
     pub kinds: HashMap<Area, [bool; 6]>,
-    /// Where intra modes are not worth a trial
-    pub never_intra: HashSet<Area>,
-    /// Those that are not worth trying motion in an inter frame
-    pub only_intra: HashSet<Area>,
     /// Good warps for a reference
     pub warps: HashMap<(Area, usize), warp::Model>,
     /// The best vector for each reference, with its cost
@@ -430,22 +422,14 @@ impl Known {
 
     /// The same for each way to divide a superblock that is worth a trial, so that these can be
     /// tried at the same time
-    fn ways(mut self, at: (usize, usize)) -> Vec<Self> {
-        if let Some(planned) = self.planned {
-            return match planned {
-                Planned::Best(_, ways) => ways.into_iter().map(Self::planned).collect(),
-                other => vec![Self::planned(other)],
-            };
-        }
-        let area = (at, BlockSize::B64X64);
-        let Some(allowed) = self.allowed.remove(&area) else { return vec![self] };
-        let plan = |way: Partition| {
-            let bits = PARTITIONS.iter().find(|(partition, _)| *partition == way);
-            let mut known = self.clone();
-            known.plans.insert(area, (way, bits.map_or(0.0, |(_, bits)| *bits)));
-            known
+    fn ways(mut self) -> Vec<Self> {
+        let ways = match self.planned.take() {
+            Some(Planned::Best(_, ways)) => ways,
+            Some(other) => vec![other],
+            None => return vec![self],
         };
-        allowed.into_iter().map(plan).collect()
+        let with = |way| Self { planned: Some(way), ..self.clone() };
+        ways.into_iter().map(with).collect()
     }
 }
 
@@ -488,6 +472,29 @@ impl Field {
         match tree {
             Tree::Parts { parts, .. } => parts.iter().for_each(|part| self.store(part)),
             &Tree::Block { at, size, choice, .. } => self.fill(at, size, Some(choice)),
+        }
+    }
+
+    /// Adds the cells in the last row or column of a superblock from its tree.
+    fn store_edge(&mut self, tree: &Tree, is_row: bool) {
+        match tree {
+            Tree::Parts { parts, .. } => {
+                parts.iter().for_each(|part| self.store_edge(part, is_row));
+            }
+            &Tree::Block { at, size, choice, .. } => {
+                let (x, y) = (at.0 / 8, at.1 / 8);
+                let (w, h) = (size.width().div_ceil(8), size.height().div_ceil(8));
+                let end = if is_row { at.1 + size.height() } else { at.0 + size.width() };
+                if end.is_multiple_of(SUPERBLOCK) {
+                    let cell = Some(Cell { area: (at, size), choice, before: 0 });
+                    if is_row {
+                        self.cells[(y + h - 1) * self.columns + x..][..w].fill(cell);
+                    } else {
+                        let cells = self.cells[y * self.columns + x + w - 1..].iter_mut();
+                        cells.step_by(self.columns).take(h).for_each(|out| *out = cell);
+                    }
+                }
+            }
         }
     }
 
@@ -564,6 +571,8 @@ pub type Unused = Mutex<Vec<([Plane; 3], Field)>>;
 pub struct Source<'a> {
     pub search: Search<'a>,
     pub planes: &'a [Plane],
+    /// See [`av2_gpu::PlanPicture::id`]
+    pub id: u64,
     /// How many pictures later than the reference this one is shown
     pub distance: i32,
 }
@@ -578,7 +587,8 @@ pub struct Inter<'a> {
     pub closest: [usize; 2],
     /// Whether blocks can use it
     pub has_tip: bool,
-    /// The search in the interpolation of the whole frame, once there is one
+    /// The search in the interpolation of the whole frame, once there is one. With the plan of a device
+    /// there is none.
     pub tip: Option<Search<'a>>,
     /// New vectors are multiples of this, in units of 1/8 sample.
     pub step: i32,
@@ -788,6 +798,22 @@ impl State {
         }
     }
 
+    /// Adds what others need from a superblock that is above them, or else on the left: its last rows or
+    /// columns.
+    fn add_edge(&mut self, done: &Done, is_above: bool) {
+        for (i, (plane, samples)) in self.planes.iter_mut().zip(&done.samples).enumerate() {
+            let size = SUPERBLOCK >> usize::from(i > 0);
+            let edge = size - size / 4;
+            let (rows, first) = if is_above { (edge, 0) } else { (0, edge) };
+            let at = (done.at.0 * size / SUPERBLOCK, done.at.1 * size / SUPERBLOCK);
+            for (y, samples) in samples.chunks(size).enumerate().skip(rows) {
+                plane.block_mut(at.0 + first, at.1 + y)[..size - first]
+                    .copy_from_slice(&samples[first..]);
+            }
+        }
+        self.field.store_edge(&done.tree, is_above);
+    }
+
     /// Adds the blocks of a tree without their samples.
     fn store(&mut self, tree: &Tree) {
         self.field.store(tree);
@@ -862,7 +888,7 @@ impl Progress {
         }
         let Some(known) = self.waiting[index].take() else { return 0 };
         let at = (column * SUPERBLOCK, row * SUPERBLOCK);
-        let ways = known.ways(at);
+        let ways = known.ways();
         self.tried[index].0 = ways.len();
         for (way, known) in ways.into_iter().enumerate() {
             self.ready.insert((column + 2 * row, row, way), (at, way, known));
@@ -953,7 +979,7 @@ impl<'a> Analysis<'a> {
         let mut unused = self.unused.lock().unwrap_or_else(|e| e.into_inner());
         unused.extend(progress.states.drain(..).map(|(state, _)| (state.planes, state.field)));
         drop(unused);
-        let mut planes = self.source.clone();
+        let mut planes = self.source.each_ref().map(|plane| Plane::new(plane.width, plane.height));
         progress.done.sort_by_key(|done| (done.at.1, done.at.0));
         for done in &progress.done {
             paste(&mut planes, done.at, BlockSize::B64X64, &done.samples);
@@ -978,9 +1004,7 @@ impl<'a> Analysis<'a> {
         let (mut state, position) = state.unwrap_or_else(|| (self.state(), 0));
         state.field.fill(at, BlockSize::B64X64, None);
         for done in &near {
-            paste(&mut state.planes, done.at, BlockSize::B64X64, &done.samples);
-            state.field.fill(done.at, BlockSize::B64X64, None);
-            state.field.store(&done.tree);
+            state.add_edge(done, done.at.1 < at.1);
         }
         for done in &news {
             state.start_superblock(done.at);
@@ -1041,8 +1065,10 @@ impl<'a> Analysis<'a> {
     }
 
     fn superblock(&self, state: &mut State, known: &mut Known, at: (usize, usize)) -> (f32, Tree) {
-        if let Some(planned) = &known.planned {
-            let found = self.planned(state, planned, &mut HashMap::default(), f32::INFINITY);
+        if let Some(planned) = known.planned.take() {
+            // Without other ways, it gets to each area once.
+            let mut cache = planned.has_choice().then(Cache::default);
+            let found = self.planned(state, known, &planned, &mut cache, f32::INFINITY);
             return found.expect("there is no limit");
         }
         let starts: Vec<_> = self.inter.map_or(Vec::new(), |inter| {
@@ -1056,8 +1082,9 @@ impl<'a> Analysis<'a> {
     fn planned(
         &self,
         state: &mut State,
+        known: &mut Known,
         planned: &Planned,
-        cache: &mut Cache,
+        cache: &mut Option<Cache>,
         limit: f32,
     ) -> Option<(f32, Tree)> {
         let lambda = self.quant.lambda;
@@ -1070,7 +1097,7 @@ impl<'a> Analysis<'a> {
                     if cost >= limit {
                         return None;
                     }
-                    let (more, tree) = self.planned(state, part, cache, limit - cost)?;
+                    let (more, tree) = self.planned(state, known, part, cache, limit - cost)?;
                     cost += more;
                     trees.push(tree);
                 }
@@ -1080,19 +1107,21 @@ impl<'a> Analysis<'a> {
                 ));
             }
         };
-        let key = (is_block, (at, size), state.field.blocks(at));
-        if let Some((cost, tree, samples)) = cache.get(&key) {
+        let blocks = cache.as_ref().map_or(Vec::new(), |_| state.field.blocks(at));
+        let key = (is_block, (at, size), blocks);
+        if let Some((cost, tree, samples)) = cache.as_ref().and_then(|cache| cache.get(&key)) {
             paste(&mut state.planes, at, size, samples);
             state.store(tree);
             return Some((*cost, tree.clone()));
         }
+        let count = state.count();
         let found = match planned {
             Planned::Best(_, ways) => {
                 let mut best: Option<Best> = None;
                 for way in ways {
-                    state.field.fill(at, size, None);
+                    state.forget(count, at, size);
                     let limit = best.as_ref().map_or(limit, |best| best.0);
-                    let Some((cost, tree)) = self.planned(state, way, cache, limit) else {
+                    let Some((cost, tree)) = self.planned(state, known, way, cache, limit) else {
                         continue;
                     };
                     if cost < limit {
@@ -1101,27 +1130,57 @@ impl<'a> Analysis<'a> {
                 }
                 let (cost, tree, samples) = best?;
                 paste(&mut state.planes, at, size, &samples);
-                state.field.fill(at, size, None);
+                state.forget(count, at, size);
                 state.store(&tree);
                 (cost, tree)
             }
-            Planned::Block(_, y_modes, uv_modes) => {
-                self.planned_block(state, (at, size), y_modes, uv_modes)
+            Planned::Block(_, y_modes, uv_modes, has_motion) => {
+                state.forget(count, at, size);
+                let inter = self.inter.filter(|_| *has_motion).map(|inter| {
+                    let starts = vec![Vec::new(); inter.sources.len()];
+                    self.inter_block(inter, state, known, at, size, &starts)
+                });
+                let more = if self.inter.is_some() { INTRA_BITS * lambda } else { 0.0 };
+                let is_done = |block: &Block| block.trial.skip || y_modes.is_empty();
+                let intra = (!inter.as_ref().is_some_and(is_done)).then(|| {
+                    let of_inter = inter.as_ref().map(|inter| inter.cost + lambda);
+                    let limit = of_inter.map_or(limit, |cost| cost.min(limit)) - more;
+                    let found = self.planned_block(state, (at, size), y_modes, uv_modes, limit);
+                    found.map(|(cost, tree)| (cost + more, tree))
+                });
+                match (inter, intra.flatten()) {
+                    (_, Some(intra)) => intra,
+                    (Some(inter), None) => {
+                        let choice = Choice::Inter(inter.vectors, inter.motion);
+                        let tried = inter.trial.levels.each_ref().map(|l| Some(l.clone()));
+                        let levels = Arc::new(self.decode(state, at, size, choice, tried));
+                        (inter.cost + lambda, Tree::Block { at, size, choice, levels })
+                    }
+                    (None, None) => return None,
+                }
             }
             Planned::Parts(..) => unreachable!("parts are not kept"),
         };
-        cache.insert(key, (found.0, found.1.clone(), copy(&state.planes, at, size)));
+        if matches!(planned, Planned::Block(..)) {
+            state.forget(count, at, size);
+            state.store(&found.1);
+        }
+        if let Some(cache) = cache {
+            cache.insert(key, (found.0, found.1.clone(), copy(&state.planes, at, size)));
+        }
         Some(found)
     }
 
-    /// Codes an intra block with the best of some modes. `None` is the mode of luma.
+    /// Codes an intra block with the best of some modes, if that costs less than `limit`. `None` is the
+    /// mode of luma.
     fn planned_block(
         &self,
         state: &mut State,
         ((x, y), size): Area,
         y_modes: &[(u8, i8)],
         uv_modes: &[Option<Chroma>],
-    ) -> (f32, Tree) {
+        limit: f32,
+    ) -> Option<(f32, Tree)> {
         let (quant, lambda) = (self.quant, self.quant.lambda);
         let (w, h) = (size.width(), size.height());
         let State { planes, field, .. } = &mut *state;
@@ -1131,15 +1190,20 @@ impl<'a> Analysis<'a> {
         let luma =
             site(&self.source[0], false, (x, y), (w, h), self.bit_depth, field.is_coded(false));
         let tx = tx_size(&luma);
-        let code = |&mode: &(u8, i8)| {
+        let limit = limit - lambda;
+        let (mut luma_cost, mut best) = (limit, None);
+        for &mode in y_modes {
+            let bits = lambda * mode_bits(&likely, mode);
             let (cost, levels) =
                 self.with_mode(&mut planes[0], 0, &luma, mode, smooth, |source, plane, site| {
-                    quant.code_luma(tx, Some(mode), &residual(source, plane, site), false)
+                    let residual = residual(source, plane, site);
+                    quant.code_luma(tx, Some(mode), &residual, false, luma_cost - bits)
                 });
-            (cost + lambda * mode_bits(&likely, mode), mode, levels)
-        };
-        let tried = y_modes.iter().map(code).min_by(|a, b| a.0.total_cmp(&b.0));
-        let (luma_cost, (y_mode, angle_delta), levels) = tried.expect("there are modes");
+            if cost + bits < luma_cost {
+                (luma_cost, best) = (cost + bits, Some((mode, levels)));
+            }
+        }
+        let ((y_mode, angle_delta), levels) = best?;
         let mut modes = Modes { y_mode, angle_delta, chroma: Chroma::Mode(y_mode) };
         let tried = [Some(levels), None, None];
         let choice = Choice::Intra(modes);
@@ -1187,8 +1251,8 @@ impl<'a> Analysis<'a> {
         let [_, u, v] = self.decode_planes(state, (x, y), size, choice, tried, 1..3);
         let levels = Arc::new([luma, u, v]);
         let tree = Tree::Block { at: (x, y), size, choice, levels };
-        state.store(&tree);
-        (luma_cost + chroma_cost + lambda, tree)
+        let cost = luma_cost + chroma_cost + lambda;
+        (cost < limit + lambda).then_some((cost, tree))
     }
 
     /// [`Self::search`], unless the result is known.
@@ -1202,11 +1266,6 @@ impl<'a> Analysis<'a> {
     ) -> (f32, Tree) {
         let count = state.count();
         state.forget(count, at, size);
-        // Otherwise there is one way to reach it.
-        let has_choices = !known.has_plan || !known.allowed.is_empty();
-        if !has_choices {
-            return self.search(state, known, at, size, starts);
-        }
         let key = ((at, size), state.field.blocks(at));
         if let Some((cost, tree, samples)) = known.trees.get(&key) {
             paste(&mut state.planes, at, size, samples);
@@ -1243,45 +1302,36 @@ impl<'a> Analysis<'a> {
             return (cost, Tree::Parts { size, partition: plan, parts: trees });
         }
         let lambda = self.quant.lambda;
-        let allowed = known.allowed.get(&((x, y), size)).cloned();
-        let mut best: Option<(f32, Tree)> = None;
-        if allowed.as_ref().is_none_or(|allowed| allowed.contains(&Partition::None)) {
-            let only_intra = known.only_intra.contains(&((x, y), size));
-            let inter = self.inter.filter(|_| !only_intra);
-            let inter =
-                inter.map(|inter| self.inter_block(inter, state, known, (x, y), size, starts));
-            let of_inter = |block: &Block| {
-                let levels = block.trial.levels.each_ref().map(|levels| Some(levels.clone()));
-                (block.cost, Choice::Inter(block.vectors, block.motion), levels)
-            };
-            let (whole, choice, tried) = match &inter {
-                // Nothing is left to code.
-                Some(block) if block.trial.skip || known.never_intra.contains(&((x, y), size)) => {
-                    of_inter(block)
+        let inter =
+            self.inter.map(|inter| self.inter_block(inter, state, known, (x, y), size, starts));
+        let of_inter = |block: &Block| {
+            let levels = block.trial.levels.each_ref().map(|levels| Some(levels.clone()));
+            (block.cost, Choice::Inter(block.vectors, block.motion), levels)
+        };
+        let (whole, choice, tried) = match &inter {
+            // Nothing is left to code.
+            Some(block) if block.trial.skip => of_inter(block),
+            _ => {
+                let limit = inter.as_ref().map_or([f32::INFINITY; 2], |inter| {
+                    [inter.cost - INTRA_BITS * lambda, 1.3 * inter.trial.satd]
+                });
+                let (intra, modes, tried) = self.block(state, (x, y), size, limit);
+                match &inter {
+                    Some(inter) if inter.cost < intra + INTRA_BITS * lambda => of_inter(inter),
+                    None => (intra, Choice::Intra(modes), tried),
+                    _ => (intra + INTRA_BITS * lambda, Choice::Intra(modes), tried),
                 }
-                _ => {
-                    let limit = inter.as_ref().map_or([f32::INFINITY; 2], |inter| {
-                        [inter.cost - INTRA_BITS * lambda, 1.3 * inter.trial.satd]
-                    });
-                    let (intra, modes, tried) =
-                        self.block(state, (x, y), size, limit, known.has_plan);
-                    match &inter {
-                        Some(inter) if inter.cost < intra + INTRA_BITS * lambda => of_inter(inter),
-                        None if !only_intra => (intra, Choice::Intra(modes), tried),
-                        _ => (intra + INTRA_BITS * lambda, Choice::Intra(modes), tried),
-                    }
-                }
-            };
-            let levels = Arc::new(self.decode(state, (x, y), size, choice, tried));
-            let tree = Tree::Block { at: (x, y), size, choice, levels };
-            state.store(&tree);
-            let is_done = inter.is_some_and(|inter| inter.trial.skip)
-                && size.width().max(size.height()) <= LARGEST_FINAL_SKIP;
-            if is_done || plan.is_some() {
-                return (whole + lambda, tree);
             }
-            best = Some((whole + lambda, tree));
+        };
+        let levels = Arc::new(self.decode(state, (x, y), size, choice, tried));
+        let tree = Tree::Block { at: (x, y), size, choice, levels };
+        state.store(&tree);
+        let is_done = inter.is_some_and(|inter| inter.trial.skip)
+            && size.width().max(size.height()) <= LARGEST_FINAL_SKIP;
+        if is_done || plan.is_some() {
+            return (whole + lambda, tree);
         }
+        let mut best = (whole + lambda, tree);
         let starts = self.starts_of_parts(known, ((x, y), size), starts);
         let mut best_samples = copy(&state.planes, (x, y), size);
         let mut is_best = true;
@@ -1293,11 +1343,7 @@ impl<'a> Analysis<'a> {
                 Tree::Parts { partition: other, .. } => other.is_vert() == partition.is_vert(),
                 Tree::Block { .. } => false,
             };
-            let is_worth_it = match &allowed {
-                Some(allowed) => allowed.contains(&partition),
-                None => is_half || best.as_ref().is_some_and(|best| helps(&best.1)),
-            };
-            if !is_worth_it {
+            if !is_half && !helps(&best.1) {
                 continue;
             }
             let Some(divided) = parts(size, partition) else { continue };
@@ -1309,18 +1355,17 @@ impl<'a> Analysis<'a> {
                 let (more, tree) = self.tree(state, known, at, part, &starts);
                 cost += more;
                 trees.push(tree);
-                if best.as_ref().is_some_and(|best| cost >= best.0) {
+                if cost >= best.0 {
                     break;
                 }
             }
-            if best.as_ref().is_none_or(|best| cost < best.0) {
-                best = Some((cost, Tree::Parts { size, partition, parts: trees }));
+            if cost < best.0 {
+                best = (cost, Tree::Parts { size, partition, parts: trees });
                 best_bits = bits;
                 best_samples = copy(&state.planes, (x, y), size);
                 is_best = true;
             }
         }
-        let best = best.expect("there is a way");
         if !is_best {
             paste(&mut state.planes, (x, y), size, &best_samples);
             state.forget(count, (x, y), size);
@@ -1418,7 +1463,7 @@ impl<'a> Analysis<'a> {
             let levels = tried[plane].take().unwrap_or_else(|| {
                 let residual = residual(&self.source[plane], &planes[plane], &site);
                 match plane {
-                    0 => self.quant.code_luma(tx, luma_mode, &residual, false).1,
+                    0 => self.quant.code_luma(tx, luma_mode, &residual, false, f32::INFINITY).1,
                     _ => self.quant.code(plane, tx, &residual).1,
                 }
             });
@@ -1490,9 +1535,10 @@ impl<'a> Analysis<'a> {
             let base = reference_bits.single(reference);
             consider(Vectors::single(reference, searches[reference].1), base, OPTIONS);
         }
-        if let Some(search) = inter.tip.as_ref().filter(|_| kinds[2]) {
+        if inter.has_tip && kinds[2] {
             let mv = *tips.entry((at, size)).or_insert_with(|| {
                 let near = find([TIP, -1]).into_iter().take(2).map(|found| coarse(found[0]));
+                let search = inter.tip.as_ref().expect("without a plan");
                 search.block(at, dims, &near.chain(search.starts(at)).collect::<Vec<_>>()).1
             });
             let wanted = Vectors { refs: [TIP, -1], mvs: [mv, [0; 2]], warp: None };
@@ -1608,9 +1654,9 @@ impl<'a> Analysis<'a> {
             let trial = finals.entry(((at, size), best.vectors)).or_insert_with(|| {
                 let samples = inter.prediction(0, self.bit_depth, (at, dims), &best.vectors);
                 let luma = residual_of(luma, at, &samples, dims.0);
-                let [quick, all] = [true, false].map(|is_quick| {
-                    self.quant.code_luma(tx_of(dims, false), None, &luma, is_quick)
-                });
+                let tx = tx_of(dims, false);
+                let [quick, all] = [true, false]
+                    .map(|is_quick| self.quant.code_luma(tx, None, &luma, is_quick, f32::INFINITY));
                 let [_, u, v] = best.trial.levels.each_ref();
                 let levels = Arc::new([all.1, u.clone(), v.clone()]);
                 Trial { cost: best.trial.cost + all.0 - quick.0, levels, ..best.trial.clone() }
@@ -1640,8 +1686,8 @@ impl<'a> Analysis<'a> {
                 .unwrap_or_else(|| inter.prediction(plane, self.bit_depth, (at, dims), vectors));
             residual_of(&self.source[plane], at, &samples, dims.0)
         };
-        let luma = residual(0, luma);
-        let (mut cost, levels) = self.quant.code_luma(tx_of(dims, false), None, &luma, is_quick);
+        let (luma, tx) = (residual(0, luma), tx_of(dims, false));
+        let (mut cost, levels) = self.quant.code_luma(tx, None, &luma, is_quick, f32::INFINITY);
         let mut levels = [levels, None, None];
         let is_whole = cost < limit;
         if is_whole {
@@ -1682,7 +1728,6 @@ impl<'a> Analysis<'a> {
         (x, y): (usize, usize),
         size: BlockSize,
         limit: [f32; 2],
-        has_plan: bool,
     ) -> (f32, Modes, Tried) {
         let quant = self.quant;
         let (w, h) = (size.width(), size.height());
@@ -1713,31 +1758,14 @@ impl<'a> Analysis<'a> {
         // Fine angles next to the best directions
         let directional = candidates.iter().map(|(_, mode)| *mode);
         let best: Vec<_> = directional.filter(|mode| mode::is_directional(mode.0)).collect();
-        if has_plan {
-            // The best angle is next to the best one of every second.
-            for &(mode, _) in best.iter().take(1) {
-                for delta in [-2, 2] {
-                    consider(&mut scratch[0], &mut candidates, (mode, delta));
-                }
-                let near = candidates
-                    .iter()
-                    .filter(|(_, (other, delta))| *other == mode && delta % 2 == 0);
-                let near = near.min_by(|a, b| by_cost(a, b)).map_or(0, |(_, (_, delta))| *delta);
-                for delta in [near - 1, near + 1] {
-                    consider(&mut scratch[0], &mut candidates, (mode, delta));
-                }
-            }
-        } else {
-            for (mode, delta) in
-                best.into_iter().take(2).flat_map(|(m, _)| (-3..=3).map(move |d| (m, d)))
-            {
-                consider(&mut scratch[0], &mut candidates, (mode, delta));
-            }
+        for (mode, delta) in
+            best.into_iter().take(2).flat_map(|(m, _)| (-3..=3).map(move |d| (m, d)))
+        {
+            consider(&mut scratch[0], &mut candidates, (mode, delta));
         }
         candidates.sort_by(by_cost);
         let tx = tx_size(&luma);
-        let (luma_cost, (y_mode, angle_delta), luma_levels) = candidates
-            [..INTRA_TRIALS[usize::from(has_plan)]]
+        let (luma_cost, (y_mode, angle_delta), luma_levels) = candidates[..INTRA_TRIALS]
             .iter()
             .map(|&(_, mode)| {
                 let (cost, levels) = self.with_mode(
@@ -1747,7 +1775,8 @@ impl<'a> Analysis<'a> {
                     mode,
                     smooth,
                     |source, plane, site| {
-                        quant.code_luma(tx, Some(mode), &residual(source, plane, site), false)
+                        let residual = residual(source, plane, site);
+                        quant.code_luma(tx, Some(mode), &residual, false, f32::INFINITY)
                     },
                 );
                 (cost + quant.lambda * mode_bits(&likely, mode), mode, levels)

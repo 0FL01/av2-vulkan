@@ -1,10 +1,11 @@
 //! Averages a picture with the same content in the pictures around it, without noise that these do
 //! not share. References without noise are smaller, and give better predictions.
 use crate::motion::{Mv, Reference, Search};
-use crate::{Error, Passes, plan};
+use crate::{Error, Original, Passes, plan};
 use av2_bitstream::UNSCALED;
 use av2_dsp::inter::{self, Bounds, Position, Precision};
 use av2_dsp::plane::Plane;
+use av2_gpu::PlanGoal;
 use rayon::prelude::*;
 
 const BLOCK: usize = 16;
@@ -36,41 +37,39 @@ const BAND: usize = 32;
 const MOST_BLOCKS: usize = 128 / BLOCK;
 
 /// Filters one of `pictures` with those up to `range` before and after it. `step` is the distance
-/// between levels. `device` searches.
+/// between levels. A device does about the same (see shaders/plan_denoise.comp).
 pub fn filter(
-    pictures: &[&[Plane; 3]],
+    pictures: &[&Original],
     index: usize,
     range: usize,
     bit_depth: u32,
     step: f32,
     device: Option<&Passes>,
 ) -> Result<[Plane; 3], Error> {
-    let source = pictures[index];
+    let source: &[Plane; 3] = pictures[index];
     let columns = source[0].width / BLOCK;
     let blocks = columns * (source[0].height / BLOCK);
     let around = index.saturating_sub(range)..(index + range + 1).min(pictures.len());
     let mut others: Vec<usize> = around.filter(|&other| other != index).collect();
     others.sort_by_key(|other| other.abs_diff(index));
+    let lambda = 0.3 * step;
+    if let Some(device) = device {
+        let others: Vec<&Original> = others.iter().map(|&other| pictures[other]).collect();
+        let (source, goal) = (pictures[index], PlanGoal::Denoise);
+        let found = plan::small_blocks(device, source, &others, (lambda, 1), bit_depth, goal)?;
+        return Ok(found.0.filtered.unwrap_or_else(|| source.planes.clone()));
+    }
+    let reference = |&other: &usize| Reference::of_few_blocks(&pictures[other][0], bit_depth);
+    let references: Vec<Reference> = others.par_iter().map(reference).collect();
+    let search = |reference| Search::new(reference, &source[0], lambda, 1);
+    let searches: Vec<Search> = references.iter().map(search).collect();
     let vector = |search: &Search, i: usize| {
         let at = (i % columns * BLOCK, i / columns * BLOCK);
         let starts: Vec<Mv> = [[0; 2]].into_iter().chain(search.starts(at)).collect();
         search.block(at, (BLOCK, BLOCK), &starts).1
     };
-    let reference = |&other: &usize| Reference::of_few_blocks(&pictures[other][0], bit_depth);
-    let references: Vec<Reference> = others.par_iter().map(reference).collect();
-    let pass = device.map(|passes| &passes.motion);
-    let references: Vec<&Reference> = references.iter().collect();
-    let searches = Search::of_all(&references, &source[0], 0.3 * step, 1, pass)?;
-    let vectors: Vec<Vec<Mv>> = match device {
-        Some(device) => {
-            let pictures: Vec<&Plane> = others.iter().map(|&other| &pictures[other][0]).collect();
-            plan::vectors(device, &source[0], &searches, &pictures, bit_depth)?
-        }
-        None => {
-            let blocks = |search| (0..blocks).into_par_iter().map(move |i| vector(search, i));
-            searches.iter().map(|search| blocks(search).collect()).collect()
-        }
-    };
+    let blocks = |search| (0..blocks).into_par_iter().map(move |i| vector(search, i));
+    let vectors: Vec<Vec<Mv>> = searches.iter().map(|search| blocks(search).collect()).collect();
 
     // What each picture has for this one
     let moved = |(&other, vectors): (&usize, &Vec<Mv>)| {
@@ -259,15 +258,23 @@ mod tests {
 
     #[test]
     fn other_scenes_do_not_matter() {
+        let context = av2_gpu::Context::new().expect("this test needs a Vulkan device");
+        let device = Passes::new(&context, 4).unwrap();
         // The first picture after a cut, the last one before it, and one alone between two scenes
         for (scenes, index) in [([0, 0, 1, 1, 1], 2), ([0, 0, 0, 1, 1], 2), ([0, 0, 1, 2, 2], 2)] {
             let pictures: Vec<_> = (0..).zip(scenes).map(|(i, scene)| picture(scene, i)).collect();
-            let all: Vec<&[Plane; 3]> = pictures.iter().collect();
+            let pictures: Vec<Original> = pictures.into_iter().map(Original::new).collect();
+            let all: Vec<&Original> = pictures.iter().collect();
+            let on_device = filter(&all, index, 4, 8, 20.0, Some(&device)).unwrap();
             let filtered = filter(&all, index, 4, 8, 20.0, None).unwrap();
-            for (filtered, source) in filtered.iter().zip(all[index]) {
-                let differences =
-                    filtered.data.iter().zip(&source.data).map(|(a, b)| a.abs_diff(*b));
-                assert!(differences.max() <= Some(4), "{scenes:?}");
+            let difference = |a: &Plane, b: &Plane| {
+                let rows = (0..a.height).flat_map(|y| a.row(y)[..a.width].iter().zip(b.row(y)));
+                rows.map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
+            };
+            for (i, source) in all[index].planes.iter().enumerate() {
+                assert!(difference(&filtered[i], source) <= 4, "{scenes:?}");
+                // The weights are not rounded in the same way.
+                assert!(difference(&on_device[i], &filtered[i]) <= 1, "{scenes:?}");
             }
         }
     }

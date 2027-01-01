@@ -1,15 +1,14 @@
 //! Motion vectors: the reference frame between its samples, and the search in it. All vectors
 //! are rows and columns in units of 1/8 sample.
+use crate::SUPERBLOCK;
 use crate::transform::satd;
-use crate::{Error, SUPERBLOCK, lock};
 use av2_bitstream::ref_frame::TIP;
 use av2_bitstream::{Motion, WarpParams};
 use av2_dsp::inter::SUBPEL_FILTERS;
 use av2_dsp::plane::Plane;
-use av2_gpu::{MeBlock, MotionPass, NOWHERE, RADIUS, SMALL_RADIUS, STEP, stored_len};
 use rayon::prelude::*;
 use std::cmp::Ordering;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 pub type Mv = [i32; 2];
 
@@ -113,7 +112,12 @@ const BORDER: usize = 80;
 /// Size of the blocks of the picture with a quarter of the width and height, and how far they
 /// are moved
 const COARSE_BLOCK: usize = SUPERBLOCK / 4;
-const COARSE_RADIUS: i32 = SMALL_RADIUS as i32;
+const COARSE_RADIUS: i32 = 16;
+
+/// The search radius in the whole picture, around the vector of the small one in samples, and around no
+/// movement in units of [`STEP`]. Vectors are less than this to the right and down.
+const RADIUS: u32 = 4;
+const STEP: u32 = 2;
 
 /// Samples with a border of copies
 struct Extended {
@@ -430,51 +434,22 @@ pub struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
-    /// `pass` searches on the device, with the same result.
-    pub fn new(
-        reference: &'a Reference,
-        source: &'a Plane,
-        lambda: f32,
-        step: i32,
-        pass: Option<&Mutex<MotionPass>>,
-    ) -> Result<Self, Error> {
-        let searches = Self::of_all(&[reference], source, lambda, step, pass)?;
-        Ok(searches.into_iter().next().expect("one for each reference"))
+    pub fn new(reference: &'a Reference, source: &'a Plane, lambda: f32, step: i32) -> Self {
+        let (columns, rows) = (source.width / SUPERBLOCK, source.height / SUPERBLOCK);
+        let near = |(i, far): (usize, Mv)| {
+            let at = (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
+            [([0; 2], STEP), (far, 1)].map(|around| near(reference, source, at, around))
+        };
+        let far = far(reference, source).into_par_iter().take(columns * rows);
+        let starts = far.enumerate().map(near).collect();
+        Self { starts, ..Self::after_plan(reference, source, lambda, step) }
     }
 
-    /// The same for several references, which takes a device less time.
-    pub fn of_all(
-        references: &[&'a Reference],
-        source: &'a Plane,
-        lambda: f32,
-        step: i32,
-        pass: Option<&Mutex<MotionPass>>,
-    ) -> Result<Vec<Self>, Error> {
+    /// The same without good vectors to begin with. A device has found those of blocks.
+    pub fn after_plan(reference: &'a Reference, source: &'a Plane, lambda: f32, step: i32) -> Self {
         let (columns, rows) = (source.width / SUPERBLOCK, source.height / SUPERBLOCK);
-        let count = columns * rows;
-        let starts = match pass {
-            Some(pass) => starts_on_device(pass, references, source)?,
-            None => {
-                let starts = |reference: &&Reference| {
-                    let near = |(i, far): (usize, Mv)| {
-                        let at = (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
-                        [([0; 2], STEP), (far, 1)].map(|around| near(reference, source, at, around))
-                    };
-                    let far = far(reference, source).into_par_iter().take(count);
-                    far.enumerate().map(near).collect()
-                };
-                references.iter().map(starts).collect()
-            }
-        };
-        let search = |(&reference, starts): (&&'a Reference, _)| Self {
-            reference,
-            source,
-            starts,
-            columns,
-            lambda,
-            step,
-        };
-        Ok(references.iter().zip(starts).map(search).collect())
+        let starts = vec![[[0; 2]; 2]; columns * rows];
+        Self { reference, source, starts, columns, lambda, step }
     }
 
     /// The vectors to begin with in a superblock
@@ -666,69 +641,6 @@ fn best_movement(radius: i32, distance: i32, error: impl Fn([i32; 2]) -> u32) ->
     rows.min_by_key(cost).unwrap_or_default()
 }
 
-/// [`near`] and [`far`] for all superblocks
-fn starts_on_device(
-    pass: &Mutex<MotionPass>,
-    references: &[&Reference],
-    source: &Plane,
-) -> Result<Vec<Vec<[Mv; 2]>>, Error> {
-    let small_stride = small_stride(source.width);
-    let small = small_source(source);
-    let mut planes = vec![&source.data[..], &small[..]];
-    // Where the planes of each reference begin
-    let mut starts = Vec::new();
-    let small_start = stored_len(source.data.len());
-    let mut end = small_start + stored_len(small.len());
-    for reference in references {
-        let of_reference = [&reference.whole.data[..], reference.small()];
-        starts.push(end);
-        end += of_reference.iter().map(|plane| stored_len(plane.len())).sum::<usize>();
-        planes.extend(of_reference);
-    }
-    let index = SMALL_BORDER * small_stride + SMALL_BORDER;
-    let in_frame = source.height / SUPERBLOCK * (source.width / SUPERBLOCK);
-    let count = references.len() * in_frame;
-    let mut blocks: Vec<MeBlock> = Vec::with_capacity(3 * count);
-    // Small pictures, then around no movement and around what small pictures have
-    for part in 0..3 {
-        let is_small = part == 0;
-        for (reference, start) in references.iter().zip(&starts) {
-            let samples = &reference.whole;
-            let (size, cur, reference, strides) = if is_small {
-                let start = start + stored_len(samples.data.len()) + index;
-                (COARSE_BLOCK, small_start, start, (source.width / 4, small_stride))
-            } else {
-                (SUPERBLOCK, 0, start + samples.index(0, 0), (source.stride, samples.stride))
-            };
-            // The rows of the source begin at words on the device.
-            assert!(strides.0.is_multiple_of(4));
-            for row in 0..source.height / SUPERBLOCK {
-                for column in 0..source.width / SUPERBLOCK {
-                    let i = blocks.len();
-                    blocks.push(MeBlock {
-                        cur_base: cur as u32,
-                        ref_base: reference as u32,
-                        bx: (column * size) as u32,
-                        by: (row * size) as u32,
-                        cur_stride: strides.0 as u32,
-                        ref_stride: strides.1 as u32,
-                        dst: 2 * i as u32,
-                        around: if part == 2 { 2 * (i - 2 * count) as u32 } else { NOWHERE },
-                    });
-                }
-            }
-        }
-    }
-    let mut results = vec![0; 2 * blocks.len()];
-    let shift = references.first().map_or(0, |reference| reference.shift());
-    // Nothing else happens while this is locked, so that no thread waits for itself.
-    lock(pass).run(&planes, shift, &blocks, &mut results)?;
-    let (near, far) = results.as_chunks::<2>().0[count..].split_at(count);
-    let start = |(near, far): (&[i32; 2], &[i32; 2])| [near, far].map(|mv| mv.map(|v| v * 8));
-    let near = near.chunks(in_frame.max(1)).zip(far.chunks(in_frame.max(1)));
-    Ok(near.map(|(near, far)| near.iter().zip(far).map(start).collect()).collect())
-}
-
 /// The averages of squares of 4x4 samples
 fn smaller(data: &[u16], stride: usize, (width, height): (usize, usize)) -> Vec<u16> {
     let mut small = Vec::with_capacity(width * height);
@@ -844,25 +756,8 @@ mod tests {
             }
         }
         let reference = Reference::new(&moved, 8);
-        let search = Search::new(&reference, &source, 1.0, 2, None).unwrap();
+        let search = Search::new(&reference, &source, 1.0, 2);
         let starts = search.starts((64, 64));
         assert_eq!(search.block((64, 64), (32, 32), &starts).1, [-24 * 8, 40 * 8]);
-    }
-
-    #[test]
-    fn the_device_finds_the_same_vectors() {
-        let context = av2_gpu::Context::new().expect("this test needs a Vulkan device");
-        let pass = Mutex::new(MotionPass::new(&context).unwrap());
-        let [source, mut flat] = [(); 2].map(|_| noise(192, 128));
-        flat.data.fill(90);
-        let references = [&source, &flat].map(|other| Reference::new(other, 8));
-        let expected = references.each_ref().map(|reference| {
-            let near = |(i, far): (usize, Mv)| {
-                let at = (i % 3 * 64, i / 3 * 64);
-                [([0; 2], STEP), (far, 1)].map(|around| near(reference, &source, at, around))
-            };
-            far(reference, &source).into_iter().enumerate().map(near).collect::<Vec<_>>()
-        });
-        assert_eq!(starts_on_device(&pass, &references.each_ref(), &source).unwrap(), expected);
     }
 }

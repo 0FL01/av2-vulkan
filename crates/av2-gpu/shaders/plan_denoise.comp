@@ -1,0 +1,157 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// Averages the source with what other pictures have for it along their motion, like
+// crates/av2-encoder/src/denoise.rs, which explains the numbers.
+#include "atomics.glsl"
+#include "plan.glsl"
+
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint STAGE = 0;
+
+// In this order: move the blocks of the other pictures, count differences, find the noise, and filter
+const uint MOVE = 0, COUNT = 1, FIND = 2, FILTER = 3;
+
+// The other pictures with their blocks moved, with as many samples in a word as the source
+layout(std430, binding = 13) buffer Moved { uint moved[]; };
+// For each picture and plane how often each difference occurs, and after these what the noise is
+layout(std430, binding = 14) buffer Counts { uint counts[]; };
+layout(std430, binding = 15) writeonly buffer Filtered { uint filtered[]; };
+
+const float SHARE = 1.5, TOLERANCE = 3.0, QUIET = 0.4, MOST_NOISE = 30.0, MOST_TIMES = 8.0;
+const int RADIUS = 2, SIDE = 2 * RADIUS + 1;
+const uint BINS = 4096;
+const uint UNIT = 1u << 2 * (BIT_DEPTH - 8); // a squared difference of 1 with 8 bits
+const ivec2 STEP = ivec2(3, 17);             // between the samples that are counted
+
+// The push constants have another meaning here.
+int plane_index() { return first; }
+
+// Where the samples of a plane without borders begin, for planes after each other
+uint start_of(int picture, int plane) {
+    uint luma = layouts[0].width * layouts[0].height;
+    return picture * (luma + luma / 2) + (plane == 0 ? 0 : luma + (plane - 1) * (luma / 4));
+}
+
+uint sample_of(uint word, uint at) {
+    uint bits = 32 / PER_WORD;
+    return bitfieldExtract(word, int(at % PER_WORD * bits), int(bits));
+}
+
+// The squared difference between the source and a picture. Samples outside are like the nearest ones.
+uint difference(int picture, ivec2 at) {
+    PlaneLayout source = layouts[plane_index()];
+    at = clamp(at, ivec2(0), ivec2(source.width, source.height) - 1);
+    uint a = source.offset + at.y * source.stride + at.x;
+    uint b = start_of(picture, plane_index()) + at.y * source.width + at.x;
+    int d = int(sample_of(samples[a / PER_WORD], a)) - int(sample_of(moved[b / PER_WORD], b));
+    return uint(d * d);
+}
+
+void move() {
+    int picture = int(gl_WorkGroupID.z), plane = plane_index();
+    PlaneLayout p = layouts[3 * (picture + 1) + plane];
+    ivec2 at = 4 * ivec2(gl_WorkGroupID.xy * 8 + uvec2(gl_LocalInvocationIndex % 8, gl_LocalInvocationIndex / 8));
+    if (at.x >= p.width || at.y >= p.height) return;
+    ivec2 luma = at << min(plane, 1);
+    uint superblock = luma.y / 64 * columns + luma.x / 64;
+    uint area = 1 + luma.y % 64 / 16 * 4 + luma.x % 64 / 16;
+    ivec2 mv = unpack_mv(found[found_at(superblock, area, picture)].mv);
+    predict_unit(p, at * 16 + (mv.yx * 2 >> min(plane, 1)), 0);
+    uint word = (start_of(picture, plane) + at.y * p.width + at.x) / PER_WORD;
+    for (int y = 0; y < 4; y++, word += p.width / PER_WORD) {
+        uvec4 v = uvec4(unit[y]);
+        if (BIT_DEPTH == 8) {
+            moved[word] = v.x | v.y << 8 | v.z << 16 | v.w << 24;
+        } else {
+            moved[word] = v.x | v.y << 16;
+            moved[word + 1] = v.z | v.w << 16;
+        }
+    }
+}
+
+ivec2 counted() {
+    PlaneLayout p = layouts[plane_index()];
+    return (ivec2(p.width, p.height) + STEP - 1) / STEP;
+}
+
+void count() {
+    ivec2 at = ivec2(gl_WorkGroupID.x * 64 + gl_LocalInvocationIndex, gl_WorkGroupID.y);
+    if (at.x >= counted().x) return;
+    int picture = int(gl_WorkGroupID.z);
+    uint sum = 0;
+    [[dont_unroll]] for (int i = 0; i < SIDE * SIDE; i++) {
+        sum += difference(picture, at * STEP + ivec2(i % SIDE, i / SIDE) - RADIUS);
+    }
+    uint bin = (picture * 3 + plane_index()) * BINS + min(sum / UNIT, BINS - 1);
+    atomicAdd(counts[bin], 1, gl_ScopeQueueFamily, gl_StorageSemanticsNone, gl_SemanticsRelaxed);
+}
+
+uint noise_at(int picture, int plane) { return reference_count * 3 * BINS + picture * 3 + plane; }
+
+void find() {
+    if (gl_LocalInvocationIndex != 0) return;
+    int picture = int(gl_WorkGroupID.x);
+    ivec2 size = counted();
+    uint rest = uint(float(size.x * size.y) * QUIET), bin = 0;
+    uint start = (picture * 3 + plane_index()) * BINS;
+    for (; bin < BINS - 1 && counts[start + bin] <= rest; bin++) rest -= counts[start + bin];
+    counts[noise_at(picture, plane_index())] = bin * UNIT;
+}
+
+// The mean of the squared differences from their sum
+float mean(uint sum) { return float(sum) / float(SIDE * SIDE); }
+float noise(int picture, int plane) { return mean(counts[noise_at(picture, plane)]); }
+
+const int TILE = 8, AROUND = TILE + 2 * RADIUS;
+shared uint differences[AROUND * AROUND];
+shared uint results[TILE * TILE];
+
+void filter_() {
+    PlaneLayout source = layouts[plane_index()];
+    int id = int(gl_LocalInvocationIndex);
+    ivec2 tile = ivec2(gl_WorkGroupID.xy) * TILE, own = ivec2(id % TILE, id / TILE);
+    // Blocks of another scene would look like noise.
+    float least = 1e30;
+    for (int i = 0; i < reference_count; i++) least = min(least, noise(i, 0));
+    float most = min(MOST_NOISE * UNIT, MOST_TIMES * max(least, float(UNIT)));
+    float own_noise = 1e30;
+    for (int i = 0; i < reference_count; i++) {
+        if (noise(i, 0) <= most) own_noise = min(own_noise, noise(i, plane_index()));
+    }
+    float scale = 1.0 / max(own_noise, 0.1);
+
+    ivec2 at = tile + own;
+    float sum = samples_at(source, at).x, weights_ = 1.0;
+    [[dont_unroll]] for (int picture = 0; picture < reference_count; picture++) {
+        if (noise(picture, 0) > most) continue;
+        [[dont_unroll]] for (int i = id; i < AROUND * AROUND; i += 64) {
+            differences[i] = difference(picture, tile + ivec2(i % AROUND, i / AROUND) - RADIUS);
+        }
+        barrier();
+        uint around = 0;
+        [[dont_unroll]] for (int i = 0; i < SIDE * SIDE; i++) {
+            around += differences[(own.y + i / SIDE) * AROUND + own.x + i % SIDE];
+        }
+        // Differences like those of noise do not matter.
+        float excess = max(mean(around) * scale - 1.0, 0.0);
+        float weight = SHARE * exp(-excess / TOLERANCE);
+        uint b = start_of(picture, plane_index()) + at.y * source.width + at.x;
+        sum += weight * float(sample_of(moved[b / PER_WORD], b));
+        weights_ += weight;
+        barrier();
+    }
+    results[id] = uint(sum / weights_ + 0.5);
+    barrier();
+    if (id % PER_WORD != 0) return;
+    uint word = 0;
+    [[unroll]] for (int i = 0; i < PER_WORD; i++) word |= results[id + i] << i * (32 / PER_WORD);
+    filtered[(start_of(0, plane_index()) + at.y * source.width + at.x) / PER_WORD] = word;
+}
+
+void main() {
+    if (STAGE == MOVE) move();
+    else if (STAGE == COUNT) count();
+    else if (STAGE == FIND) find();
+    else filter_();
+}

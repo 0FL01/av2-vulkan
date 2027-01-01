@@ -32,13 +32,21 @@ struct Warp {
 };
 
 // The source, then the references: bytes if samples have 8 bits, or else 16 bits for each
+#ifdef WRITES_SAMPLES
+layout(std430, binding = 0) buffer Samples { uint samples[]; };
+#else
 layout(std430, binding = 0) readonly buffer Samples { uint samples[]; };
+#endif
 // Three for each picture
 layout(std430, binding = 1) readonly buffer Layouts { PlaneLayout layouts[]; };
 // x, y, width and height in bytes, and the area that this one is a part of. Larger ones first.
 layout(std430, binding = 2) readonly buffer Areas { uvec2 areas[]; };
 // Two vectors for each superblock and reference
+#ifdef WRITES_STARTS
+layout(std430, binding = 3) buffer Starts { int starts[]; };
+#else
 layout(std430, binding = 3) readonly buffer Starts { int starts[]; };
+#endif
 layout(std430, binding = 4) readonly buffer Numbers {
     float steps[5 * 5 * 3 * 2]; // by log2 of width and height minus 2, plane, and DC or AC
     float weights[3];
@@ -69,6 +77,9 @@ layout(std430, binding = 9) buffer IntraCosts { vec2 intra_costs[]; };
 layout(std430, binding = 10) buffer Items { uint items[]; };
 // The number of workgroups for each list, and that of its items
 layout(std430, binding = 11) buffer Groups { uvec4 groups[]; };
+
+// For each 8x8 luma samples, the vectors of the interpolation to its two references
+layout(std430, binding = 12) readonly buffer TipVectors { ivec2 tip_vectors[]; };
 
 const uint LIST_COLUMNS = 64;
 

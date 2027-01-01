@@ -1,8 +1,9 @@
 //! Finds out how much the pictures of a group depend on each area of the others.
 use crate::motion::{Mv, Reference, Scratch, Search};
 use crate::transform::satd_of_samples;
-use crate::{Error, Passes, plan, schedule::Step};
+use crate::{Error, Original, Passes, plan, schedule::Step};
 use av2_dsp::plane::Plane;
+use av2_gpu::PlanGoal;
 use rayon::prelude::*;
 
 /// Size of the blocks that are looked at
@@ -26,11 +27,25 @@ struct Origin {
     from: Vec<(usize, Mv)>,
 }
 
+impl Origin {
+    fn new(intra: f32) -> Self {
+        Self { intra, known: 0.0, from: Vec::new() }
+    }
+
+    /// Takes a prediction from other pictures if it is better. `floor` of its `cost` is not coded.
+    fn consider(&mut self, cost: f32, floor: f32, from: impl FnOnce() -> Vec<(usize, Mv)>) {
+        let known = 1.0 - (cost - floor).max(0.0) / self.intra;
+        if known > self.known {
+            (self.known, self.from) = (known, from());
+        }
+    }
+}
+
 /// How much more the squared errors of each picture count than those of one that no other picture
 /// needs: the average of the logarithms to base 2 of all blocks. The first picture is the reference
-/// before the group. `device` searches.
+/// before the group. A device compares the blocks if there is one.
 pub fn weights(
-    pictures: &[&Plane],
+    pictures: &[&Original],
     steps: &[Step],
     bit_depth: u32,
     step: f32,
@@ -38,13 +53,16 @@ pub fn weights(
 ) -> Result<Vec<f32>, Error> {
     let lambda = 0.3 * step;
     let floor = AREA as f32 * step * FLOOR;
-    let (columns, rows) = (pictures[0].width / BLOCK, pictures[0].height / BLOCK);
+    let (columns, rows) = (pictures[0][0].width / BLOCK, pictures[0][0].height / BLOCK);
     let is_reference =
         |offset: usize| offset == 0 || steps.iter().any(|s| s.offset == offset && s.is_reference);
     let references: Vec<Option<Reference>> = pictures
         .iter()
         .enumerate()
-        .map(|(i, plane)| is_reference(i).then(|| Reference::of_few_blocks(plane, bit_depth)))
+        .map(|(i, picture)| {
+            (device.is_none() && is_reference(i))
+                .then(|| Reference::of_few_blocks(&picture[0], bit_depth))
+        })
         .collect();
     let origins = |(i, step): (usize, &Step)| {
         // The nearest pictures before and after this one that are coded earlier
@@ -53,37 +71,47 @@ pub fn weights(
         let future = coded().filter(|&offset| offset > step.offset).min();
         let near: Vec<usize> = past.into_iter().chain(future).collect();
         let source = pictures[step.offset];
+        if let Some(device) = device {
+            let others: Vec<&Original> = near.iter().map(|&i| pictures[i]).collect();
+            let goal = PlanGoal::Origins;
+            let (output, blocks) =
+                plan::small_blocks(device, source, &others, (lambda, 2), bit_depth, goal)?;
+            let count = near.len();
+            let origin = |&block: &usize| {
+                let [intra, a, b, both, ..] = output.costs[block];
+                let found = &output.found[block * count..][..count];
+                let from = |k: usize| (near[k], found[k].mv());
+                let mut best = Origin::new(intra + 1.0);
+                best.consider(a, floor, || vec![from(0)]);
+                if count > 1 {
+                    best.consider(b, floor, || vec![from(1)]);
+                    best.consider(both, floor, || vec![from(0), from(1)]);
+                }
+                best
+            };
+            return Ok(blocks.iter().map(origin).collect());
+        }
+        let source = &source[0];
         let references = near.iter().filter_map(|&i| references[i].as_ref());
-        let references: Vec<&Reference> = references.collect();
-        let pass = device.map(|passes| &passes.motion);
-        let searches = Search::of_all(&references, source, lambda, 2, pass)?;
-        let vectors = match device {
-            Some(device) => {
-                let pictures: Vec<&Plane> = near.iter().map(|&i| pictures[i]).collect();
-                Some(plan::vectors(device, source, &searches, &pictures, bit_depth)?)
-            }
-            None => None,
-        };
+        let search = |reference| Search::new(reference, source, lambda, 2);
+        let searches: Vec<Search> = references.map(search).collect();
         let block = |i: usize| {
             let at = (i % columns * BLOCK, i / columns * BLOCK);
-            let vector = |(k, search): (usize, &Search)| match &vectors {
-                Some(vectors) => vectors[k][i],
-                None => {
-                    let starts: Vec<Mv> = [[0; 2]].into_iter().chain(search.starts(at)).collect();
-                    search.block(at, (BLOCK, BLOCK), &starts).1
-                }
+            let vector = |search: &Search| {
+                let starts: Vec<Mv> = [[0; 2]].into_iter().chain(search.starts(at)).collect();
+                search.block(at, (BLOCK, BLOCK), &starts).1
             };
             let found: Vec<(usize, &Search, Mv)> = near
                 .iter()
-                .zip(searches.iter().enumerate())
-                .map(|(&picture, search)| (picture, search.1, vector(search)))
+                .zip(&searches)
+                .map(|(&picture, search)| (picture, search, vector(search)))
                 .collect();
             origin(source, &found, at, floor)
         };
         Ok((0..rows * columns).into_par_iter().map(block).collect())
     };
     let origins: Vec<Vec<Origin>> =
-        steps.par_iter().enumerate().map(origins).collect::<Result<_, Error>>()?;
+        steps.iter().enumerate().map(origins).collect::<Result<_, Error>>()?;
 
     // What the blocks save for others
     let mut saved = vec![vec![0.0f32; rows * columns]; pictures.len()];
@@ -121,7 +149,7 @@ pub fn weights(
         Some(step) => origins[step][i].intra,
         None => {
             let at = (i % columns * BLOCK, i / columns * BLOCK);
-            intra_cost(pictures[picture], at) + 1.0
+            intra_cost(&pictures[picture][0], at) + 1.0
         }
     };
     let weights = saved.iter().enumerate().map(|(picture, saved)| {
@@ -162,22 +190,13 @@ fn origin(
     at: (usize, usize),
     floor: f32,
 ) -> Origin {
-    let intra = intra_cost(source, at) + 1.0;
-    let mut best = Origin { intra, known: 0.0, from: Vec::new() };
-    let mut least = intra;
-    let mut consider = |cost: f32, from: &[(usize, Mv)]| {
-        let cost = (cost - floor).max(0.0);
-        if cost < least {
-            least = cost;
-            best.from = from.to_vec();
-        }
-    };
+    let mut best = Origin::new(intra_cost(source, at) + 1.0);
     let mut found = Vec::new();
     let mut scratches = vec![Scratch::default(); vectors.len()];
     for (&(picture, search, mv), scratch) in vectors.iter().zip(&mut scratches) {
         let (samples, stride) = search.reference.block(at, mv, (BLOCK, BLOCK), scratch);
         let cost = difference_to(source, at, (samples, stride));
-        consider(cost, &[(picture, mv)]);
+        best.consider(cost, floor, || vec![(picture, mv)]);
         found.push((picture, mv, samples, stride));
     }
     if let [(a, a_mv, first, a_stride), (b, b_mv, second, b_stride)] = found[..] {
@@ -186,8 +205,8 @@ fn origin(
             let rows = first[row * a_stride..][..BLOCK].iter().zip(&second[row * b_stride..]);
             out.iter_mut().zip(rows).for_each(|(out, (a, b))| *out = (a + b).div_ceil(2));
         }
-        consider(difference_to(source, at, (&average, BLOCK)), &[(a, a_mv), (b, b_mv)]);
+        let cost = difference_to(source, at, (&average, BLOCK));
+        best.consider(cost, floor, || vec![(a, a_mv), (b, b_mv)]);
     }
-    best.known = (1.0 - least / intra).max(0.0);
     best
 }

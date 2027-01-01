@@ -8,11 +8,10 @@
 
 use crate::stages::stage;
 use crate::{
-    Coded, Encoded, Error, Passes, Past, Place, Result, SLOTS, Settings, Task, denoise, importance,
-    recon,
+    Coded, Encoded, Error, Original, Passes, Past, Place, Result, SLOTS, Settings, Task, denoise,
+    importance, recon,
 };
 use av2_bitstream::FrameHeader;
-use av2_dsp::plane::Plane;
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -95,12 +94,10 @@ fn boost(weights: &[f32], picture: usize) -> Option<i32> {
     weights.get(picture).map(|weight| (weight * WEIGHT_BOOST).round() as i32)
 }
 
-type Planes = [Plane; 3];
-
 /// Pictures that are prepared together. Values are `None` if this failed.
 struct Group {
     /// The picture before the group, and those of the group
-    pictures: Vec<Arc<Planes>>,
+    pictures: Vec<Arc<Original>>,
     /// Whether the picture before the group is a key frame that belongs to it
     is_key: bool,
     /// The order hint of the picture before the group
@@ -110,7 +107,7 @@ struct Group {
     /// How much other pictures depend on each. Empty if this is not known
     weights: OnceLock<Option<Vec<f32>>>,
     /// The pictures as they are coded, some of them without noise
-    sources: Vec<OnceLock<Option<Arc<Planes>>>>,
+    sources: Vec<OnceLock<Option<Arc<Original>>>>,
 }
 
 impl Group {
@@ -129,10 +126,9 @@ impl Group {
         let header = FrameHeader::simple_key_frame(sequence, q_index)?;
         let step = recon::Quantizers::new(&header, q_index, recon::LAMBDA).step();
         let bit_depth = sequence.bit_depth.into();
-        let pictures: Vec<&Planes> = self.pictures.iter().map(|picture| &**picture).collect();
-        let luma: Vec<&Plane> = pictures.iter().map(|planes| &planes[0]).collect();
+        let pictures: Vec<&Original> = self.pictures.iter().map(|picture| &**picture).collect();
         let weights = stage("0 importance", || {
-            importance::weights(&luma, &self.steps.concat(), bit_depth, step, device)
+            importance::weights(&pictures, &self.steps.concat(), bit_depth, step, device)
         })?;
         let _ = self.weights.set(Some(weights));
         let filtered = self.steps.iter().flatten().filter(|step| step.level < FILTERED_LEVELS);
@@ -142,7 +138,7 @@ impl Group {
             let clean = stage("0 denoise", || {
                 denoise::filter(&pictures, offset, range, bit_depth, step, device)
             })?;
-            let _ = self.sources[offset].set(Some(Arc::new(clean)));
+            let _ = self.sources[offset].set(Some(Arc::new(Original::new(clean))));
         }
         Ok(())
     }
@@ -183,7 +179,11 @@ struct Job {
     group: Arc<Group>,
     step: Step,
     place: Place,
-    /// How many frames of the stream have to be done before
+    /// How many frames of the stream have to be done before. None for a key frame, whose place in
+    /// the stream does not matter
+    needed: usize,
+    /// How many of them can be done. It starts from the state after these: no frame refers to those
+    /// from `needed` to here.
     known: usize,
     is_started: bool,
     coded: Option<Box<Coded>>,
@@ -252,7 +252,7 @@ impl Schedule {
 
     /// Adds a group of pictures after the one that comes before it, which is a key frame that
     /// belongs to the group or the last picture of the group before.
-    pub fn add(&mut self, settings: &Settings, pictures: Vec<Arc<Planes>>, is_key: bool) {
+    pub fn add(&mut self, settings: &Settings, pictures: Vec<Arc<Original>>, is_key: bool) {
         let count = pictures.len() - 1;
         let first = if is_key { 0 } else { self.last_hint };
         let group = Arc::new(Group {
@@ -275,7 +275,7 @@ impl Schedule {
         });
         if is_key {
             self.end_group();
-            self.push(&group, &Step { offset: 0, level: 0, is_reference: true }, self.end());
+            self.push(&group, &Step { offset: 0, level: 0, is_reference: true }, 0);
             self.last = self.end();
         }
         if let Some([last]) = group.steps.first().map(|steps| &steps[..]) {
@@ -326,7 +326,11 @@ impl Schedule {
             }
         }
         let (group, step) = (group.clone(), step.clone());
-        self.jobs.push_back(Job { group, step, place, known, is_started: false, coded: None });
+        let is_reference =
+            |index: usize| index < self.done || self.jobs[index - self.done].step.is_reference;
+        let needed = (1..=known).rev().find(|&needed| is_reference(needed - 1)).unwrap_or(0);
+        let job = Job { group, step, place, needed, known, is_started: false, coded: None };
+        self.jobs.push_back(job);
     }
 
     /// Codes frames until at most `limit` of them are left. Returns those that are done.
@@ -365,14 +369,14 @@ impl Schedule {
     /// because most others wait for them.
     fn start_jobs(&mut self) {
         while self.running < max_running() {
-            let is_ready = |(_, job): &(usize, &Job)| !job.is_started && job.known <= self.done;
+            let is_ready = |(_, job): &(usize, &Job)| !job.is_started && job.needed <= self.done;
             let ready = self.jobs.iter().enumerate().filter(is_ready);
             let Some((index, _)) = ready.min_by_key(|(i, job)| (job.step.level, *i)) else {
                 return;
             };
             let job = &mut self.jobs[index];
-            let past =
-                if job.known == self.done { &self.past } else { &self.snapshots[&job.known] };
+            let is_latest = job.step.offset == 0 || self.done <= job.known;
+            let past = if is_latest { &self.past } else { &self.snapshots[&job.known] };
             let (group, step, place) = (job.group.clone(), job.step.clone(), job.place);
             let (index, past) = (self.done + index, past.clone());
             job.is_started = true;

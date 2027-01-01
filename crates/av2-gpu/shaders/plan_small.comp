@@ -1,0 +1,28 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// Makes a picture with a quarter of the width and height from luma with its border, for
+// plan_search.comp. An invocation makes four samples next to each other, which are bytes.
+#include "atomics.glsl"
+#define WRITES_SAMPLES
+#include "plan.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+void main() {
+    // The push constants have another meaning here.
+    PlaneLayout source = layouts[3 * first], small = layouts[list_size + first];
+    ivec2 own = ivec2(gl_GlobalInvocationID.xy) * ivec2(4, 1);
+    if (own.x >= small.stride || own.y >= small.height + 2 * BORDER / 4) return;
+    uint word = 0;
+    [[dont_unroll]] for (int i = 0; i < 4; i++) {
+        float sum = 0.0;
+        [[unroll]] for (int y = 0; y < 4; y++) {
+            ivec2 at = 4 * (own + ivec2(i, 0)) + ivec2(0, y) - BORDER;
+            sum += dot(samples_at(source, at), vec4(1));
+        }
+        word |= uint(sum) >> (4 + BIT_DEPTH - 8) << (8 * i);
+    }
+    // Its offset is that of the border, in bytes.
+    samples[(small.offset + own.y * small.stride + own.x) / 4] = word;
+}

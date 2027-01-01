@@ -97,21 +97,10 @@ fn trials_match_single_filters() {
     let context = Context::new().expect("this test needs a Vulkan device");
     let mut pass = FilterPass::new(&context).unwrap();
     let mut trials = FilterTrials::new(&context).unwrap();
-    let errors = |planes: &[Plane], source: &[Plane]| -> [u64; 3] {
-        let of_plane = |i: usize| {
-            let Some((a, b)) = planes.get(i).zip(source.get(i)) else { return 0 };
-            let rows = a.data.chunks(a.stride).zip(b.data.chunks(b.stride)).take(a.height);
-            let row = |(a, b): (&[u16], &[u16])| {
-                a.iter().zip(b).map(|(a, b)| u64::from(a.abs_diff(*b)).pow(2)).sum::<u64>()
-            };
-            rows.map(|(a_row, b_row)| row((&a_row[..a.width], b_row))).sum()
-        };
-        std::array::from_fn(of_plane)
-    };
     let (mut count, mut strength_count) = (0, 0);
     for frame in streams().iter().flat_map(frames) {
         let TestFrame { name, coded, stages, .. } = frame;
-        if coded.sequence.bit_depth > 10 || coded.header.cdef.is_none() {
+        if coded.sequence.bit_depth > 10 || coded.header.cdef.is_none() || stages[0].1.len() < 3 {
             continue;
         }
         let (input, source) = (&stages[0].1, &stages[1].1);
@@ -122,27 +111,16 @@ fn trials_match_single_filters() {
             pass.run(&frame, &mut planes, last).unwrap();
             planes
         };
-        let with_delta = |delta: i32| {
-            let mut header = FrameHeader::clone(&coded.header);
-            (header.deblock, header.deblock_delta_q, header.cdef) = ([true; 4], [delta; 4], None);
-            header
-        };
+        // Other strengths than those of the stream
+        let mut deblocking = FrameHeader::clone(&coded.header);
+        (deblocking.deblock, deblocking.deblock_delta_q) = ([true; 4], [3; 4]);
+        deblocking.cdef = None;
         trials.start(&coded, input, source).unwrap();
-        let headers = [0, 3, -3].map(with_delta);
-        let found = trials.errors(&coded, None, &headers, Stage::Deblocking).unwrap();
-        let expected =
-            headers.each_ref().map(|h| errors(&run(input, h, Stage::Deblocking), source));
-        assert_eq!(found, expected, "{name}: deblocking");
-
-        let deblocked = run(input, &headers[1], Stage::Deblocking);
+        let deblocked = run(input, &deblocking, Stage::Deblocking);
         let mut cdef = FrameHeader::clone(&coded.header);
         cdef.deblock = [false; 4];
         let mut stronger = cdef.clone();
         stronger.cdef.iter_mut().flat_map(|c| &mut c.strengths).for_each(|s| s.y_pri ^= 5);
-        let headers = [cdef, stronger];
-        let expected = headers.each_ref().map(|h| run(&deblocked, h, Stage::Cdef));
-        let found = trials.errors(&coded, Some(&with_delta(3)), &headers, Stage::Cdef).unwrap();
-        assert_eq!(found, expected.each_ref().map(|p| errors(p, source)), "{name}: CDEF");
 
         // Trials of many strengths only look at some blocks, and not at those without a residual.
         let strengths = [[0, 0, 0, 0], [1, 0, 3, 0], [15, 1, 0, 2], [0, 4, 8, 4], [6, 2, 2, 0]]
@@ -151,12 +129,11 @@ fn trials_match_single_filters() {
             let grid = &coded.parsed.cdef_idx;
             (0..grid.rows).all(|row| (0..grid.cols).all(|col| grid.at(row, col) >= 0))
         };
-        if is_everywhere && input.len() == 3 {
-            let damping = headers[0].cdef.as_ref().unwrap().damping;
-            let first = with_delta(3);
-            let found = trials.cdef_errors(&coded, Some(&first), damping, &strengths).unwrap();
+        let damping = cdef.cdef.as_ref().unwrap().damping;
+        let found = trials.cdef_errors(&coded, Some(&deblocking), damping, &strengths).unwrap();
+        if is_everywhere {
             let expected = strengths.map(|strength| {
-                let mut header = headers[0].clone();
+                let mut header = cdef.clone();
                 header.cdef.iter_mut().flat_map(|c| &mut c.strengths).for_each(|s| *s = strength);
                 let filtered = run(&deblocked, &header, Stage::Cdef);
                 some_errors(&filtered, source)
@@ -171,8 +148,8 @@ fn trials_match_single_filters() {
             strength_count += 1;
         }
         let mut planes = input.to_vec();
-        trials.finish(&coded, &headers[1], &mut planes, Stage::Cdef).unwrap();
-        let wrong = differences(&planes, &expected[1]);
+        trials.finish(&coded, &stronger, &mut planes, Stage::Cdef).unwrap();
+        let wrong = differences(&planes, &run(&deblocked, &stronger, Stage::Cdef));
         assert!(wrong.is_empty(), "{name}: {}", wrong.join(", "));
         count += 1;
     }

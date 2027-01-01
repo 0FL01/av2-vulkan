@@ -122,10 +122,9 @@ void main() {
                 if (i == 0 && most >= 0.0) wanted = 1;
                 else intra_costs[at * MODES + i] = vec2(1e30);
             } else if (STEP == INTRA) {
-                // The first round of a key frame only finds about what is decoded.
                 bool is_listed = (INTRA_LIST >> i & 1) == 1;
-                if (reference_count == 0 ? intra_layout > 0 || is_listed
-                                         : i > 0 && is_listed && intra_costs[at * MODES].x <= most) {
+                if (reference_count == 0
+                    || i > 0 && is_listed && intra_costs[at * MODES].x <= most) {
                     wanted |= 1u << i;
                 } else if (reference_count == 0) {
                     intra_costs[at * MODES + i] = vec2(1e30);

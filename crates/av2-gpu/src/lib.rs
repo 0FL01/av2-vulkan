@@ -14,7 +14,7 @@ mod forward;
 mod frame;
 mod grain;
 mod inter;
-mod me;
+mod modes;
 mod plan;
 mod predict;
 mod program;
@@ -22,7 +22,6 @@ pub mod stages;
 mod team;
 mod trace;
 mod transform;
-mod trial;
 
 pub use block_cache::BlockCache;
 pub use context::{Buffer, Context, Error, MemoryUse, Results};
@@ -32,15 +31,12 @@ pub use filters::{FilterPass, FilterTimes, FilterTrials, tried_block};
 pub use forward::{ForwardBlock, ForwardPass, LOG2_SIZES, coded, dct_shifts};
 pub use frame::{DecodedFrame, FramePass, FrameTimes, Picture};
 pub use grain::GrainPass;
-pub use me::{MeBlock, MotionPass, NOWHERE, RADIUS, SMALL_RADIUS, STEP, stored_len};
+pub use modes::{ModeBlock, ModeChoice, ModeInput, ModePass, NEAR_MOTION, NO_MOTION};
 pub use plan::{
-    Found, INTRA_MODES, KINDS, PLAN_PARTS, Pair, PlanArea, PlanInput, PlanNumbers, PlanOutput,
-    PlanPass, UNKNOWN,
+    Found, INTRA_MODES, KINDS, PLAN_PARTS, Pair, PlanArea, PlanGoal, PlanInput, PlanNumbers,
+    PlanOutput, PlanPass, PlanPicture, PlanTip, UNKNOWN,
 };
 pub use transform::{RunTimes, TransformBatch, TransformPass};
-pub use trial::{
-    NO_PLACE, TrialBlock, TrialInput, TrialNode, TrialOutput, TrialPass, TrialStep, TrialWay,
-};
 
 use av2_dsp::plane::Plane;
 
