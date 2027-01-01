@@ -847,7 +847,11 @@ def prompt_input(prompt: str, default: str = "") -> str:
         value = input(full_prompt).strip()
         return value if value else default
     except EOFError:
-        return default
+        if default:
+            return default
+        # Ввод закончился, и ответа на вопрос уже не будет
+        print()
+        sys.exit(0)
 
 
 def prompt_yes_no(prompt: str, default: bool = True) -> bool:
