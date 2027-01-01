@@ -1,6 +1,6 @@
 //! Finds out how much the pictures of a group depend on each area of the others.
 use crate::motion::{Mv, Reference, Scratch, Search};
-use crate::transform::{satd, satd_of_samples};
+use crate::transform::satd_of_samples;
 use crate::{Error, Passes, plan, schedule::Step};
 use av2_dsp::plane::Plane;
 use rayon::prelude::*;
@@ -131,16 +131,7 @@ pub fn weights(
     Ok(weights.collect())
 }
 
-fn difference(source: &Plane, (x, y): (usize, usize), f: impl Fn(usize, usize) -> f32) -> f32 {
-    let mut residual = Vec::with_capacity(AREA);
-    for row in 0..BLOCK {
-        let line = &source.row(y + row)[x..][..BLOCK];
-        residual.extend(line.iter().enumerate().map(|(col, &v)| f32::from(v) - f(row, col)));
-    }
-    satd(&residual, BLOCK)
-}
-
-/// The same for a prediction with its stride
+/// The sum of transformed differences to a prediction with its stride
 fn difference_to(source: &Plane, (x, y): (usize, usize), samples: (&[u16], usize)) -> f32 {
     let source = (&source.data[y * source.stride + x..], source.stride);
     satd_of_samples(source, samples, (BLOCK, BLOCK))
@@ -148,19 +139,18 @@ fn difference_to(source: &Plane, (x, y): (usize, usize), samples: (&[u16], usize
 
 /// The least sum of transformed differences to simple intra predictions
 fn intra_cost(source: &Plane, at @ (x, y): (usize, usize)) -> f32 {
-    let value = |x: usize, y: usize| f32::from(source.row(y)[x]);
-    let above: Option<[f32; BLOCK]> = (y > 0).then(|| std::array::from_fn(|i| value(x + i, y - 1)));
-    let left: Option<[f32; BLOCK]> = (x > 0).then(|| std::array::from_fn(|i| value(x - 1, y + i)));
-    let edges = above.iter().chain(&left).flatten();
-    let count = edges.clone().count();
-    let dc = if count > 0 { edges.sum::<f32>() / count as f32 } else { 128.0 };
-    let mut best = difference(source, at, |_, _| dc);
-    if above.is_some() {
-        let above = &source.row(y - 1)[x..][..BLOCK];
+    let above = (y > 0).then(|| &source.row(y - 1)[x..][..BLOCK]);
+    let left: Option<[u16; BLOCK]> =
+        (x > 0).then(|| std::array::from_fn(|i| source.row(y + i)[x - 1]));
+    let edges = above.into_iter().flatten().chain(left.iter().flatten());
+    let (count, sum) = edges.fold((0, 0), |(count, sum), &v| (count + 1, sum + u32::from(v)));
+    let dc = (sum + count / 2).checked_div(count).unwrap_or(128);
+    let mut best = difference_to(source, at, (&[dc as u16; BLOCK], 0));
+    if let Some(above) = above {
         best = best.min(difference_to(source, at, (above, 0)));
     }
     if let Some(left) = left {
-        let left: [u16; AREA] = std::array::from_fn(|i| left[i / BLOCK] as u16);
+        let left: [u16; AREA] = std::array::from_fn(|i| left[i / BLOCK]);
         best = best.min(difference_to(source, at, (&left, BLOCK)));
     }
     best
@@ -191,11 +181,12 @@ fn origin(
         found.push((picture, mv, samples, stride));
     }
     if let [(a, a_mv, first, a_stride), (b, b_mv, second, b_stride)] = found[..] {
-        let average = |row: usize, col: usize| {
-            let [a, b] = [first[row * a_stride + col], second[row * b_stride + col]];
-            (f32::from(a) + f32::from(b)) / 2.0
-        };
-        consider(difference(source, at, average), &[(a, a_mv), (b, b_mv)]);
+        let mut average = [0u16; AREA];
+        for (row, out) in average.chunks_exact_mut(BLOCK).enumerate() {
+            let rows = first[row * a_stride..][..BLOCK].iter().zip(&second[row * b_stride..]);
+            out.iter_mut().zip(rows).for_each(|(out, (a, b))| *out = (a + b).div_ceil(2));
+        }
+        consider(difference_to(source, at, (&average, BLOCK)), &[(a, a_mv), (b, b_mv)]);
     }
     best.known = (1.0 - least / intra).max(0.0);
     best

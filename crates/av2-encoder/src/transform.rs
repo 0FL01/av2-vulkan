@@ -109,8 +109,12 @@ impl Residual {
         let mut input = vec![0.0; w * h];
         let scale = 1.0 / ((step_x * step_y) as f32).sqrt();
         for (y, row) in residual.chunks_exact(full_w).enumerate() {
-            for (x, value) in row.iter().enumerate() {
-                input[y / step_y * w + x / step_x] += value * scale;
+            let out = input[y / step_y * w..][..w].iter_mut();
+            if step_x == 2 {
+                let pairs = out.zip(row.as_chunks().0);
+                pairs.for_each(|(out, [a, b])| *out = *out + a * scale + b * scale);
+            } else {
+                out.zip(row).for_each(|(out, value)| *out += value * scale);
             }
         }
         let lost = (energy(residual) - energy(&input)).max(0.0);

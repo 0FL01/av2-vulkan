@@ -24,7 +24,10 @@ const float WORST = 2.0;
 const float LEAST_BITS = 20.0;
 // Kinds that cost this much more than the best one with luma alone get no costs. The encoder would
 // not try them.
-const float KIND_MOST = 1.2;
+const float KIND_MOST = 1.1;
+
+// The same before the costs are known, with sums of transformed differences
+const float SUM_MOST = 1.05;
 
 // Whether the reference is much worse than another one in the area around this one
 bool is_worse(uint superblock, uint index, uint reference, out int mv) {
@@ -80,11 +83,17 @@ void main() {
         }
     } else if (STEP == COSTS) {
         int best[2] = best_references(superblock, index);
-        bool has_kind[FIRST_KINDS] = {
-            best[0] >= 0, best[1] >= 0,
-            has_tip == 1 && found[found_at(superblock, index, reference_count - 1)].cost < UNKNOWN};
+        int kinds[FIRST_KINDS] = {best[0], best[1], has_tip == 1 ? reference_count - 1 : -1};
+        float sums[FIRST_KINDS], least = UNKNOWN;
+        for (uint i = 0; i < FIRST_KINDS; i++) {
+            sums[i] = UNKNOWN;
+            if (kinds[i] < 0) continue;
+            sums[i] = found[found_at(superblock, index, kinds[i])].cost
+                + lambda_root * (i == 2 ? tip_bits : single_bits[kinds[i]]);
+            least = min(least, sums[i]);
+        }
         for (uint i = 0; i < KINDS; i++) {
-            if (i < FIRST_KINDS && has_kind[i]) wanted |= 1u << i;
+            if (i < FIRST_KINDS && sums[i] < UNKNOWN && sums[i] <= SUM_MOST * least) wanted |= 1u << i;
             else costs[at * KINDS + i] = 1e30;
         }
     } else if (STEP == MORE_COSTS) {

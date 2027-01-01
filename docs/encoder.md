@@ -32,6 +32,14 @@ still run on the CPU.
    up to 8 pictures around or after them, along their motion. At high quality this saves about
    10% of the data. A frame that no other needs is replaced by
    the interpolation of its neighbors (a TIP frame of about 5 bytes) if that costs less.
+   Only pictures of the same scene are averaged: their noise differs little, while those
+   beyond a cut seem to have a hundred times as much.
+   `scene.rs` compares very small versions of the pictures to find cuts, and makes the
+   first picture of a scene a key frame, which ends the group before it. As the last picture
+   of a group it would get a coarse quantizer, because nothing tells yet that the scene needs it.
+   In two minutes of a cartoon with a cut every 60 pictures this saves about 6% of the data at the
+   same PSNR. It costs a quarter of the speed there,
+   because the trials of a key frame take as long as about ten other frames.
 1. `motion.rs` interpolates each reference between its samples, and finds two
    vectors for each superblock: the best of a dense search within 8 samples, and that of a
    wider search in pictures with a quarter of the width and height. With `AV2_ENC_GPU=1` the
@@ -50,7 +58,7 @@ still run on the CPU.
    the left, above, and above to the right, and starts as soon as these are done. With
    source samples instead, which would need no order, key frames took about 25% more data.
    With a GPU, `plan.rs` first lets it look at all blocks that a frame can have at once
-   (`PlanPass` in `crates/av2-gpu`): each of the 434 areas that a superblock can be divided into
+   (`PlanPass` in `crates/av2-gpu`): each of the areas that a superblock can be divided into
    gets the best vector in each reference and in the interpolation, the best pair of vectors, warps
    in the two best references, and an estimate of what each of these costs, from the number and size
    of the coefficients. It also estimates the intra modes from the samples around each area: all 13 in key frames, and
@@ -75,8 +83,8 @@ still run on the CPU.
    Key frames depend on decoded neighbors more than inter frames do, so the GPU also decodes them
    (`TrialPass`, planned by `trial.rs`). In each step it takes the blocks that have all their
    neighbors, compares all 61 luma modes and 10 ways to predict chroma for each, and
-   decodes the block with the best. Squares of 16, 32 and 64 samples can be divided in up to 4, 8
-   and 8 ways at the same time, each in memory of its own, and the best one is copied to the
+   decodes the block with the best. Squares of 16, 32 and 64 samples can be divided in up to 2, 3
+   and 3 ways at the same time, each in memory of its own, and the best one is copied to the
    picture. A first round with one way for each superblock gives an approximate decoded picture.
    `PlanPass` then estimates the modes again next to these samples, which decides what ways the
    second round tries. The CPU gets the best four modes and three ways and compares only these, with the
@@ -193,7 +201,7 @@ time 4.7 instead of 3.3 pictures per second, for 0.5 to 0.8% more data:
   that they cannot have a level get no transform. Neither changes the result.
 - Warps add up the products of gradients for each unit of 4x4 samples, and multiply these with the
   position of the unit.
-- `cdef_trials.comp` tries all strengths of CDEF at once, in one of four 8x8 blocks, and only adds up
+- `cdef_trials.comp` tries all strengths of CDEF at once, in some of the 8x8 blocks, and only adds up
   the errors. Before, each strength filtered and compared the whole picture.
 - The first search compares squared errors of bytes: in the small picture, and then around the best
   vector of that and around no movement in the whole one.
@@ -213,17 +221,22 @@ all. Use that instead of several processes. With one output it gets the streams 
 another. Each begins with a key frame, so cut a long video every 240 pictures, where it gets a key
 frame anyway, and encode the parts together (they can be pipes). `AV2_ENC_JOBS` are at work at once.
 Five are 21% faster than three on the 780M, whose load goes from 86 to 98%, and eight are no faster
-than five. Each needs about 1 GB. `AV2_ENC_TRACE=1` prints how long each stage takes.
+than five. Five together need up to 11 GB, with what the device shares with the host. `AV2_ENC_TRACE=1` prints how long each stage takes.
 
 With all changes up to here, the 780M encodes five parts of cartoons and a film at the same time with
 9.6 pictures per second (1316 pictures of 1920x1080 samples, a key frame every 240), at a limit of
 about 30 W for the whole chip.
 
 These changes leave work out where its result hardly ever matters. Together they bring the device
-from 152 to 95 ms for an inter frame of the 780M, for about 1.1% more data:
+from 152 to 81 ms for an inter frame of the 780M, for about 1.2% more data:
 
 - Inter frames have no areas for partitions into four parts, and for three parts only in squares of up
-  to 32x32. This is a third of the time of the device, for 0.6% more data. Key frames still try all.
+  to 32x32. This is a third of the time of the device, for 0.6% more data. Key frames have none either,
+  and compare up to 2 instead of 4 ways for squares of 16, and 3 instead of 8 for larger ones. Their
+  trials take 1.2 instead of 2.7 s for the same data.
+- Of the best two references and the interpolation, only those whose sums of transformed differences
+  are within 5% of the least get costs, and only kinds within 10% of the least cost get chroma.
+- CDEF is tried in one of eight blocks instead of one of four.
 - The costs of the best simple motion and of DC come first. Pairs and warps are only searched where
   that motion costs less than 1.2 times DC, and other intra modes only where DC itself is good enough.
 - Three deblocking strengths are as good as six.
@@ -237,7 +250,22 @@ fewer ways to divide an area, no search in the second reference, and only one de
 
 The CPU needs 3.4 instead of 4.0 billion cycles for an inter frame since the inverse transform,
 chroma from luma and directional prediction work with whole rows of 32-bit values, and motion
-candidates are compared as samples. The streams are the same.
+candidates are compared as samples. The streams are the same. Another sixth went away in the work for
+whole pictures: the noise filter adds up integer differences in bands of rows, parts of the
+interpolation that move together are predicted together, the results of a plan are read where the
+device wrote them, and a frame that only shows the interpolation is not decoded if that of the
+blocks is much worse than the coded frame. This takes no more data.
+
+Two minutes of a real episode (H.264 with 1920x1080 samples, a cut about every 60 pictures, 2880
+pictures through pipes) take 338 s with `q` 150: 8.5 pictures per second. The stream has 25.7 instead of
+86.4 MB, with a luma PSNR of 42.7 dB, a VMAF of 95.7, and 35.6 dB for the worst picture.
+
+In the end, the power of the chip is the limit: with five parts at the same time and 30 W, the 780M
+runs at 1.5 of its 2.7 GHz, because the cores of the CPU need their share. So less work for either
+of them makes the encoder faster, and a higher limit does too. Looking at only half of the blocks in
+`importance.rs` is not worth it: 2% fewer cycles of the CPU for 0.4% more data. Neither are fewer rows
+in the wide search, a quarter of the samples in the vector search of large areas, and no intra modes
+in areas above 32x32 (1.4% more data).
 
 ## What is missing
 

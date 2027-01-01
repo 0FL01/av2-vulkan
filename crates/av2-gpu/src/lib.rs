@@ -25,7 +25,7 @@ mod transform;
 mod trial;
 
 pub use block_cache::BlockCache;
-pub use context::{Buffer, Context, Error, MemoryUse};
+pub use context::{Buffer, Context, Error, MemoryUse, Results};
 pub use decoder::{Decoder, Waits};
 pub use download::{Downloader, HostPicture, HostPlane};
 pub use filters::{FilterPass, FilterTimes, FilterTrials, tried_block};

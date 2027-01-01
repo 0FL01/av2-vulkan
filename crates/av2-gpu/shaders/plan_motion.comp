@@ -271,8 +271,10 @@ void main() {
             starts_near = ivec2[3](mvs[side], mvs[side], mvs[side]);
         } else {
             starts_of(superblock, index, references[0], starts_near);
-            // Those around areas that are no squares have good vectors for them.
-            if (area.z != area.w) first_step = COARSE_STEPS + 1;
+            // Those around areas that are no squares have good vectors for them, and in the
+            // interpolation there is little movement left.
+            bool is_tip = has_tip == 1 && references[0] == reference_count - 1;
+            if (area.z != area.w || is_tip && area.z < 64) first_step = COARSE_STEPS + 1;
         }
         find(references[side], first_step, !has_item);
         mvs[side] = best;

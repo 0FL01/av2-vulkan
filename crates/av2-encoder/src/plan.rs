@@ -30,11 +30,12 @@ const NEAR_INTRA: f32 = 1.1;
 /// it.
 const INTRA_MARGIN: f32 = 0.6;
 
-/// Squares up to this size can be divided into three parts in inter frames, and none into four. The
-/// device needs a third less time for the remaining areas, for 0.6% more data.
+/// Squares up to this size can be divided into three parts, and none into four. In inter frames the
+/// device needs a third less time for the remaining areas, for 0.6% more data. Key frames need no more
+/// data, because they can compare the remaining ways better.
 const LARGEST_THREE: usize = 32;
 
-/// All areas that a superblock can be divided into, for key frames or for inter frames
+/// All areas that a superblock can be divided into
 struct Areas {
     list: Vec<Area>,
     /// The area that each is a part of
@@ -46,12 +47,12 @@ struct Areas {
 }
 
 impl Areas {
-    fn get(is_key: bool) -> &'static Self {
-        static AREAS: [OnceLock<Areas>; 2] = [const { OnceLock::new() }; 2];
-        AREAS[usize::from(is_key)].get_or_init(|| Self::new(is_key))
+    fn get() -> &'static Self {
+        static AREAS: OnceLock<Areas> = OnceLock::new();
+        AREAS.get_or_init(Self::new)
     }
 
-    fn new(is_key: bool) -> Self {
+    fn new() -> Self {
         let (mut list, mut parents) = (vec![((0, 0), BlockSize::B64X64)], vec![0]);
         let mut ways = Vec::new();
         while ways.len() < list.len() {
@@ -68,9 +69,9 @@ impl Areas {
             let is_worth_it = |partition: Partition| match partition {
                 Partition::Horz | Partition::Vert => true,
                 Partition::Horz3 | Partition::Vert3 => {
-                    is_key || size.width().max(size.height()) <= LARGEST_THREE
+                    size.width().max(size.height()) <= LARGEST_THREE
                 }
-                _ => is_key,
+                _ => false,
             };
             let ways_of_area = PARTITIONS.into_iter().filter_map(|(partition, bits)| {
                 let parts = parts(size, partition).filter(|_| is_worth_it(partition))?;
@@ -144,15 +145,20 @@ pub fn vectors(
     Ok((0..searches.len()).map(vectors).collect())
 }
 
+/// The least of each. This is much faster than one after the other.
+fn least<const N: usize>(a: [f32; N], b: &[f32; N]) -> [f32; N] {
+    std::array::from_fn(|i| if b[i] < a[i] { b[i] } else { a[i] })
+}
+
 /// The least cost of an area with intra modes
 fn intra_cost(costs: &[[f32; 2]; INTRA_MODES], lambda: f32) -> f32 {
-    let least = |i: usize| costs.iter().map(|cost| cost[i]).fold(f32::INFINITY, f32::min);
-    least(0) + least(1) + INTRA_BITS * lambda
+    let [luma, chroma] = costs.iter().fold([f32::INFINITY; 2], least);
+    luma + chroma + INTRA_BITS * lambda
 }
 
 /// How many ways to divide a square are tried on the device for key frames, by its size: 16, 32 and
 /// 64 samples
-const WAYS: [usize; 3] = [4, 8, 8];
+const WAYS: [usize; 3] = [2, 3, 3];
 
 /// Ways that seem to cost more than this times the best are not tried.
 const MOST_LOSS: f32 = 1.03;
@@ -164,7 +170,7 @@ pub fn key_superblocks(
     bit_depth: u32,
     quant: &Quantizers,
 ) -> Result<Vec<Known>, Error> {
-    let areas = Areas::get(true);
+    let areas = Areas::get();
     let list = list(areas);
     let numbers = quant.numbers();
     let mut decoded: Option<[Plane; 3]> = None;
@@ -301,7 +307,7 @@ pub fn superblocks(
     quant: &Quantizers,
     tip: Option<&[Plane; 3]>,
 ) -> Result<Vec<Known>, Error> {
-    let areas = Areas::get(false);
+    let areas = Areas::get();
     let (columns, rows) = (source[0].width / SUPERBLOCK, source[0].height / SUPERBLOCK);
     let position = |i: usize| (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
     let planes = inter.sources.iter().map(|source| source.planes);
@@ -367,9 +373,12 @@ fn known(
     known.has_plan = true;
     let costs = &output.costs[superblock * count..][..count];
     let intra = &output.intra_costs[superblock * count..][..count];
-    let least = |costs: &[f32; 6]| costs.iter().copied().fold(f32::INFINITY, f32::min);
+    let least_motion = |&[a, b, c, d, e, f]: &[f32; 6]| {
+        let [a, b, c] = least([a, b, c], &[d, e, f]);
+        a.min(b).min(c)
+    };
     let of_areas = costs.iter().zip(intra).map(|(costs, intra)| {
-        let (motion, intra) = (least(costs), intra_cost(intra, lambda));
+        let (motion, intra) = (least_motion(costs), intra_cost(intra, lambda));
         // Source samples around a block predict it better than decoded ones, which makes up for the
         // modes that the device does not know.
         ((motion + lambda).min(intra), intra < NEAR_INTRA * motion)
@@ -393,7 +402,7 @@ fn known(
             [way] => drop(known.plans.insert(area, way)),
             _ => drop(known.allowed.insert(area, ways.iter().map(|way| way.0).collect())),
         }
-        let motion = least(&costs[i]);
+        let motion = least_motion(&costs[i]);
         let intra = intra_cost(&intra[i], lambda);
         if intra > motion * (1.0 + INTRA_MARGIN) {
             known.never_intra.insert(area);

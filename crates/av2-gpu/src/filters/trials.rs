@@ -21,17 +21,17 @@ pub struct FilterTrials {
 /// The side of the squares that shaders/squared_errors.comp adds up
 const SQUARE: usize = 32;
 
-/// The blocks that shaders/cdef_trials.comp looks at are in squares of this many luma samples: it
-/// has one 8x8 block of each.
-const TRIED: usize = 16;
+/// The blocks that shaders/cdef_trials.comp looks at are in areas with this many columns and rows of
+/// luma samples: it has one 8x8 block of each.
+const TRIED: (usize, usize) = (16, 32);
 /// How many strengths it can try at once
 const MOST_STRENGTHS: usize = 16;
 const CDEF_BINDINGS: usize = 9;
 
-/// The position of the 8x8 block of luma that stands for a square of 16x16 samples in trials of
+/// The position of the 8x8 block of luma that stands for an area of 16x32 samples in trials of
 /// CDEF. The arguments and the result are in units of these sizes.
 pub fn tried_block(x: usize, y: usize) -> (usize, usize) {
-    (2 * x + y % 2, 2 * y + x % 2)
+    (2 * x + y % 2, 4 * y + x % 2 * 2 + y / 2 % 2)
 }
 
 impl FilterTrials {
@@ -144,7 +144,7 @@ impl FilterTrials {
         assert!(strengths.len() <= MOST_STRENGTHS);
         let context = self.filters.context.clone();
         let (width, height) = (self.filters.layouts[0].width, self.filters.layouts[0].height);
-        let groups = (width.div_ceil(8 * TRIED), height.div_ceil(8 * TRIED));
+        let groups = (width.div_ceil(8 * TRIED.0), height.div_ceil(8 * TRIED.1));
         let len = groups.0 * groups.1 * strengths.len() * 3;
         let sums = Buffer::reserve(&mut self.sums, &context, len, MemoryUse::Readback)?.raw;
         let source = self.source.as_ref().expect("start() comes first").raw;

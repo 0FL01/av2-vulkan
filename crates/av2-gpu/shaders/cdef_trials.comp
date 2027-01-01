@@ -1,6 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// The squared errors of a picture after CDEF with several strengths, in one of four blocks. An
+// The squared errors of a picture after CDEF with several strengths, in one of eight blocks. An
 // invocation filters an 8x8 luma block and its chroma with all of them, and does not store the
 // samples. Gives the same samples as cdef.comp.
 #include "atomics.glsl"
@@ -31,8 +31,8 @@ int constrained(int difference, int threshold, int shift) {
 }
 
 void main() {
-    ivec2 quad = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 block = 2 * quad + (quad.yx & 1);
+    ivec2 area = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 block = area * ivec2(2, 4) + ivec2(area.y & 1, (area.x & 1) * 2 + (area.y >> 1 & 1));
     bool is_inside = all(lessThan(block * 2, ivec2(miCols, miRows)));
     if (gl_LocalInvocationIndex < MOST * 3) parts[gl_LocalInvocationIndex] = 0u;
     barrier();

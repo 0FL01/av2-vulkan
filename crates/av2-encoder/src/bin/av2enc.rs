@@ -1,6 +1,7 @@
 //! Encodes a Y4M file with 4:2:0 chroma:
 //! `av2enc <input.y4m> <output.obu> <base_q_idx> [frames] [key frame interval] [group]`.
-//! Without an interval, or with 0, only the first frame is a key frame. A group is how many
+//! Without an interval, or with 0, only the first frame is a key frame. With one, new scenes also
+//! begin with a key frame if there are groups. A group is how many
 //! pictures are coded together, 1 if it is missing. Several files with commas between them are
 //! encoded at the same time, `AV2_ENC_JOBS` at once (5 if it is missing). They have as many outputs,
 //! or one, which gets their streams one after another: this is for the parts of a long video.

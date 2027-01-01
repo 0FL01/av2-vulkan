@@ -49,7 +49,9 @@ of the work as possible; the CPU only keeps what pays there.
   `docs/encoder.md`. It hands symbols to `TileSymbols` in the bitstream crate, whose tile
   parser finds their contexts; headers go through `header_writer`. The tests compare its
   reconstruction with that of the decoder. Also verify streams with AVM's `avmdec`. Write
-  encoder code from the specification and measurements, not from AVM's source.
+  encoder code from the specification and measurements, not from AVM's source. Measure
+  changes on real video with cuts too, and look at the PSNR of the worst frames, not only at the
+  average: a broken first frame of each scene went unnoticed in clips without cuts.
 - `crates/av2-ffi` — C API for the decoder (dav1d-style: `av2_default_settings` /
   `av2_decoder_open` / `av2_send_data` / `av2_send_data_with_pts` / `av2_get_picture` /
   `av2_picture_unref` / `av2_decoder_flush` / `av2_decoder_close`) and encoder

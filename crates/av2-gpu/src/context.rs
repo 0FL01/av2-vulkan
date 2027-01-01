@@ -1139,6 +1139,68 @@ impl<T: Copy> Staged<T> {
     }
 }
 
+/// A buffer for results, and a mapped one to read them from
+pub(crate) struct Readback<T: Copy> {
+    device: Option<Buffer<T>>,
+    /// Mapped buffers that are not in use
+    unused: Arc<Mutex<Vec<Buffer<T>>>>,
+}
+
+impl<T: Copy> Default for Readback<T> {
+    fn default() -> Self {
+        Self { device: None, unused: Default::default() }
+    }
+}
+
+impl<T: Copy> Readback<T> {
+    /// Makes room for `len` values.
+    pub fn reserve(&mut self, context: &Arc<Context>, len: usize) -> Result<Results<T>> {
+        let device = Buffer::reserve(&mut self.device, context, len, MemoryUse::Device)?.raw;
+        let mut host = self.unused.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        Buffer::reserve(&mut host, context, len, MemoryUse::Readback)?;
+        Ok(Results { host, device, len, unused: self.unused.clone() })
+    }
+}
+
+/// Values that a device found, in mapped memory. Others can use this after it is dropped.
+pub struct Results<T: Copy> {
+    /// There is one until the end.
+    host: Option<Buffer<T>>,
+    pub(crate) device: vk::Buffer,
+    len: usize,
+    unused: Arc<Mutex<Vec<Buffer<T>>>>,
+}
+
+impl<T: Copy> Results<T> {
+    pub(crate) fn to_host(&self, context: &Context, commands: Commands) {
+        let Some(host) = &self.host else { return };
+        let size = (self.len * size_of::<T>()) as u64;
+        context.copy_buffer(commands, self.device, host.raw, size);
+        barrier(&context.device, commands, TRANSFER_WRITE, HOST_READ);
+    }
+
+    /// Lets the host read the first `len` values after the device wrote them.
+    pub(crate) fn finish(&mut self, len: usize) -> Result<()> {
+        self.len = len;
+        self.host.as_ref().map_or(Ok(()), |host| host.slice(len).map(drop))
+    }
+}
+
+impl<T: Copy> std::ops::Deref for Results<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        // `finish` made the values visible.
+        self.host.as_ref().map_or(&[], |host| host.visible(self.len))
+    }
+}
+
+impl<T: Copy> Drop for Results<T> {
+    fn drop(&mut self) {
+        self.unused.lock().unwrap_or_else(|e| e.into_inner()).extend(self.host.take());
+    }
+}
+
 /// The first `len` values of [`Staged`]
 pub(crate) struct StagedParts<'a, T: Copy> {
     pub host: &'a mut Buffer<T>,
@@ -1291,6 +1353,12 @@ impl<T: Copy> Buffer<T> {
     /// made available to the host. The device must not write to them in the meantime.
     pub(crate) fn slice(&self, len: usize) -> Result<&[T]> {
         self.slice_range(0..len)
+    }
+
+    /// The same once more: `slice` has to come first.
+    fn visible(&self, len: usize) -> &[T] {
+        assert!(!self.data.is_null() && len <= self.capacity);
+        unsafe { std::slice::from_raw_parts(self.data, len) }
     }
 
     /// A subrange of mapped values, after invalidating non-coherent memory if needed.

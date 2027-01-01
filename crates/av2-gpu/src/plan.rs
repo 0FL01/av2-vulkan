@@ -4,7 +4,8 @@
 use crate::{
     Buffer, Context, MemoryUse, Result,
     context::{
-        Commands, SHADER_ACCESS, SHADER_OR_INDIRECT, SHADER_WRITE, Staged, Submission, barrier,
+        Commands, Readback, Results, SHADER_ACCESS, SHADER_OR_INDIRECT, SHADER_WRITE, Staged,
+        Submission, barrier,
     },
     program::{Program, shader},
 };
@@ -149,13 +150,13 @@ pub struct PlanInput<'a> {
 /// The results for each superblock and area
 pub struct PlanOutput {
     /// For each reference
-    pub found: Vec<Found>,
-    pub pairs: Vec<Pair>,
-    pub costs: Vec<[f32; KINDS]>,
+    pub found: Results<Found>,
+    pub pairs: Results<Pair>,
+    pub costs: Results<[f32; KINDS]>,
     /// For the two best references
-    pub warps: Vec<[Warp; 2]>,
+    pub warps: Results<[Warp; 2]>,
     /// Of luma and of chroma
-    pub intra_costs: Vec<[[f32; 2]; INTRA_MODES]>,
+    pub intra_costs: Results<[[f32; 2]; INTRA_MODES]>,
     /// How long the device took for each of [`PLAN_PARTS`], if it can tell
     pub times: Option<[Duration; PLAN_PARTS.len()]>,
     /// How long the host took to prepare the buffers
@@ -204,11 +205,11 @@ struct Buffers {
     areas: Staged<[u32; 2]>,
     starts: Staged<i32>,
     numbers: Staged<PlanNumbers>,
-    found: Staged<Found>,
-    pairs: Staged<Pair>,
-    costs: Staged<[f32; KINDS]>,
-    intra_costs: Staged<[[f32; 2]; INTRA_MODES]>,
-    warps: Staged<[Warp; 2]>,
+    found: Readback<Found>,
+    pairs: Readback<Pair>,
+    costs: Readback<[f32; KINDS]>,
+    intra_costs: Readback<[[f32; 2]; INTRA_MODES]>,
+    warps: Readback<[Warp; 2]>,
     items: Option<Buffer<u32>>,
     groups: Staged<[u32; 4]>,
 }
@@ -295,12 +296,11 @@ impl PlanPass {
         assert_eq!(starts.len(), 2 * superblocks * references);
         let start_buffer = buffers.starts.upload(&context, &starts)?;
         let numbers = buffers.numbers.upload(&context, &[*input.numbers])?;
-        let result = MemoryUse::Readback;
-        let found = buffers.found.reserve(&context, count * references, result)?;
-        let pairs = buffers.pairs.reserve(&context, count, result)?;
-        let costs = buffers.costs.reserve(&context, count, result)?;
-        let modes = buffers.intra_costs.reserve(&context, count, result)?;
-        let warps = buffers.warps.reserve(&context, count, result)?;
+        let mut found = buffers.found.reserve(&context, count * references)?;
+        let mut pairs = buffers.pairs.reserve(&context, count)?;
+        let mut costs = buffers.costs.reserve(&context, count)?;
+        let mut modes = buffers.intra_costs.reserve(&context, count)?;
+        let mut warps = buffers.warps.reserve(&context, count)?;
         // The areas with the same number of areas around them do not need each other.
         let mut depths = Vec::with_capacity(areas.len());
         for (i, area) in input.areas.iter().enumerate() {
@@ -444,12 +444,17 @@ impl PlanPass {
         self.submission.wait()?;
         // Without references, only the intra modes have results.
         let results = if references == 0 || input.only_vectors { 0 } else { count };
+        found.finish(count * references)?;
+        pairs.finish(results)?;
+        costs.finish(results)?;
+        modes.finish(if input.only_vectors { 0 } else { count })?;
+        warps.finish(results)?;
         let mut output = PlanOutput {
-            found: found.host.slice(count * references)?.to_vec(),
-            pairs: pairs.host.slice(results)?.to_vec(),
-            costs: costs.host.slice(results)?.to_vec(),
-            intra_costs: modes.host.slice(if input.only_vectors { 0 } else { count })?.to_vec(),
-            warps: warps.host.slice(results)?.to_vec(),
+            found,
+            pairs,
+            costs,
+            intra_costs: modes,
+            warps,
             times: None,
             host_time: prepared,
         };

@@ -599,23 +599,32 @@ impl Inter<'_> {
         let max = (1 << bit_depth) - 1;
         let mut result = vec![0; size.0 * size.1];
         for y in (0..size.1).step_by(part) {
-            for x in (0..size.0).step_by(part) {
-                let at = (at.0 + x, at.1 + y);
-                let mvs = self.candidates.tip_mvs((at.1 << ss >> 2, at.0 << ss >> 2), mv);
+            let vectors = |x: usize| {
+                let (x, y) = (at.0 + x, at.1 + y);
+                self.candidates.tip_mvs((y << ss >> 2, x << ss >> 2), mv)
+            };
+            let mut next = 0;
+            while next < size.0 {
+                let (x, mvs) = (next, vectors(next));
+                next += part;
+                // Parts that move together are faster together. Narrow ones have another filter.
+                while part >= 8 && next < size.0 && vectors(next) == mvs {
+                    next += part;
+                }
+                let size_of_parts = (next - x, part);
                 let lists = [0, 1].map(|list| {
                     let plane = &self.sources[self.closest[list]].planes[plane];
                     let moved = inter::displacement(mvs[list], (ss as u32, ss as u32));
-                    let position = Position::new(at, moved, [UNSCALED; 2]);
+                    let position = Position::new((at.0 + x, at.1 + y), moved, [UNSCALED; 2]);
                     let (bounds, filter) = (Bounds::of(plane), interp_filter::SHARP);
-                    let precision = Precision::Compound;
-                    let size = (part, part);
+                    let (size, precision) = (size_of_parts, Precision::Compound);
                     let samples =
                         inter::translate(plane, &bounds, &position, size, filter, precision);
                     (samples, inside(plane, &position, size))
                 });
-                let average = average(lists, part, max);
-                for (row, samples) in average.chunks(part).enumerate() {
-                    result[(y + row) * size.0 + x..][..part].copy_from_slice(samples);
+                let average = average(lists, next - x, max);
+                for (row, samples) in average.chunks(next - x).enumerate() {
+                    result[(y + row) * size.0 + x..][..next - x].copy_from_slice(samples);
                 }
             }
         }

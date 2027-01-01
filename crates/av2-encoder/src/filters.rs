@@ -133,6 +133,6 @@ fn some_squared_errors(a: &Plane, b: &Plane, is_chroma: bool) -> u64 {
         });
         rows.sum()
     };
-    let (columns, rows) = (a.width / (2 * size), a.height / (2 * size));
+    let (columns, rows) = (a.width / (2 * size), a.height / (4 * size));
     (0..rows).flat_map(|y| (0..columns).map(move |x| (x, y))).map(squares_of).sum()
 }

@@ -22,6 +22,7 @@ mod motion;
 mod plan;
 mod recon;
 pub use av2_gpu::stages;
+mod scene;
 mod schedule;
 mod transform;
 mod trial;
@@ -115,7 +116,8 @@ pub struct Settings {
     /// base_q_idx of inter frames: 1 to 255, or 303 with 10 bits. More is worse, and 24 more
     /// double the distance between levels.
     pub q_index: i32,
-    /// Every how many pictures a key frame comes, or 0 for only one at the start
+    /// After how many pictures a key frame comes at the latest, or 0 for only one at the start. In
+    /// groups, new scenes also begin with one unless this is 0.
     pub key_interval: u32,
     /// How many pictures are coded together, 1 to [`MAX_GROUP`]. With more than one, the last of
     /// them comes first, and those between refer to pictures on both sides. This takes less data,
@@ -173,6 +175,14 @@ struct Place {
     unknown_slots: u32,
 }
 
+/// A frame that only shows the interpolation is not tried if the one that blocks use costs more than
+/// this times the coded frame.
+const MOST_TIP_COST: f32 = 1.1;
+
+/// How many pictures there are at least from a key frame to one for a new scene. A flash would else make
+/// two.
+const LEAST_INTERVAL: u32 = 4;
+
 /// What runs on a device. Frames that are coded at the same time take turns.
 struct Passes {
     motion: Mutex<MotionPass>,
@@ -225,6 +235,9 @@ pub struct Encoder {
     key: Option<Arc<[Plane; 3]>>,
     /// The last picture of the group before
     before: Option<Arc<[Plane; 3]>>,
+    /// A small version of the last picture
+    last: Option<scene::Small>,
+    bit_depth: u8,
     schedule: Schedule,
 }
 
@@ -295,6 +308,8 @@ impl Encoder {
             waiting: Vec::new(),
             key: None,
             before: None,
+            last: None,
+            bit_depth,
             schedule: Schedule::new(Past {
                 sequence: Arc::new(sequence),
                 device: None,
@@ -333,6 +348,15 @@ impl Encoder {
     pub fn push(&mut self, picture: &Picture) -> Result<Vec<Encoded>> {
         let source = Arc::new(picture.padded());
         let interval = self.settings.key_interval;
+        if interval > 0 && self.settings.group > 1 {
+            // Scenes begin with a key frame, which costs no more than other frames there.
+            let small = scene::Small::new(&source[0], self.bit_depth.into());
+            let last = self.last.replace(small);
+            let is_cut = last.zip(self.last.as_ref()).is_some_and(|(a, b)| a.is_before_cut(b));
+            if is_cut && self.position >= LEAST_INTERVAL {
+                self.position = 0;
+            }
+        }
         if self.position > 0 && (interval == 0 || self.position < interval) {
             self.waiting.push(source);
             self.position += 1;
@@ -558,7 +582,7 @@ impl Past {
         let (tile, parsed) =
             stage("5 symbols", || symbols.encode(&seq, &header, self.decoder.refs(), 0))?;
         let frame = CodedFrame::of_encoder(&seq, &header, parsed);
-        let (header, mut filtered, errors) = {
+        let (header, mut filtered, errors_of_frame) = {
             let mut pass = self.device.as_ref().map(|passes| lock(&passes.filter));
             stage("6 filters", || filters::choose(pass.as_deref_mut(), &frame, &planes, source))?
         };
@@ -574,10 +598,18 @@ impl Past {
         let kind = if is_key { ObuType::ClosedLoopKey } else { ObuType::RegularTileGroup };
         data.extend(write_obu(kind, &group));
         let mut planes = planes;
+        // The interpolation that blocks use is almost the same as what such a frame shows.
+        let seems_good = tip_planes.as_ref().is_none_or(|tip| {
+            let errors = std::array::from_fn(|i| filters::squared_errors(&tip[i], &source[i]));
+            quant.frame_cost(errors, 0)
+                < MOST_TIP_COST * quant.frame_cost(errors_of_frame, data.len())
+        });
         if !task.is_reference
+            && seems_good
             && let Some((tip, tip_planes, tip_errors)) =
                 stage("7 tip output", || self.interpolated(task, &header))?
-            && quant.frame_cost(tip_errors, tip.len()) < quant.frame_cost(errors, data.len())
+            && quant.frame_cost(tip_errors, tip.len())
+                < quant.frame_cost(errors_of_frame, data.len())
         {
             (data, planes) = (tip, tip_planes);
             filtered = planes.clone();
