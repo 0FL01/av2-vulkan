@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/av2-bitstream",
+    "crates/av2-convert",
     "crates/av2-decoder",
     "crates/av2-dsp",
     "crates/av2-encoder",

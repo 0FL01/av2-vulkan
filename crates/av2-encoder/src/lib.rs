@@ -27,6 +27,7 @@ mod schedule;
 mod transform;
 mod trial;
 mod warp;
+pub mod y4m;
 
 use av2_bitstream::{
     CdefParams, ChromaFormat, CodedFrame, DrlReorder, FrameHeader, MotionCandidates, ObuIter,

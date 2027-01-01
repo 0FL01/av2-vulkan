@@ -102,6 +102,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "av2-convert"
+version = "0.1.0"
+dependencies = [
+ "av2-bitstream",
+ "av2-encoder",
+ "av2-gpu",
+]
+
+[[package]]
 name = "av2-decoder"
 version = "0.1.0"
 dependencies = [

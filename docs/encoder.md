@@ -9,6 +9,8 @@ distance between levels. Without an interval, only the first frame is a key fram
 `group` is the number of pictures that are coded together, 1 to 16. With 1 there is no delay;
 more take less data. The library has the same as `Encoder` in `crates/av2-encoder`.
 
+To convert whole files with their sound, see [convert.md](convert.md).
+
 ## How it works
 
 The stages are made for a device that works on many blocks at the same time. Most of them

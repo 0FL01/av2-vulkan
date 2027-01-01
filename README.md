@@ -36,6 +36,9 @@ scaled references, and all prediction tools for inter blocks.
 - `crates/av2-player`: `av2play`, a minimal windowed player (winit + Vulkan swapchain,
   zero-copy shared GPU device by default).
 - `crates/av2-encoder`: the encoder (`av2enc`), see docs/encoder.md.
+- `crates/av2-convert`: `av2conv`, which converts video files to AV2 in Matroska.
+- `docker`: an image with `av2conv`, and the patch for its FFmpeg.
+- `scripts/av2`: converts files and directories with that image.
 - `contrib/vlc-av2`: a VLC codec module patch, modeled on VLC's dav1d module.
 - `contrib/ffmpeg-av2`: FFmpeg `FFCodec` decoder (`libav2dec.c`, zero-copy
   `AVBufferRef` + packed 8-bit) and encoder (`libav2enc.c`) wrappers, plus a
@@ -45,6 +48,26 @@ scaled references, and all prediction tools for inter blocks.
 - `docs/architecture.md`: what runs where, and why.
 - `docs/encoder.md`: how the encoder drives the bitstream parser, and its benchmarks.
 - `tools`: generators for tables and reference test data.
+
+## Convert videos
+
+`scripts/av2` converts H.264 files to AV2 so that they take less space, on any GPU that Mesa has a
+Vulkan driver for. It only needs Python and Docker, and gets the image
+[`0fl01/av2-vulkan-encode`](https://hub.docker.com/r/0fl01/av2-vulkan-encode) by itself:
+
+    install -m 755 scripts/av2 ~/.local/bin/
+    av2                       # asks what to convert
+    av2 video.mkv             # writes video-av2.mkv next to it
+    av2 -q 130 videos/ out/   # all videos of a directory, with a higher quality
+
+The result is an MKV file with all audio tracks, subtitles, chapters and fonts of the source. A
+run that was stopped goes on with the parts that are done. Ordinary players cannot open AV2 in
+Matroska yet. To get the video as a stream for `av2play`:
+
+    docker run --rm -v "$PWD:/w" -w /w --entrypoint ffmpeg 0fl01/av2-vulkan-encode \
+        -i video-av2.mkv -map 0:v -c copy video.ivf
+
+See [docs/convert.md](docs/convert.md) for how this works, and how to build the image.
 
 ## Build and test
 

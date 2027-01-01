@@ -52,6 +52,12 @@ of the work as possible; the CPU only keeps what pays there.
   encoder code from the specification and measurements, not from AVM's source. Measure
   changes on real video with cuts too, and look at the PSNR of the worst frames, not only at the
   average: a broken first frame of each scene went unnoticed in clips without cuts.
+- `crates/av2-convert` — `av2conv`: converts a video file to AV2 in Matroska with the `ffmpeg` of
+  the image in `docker/` (patched for `V_AV2`), see `docs/convert.md`. `scripts/av2` runs that image
+  for files and directories; its interface is in Russian, like `av1` that it is modeled on. The
+  lines that `av2conv` prints (`start`, `progress`, `done`, ...) are what the script reads: change
+  both together. After a change to either, or to the encoder, build the image, give it a new tag
+  (also `DOCKER_IMAGE` in the script), and convert a file with sound and scene cuts.
 - `crates/av2-ffi` — C API for the decoder (dav1d-style: `av2_default_settings` /
   `av2_decoder_open` / `av2_send_data` / `av2_send_data_with_pts` / `av2_get_picture` /
   `av2_picture_unref` / `av2_decoder_flush` / `av2_decoder_close`) and encoder

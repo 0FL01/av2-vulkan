@@ -1,0 +1,6 @@
+/.git
+/clips
+/fuzz
+**/target
+**/*.y4m
+**/*.yuv

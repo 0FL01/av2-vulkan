@@ -1,0 +1,1242 @@
+#!/usr/bin/env python3
+"""
+H264 to AV2 Converter: кодирование на GPU через Vulkan (Docker Runtime)
+Перекодирует видео в AV2 с небольшой потерей качества, чтобы оно занимало меньше места.
+
+  av2                          интерактивный режим, как у av1
+  av2 [-q N] файл [выход.mkv]  один файл без вопросов
+  av2 [-q N] папка [выход]     все видео из папки без вопросов, исходники остаются
+"""
+
+import os
+import sys
+import signal
+import subprocess
+import shutil
+import json
+import argparse
+import asyncio
+from pathlib import Path
+from dataclasses import dataclass
+from typing import Optional
+from enum import Enum
+from collections import deque
+
+# Образ с энкодером, ffmpeg и драйверами Vulkan
+DOCKER_IMAGE = os.environ.get('AV2_IMAGE', '0fl01/av2-vulkan-encode:0.1.0')
+
+# Качество: 1..255, меньше — лучше и больше. 150 даёт VMAF около 95.
+DEFAULT_QUALITY = 150
+# Видео, которое не станет меньше этой доли исходного, не перекодируем
+WORTHINESS_THRESHOLD = 0.95
+# Ниже этого PSNR (дБ) кадр, скорее всего, испорчен: исходник тогда не удаляем
+DAMAGED_PSNR = 25.0
+
+# Кодеки, которые уже не хуже: перекодировать их незачем
+SKIP_CODECS = {'av1': 'AV1', 'hevc': 'HEVC', 'h265': 'HEVC', 'av2': 'AV2', 'vvc': 'VVC'}
+
+# Сюда конвертер складывает готовые части, пока файл не закончен
+PARTS_SUFFIX = '.av2parts'
+# Собранные драйвером шейдеры, чтобы следующий запуск начинался быстрее
+CACHE_DIR = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'av2-vulkan'
+
+# ANSI цвета для красивого вывода
+class Colors:
+    HEADER = '\033[95m'
+    BLUE = '\033[94m'
+    CYAN = '\033[96m'
+    GREEN = '\033[92m'
+    YELLOW = '\033[93m'
+    RED = '\033[91m'
+    BOLD = '\033[1m'
+    DIM = '\033[2m'
+    RESET = '\033[0m'
+
+
+@dataclass
+class VideoInfo:
+    """Информация о видеофайле"""
+    path: Path
+    bitrate: int  # в kbps
+    duration: float  # в секундах
+    codec: str
+    width: int
+    height: int
+    fps: float
+    size_bytes: int
+    audio_codec: Optional[str] = None  # кодек первого аудиопотока
+    audio_count: int = 0
+    subtitle_count: int = 0
+
+
+@dataclass
+class ConversionResult:
+    """Результат конвертации"""
+    success: bool
+    source_size: int
+    output_size: int
+    message: str
+    psnr: Optional[float] = None  # средний PSNR яркости, дБ
+    worst_psnr: Optional[float] = None  # у худшего кадра
+    worst_time: float = 0.0  # и когда он показан
+    not_worth: bool = False  # файл не стал бы заметно меньше
+
+
+class ConversionState(Enum):
+    """Состояние конвертации"""
+    IDLE = "idle"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    FAILED = "failed"
+
+
+@dataclass
+class FileToConvert:
+    """Файл для конвертации с метаданными"""
+    path: Path
+    video_info: VideoInfo
+    output_path: Path
+
+
+@dataclass
+class SkippedFile:
+    """Пропущенный файл с причиной"""
+    path: Path
+    reason: str
+    size_bytes: int = 0
+
+
+# Глобальные переменные для обработки прерываний
+current_process: Optional[subprocess.Popen] = None
+current_container: Optional[str] = None
+conversion_state = ConversionState.IDLE
+quality = DEFAULT_QUALITY
+
+
+def signal_handler(signum, frame):
+    """Обработчик сигналов для корректного завершения"""
+    global conversion_state
+    
+    print(f"\n{Colors.YELLOW}⚠ Получен сигнал прерывания, останавливаюсь...{Colors.RESET}")
+    was_converting = conversion_state == ConversionState.IN_PROGRESS
+    conversion_state = ConversionState.CANCELLED
+    stop_container()
+    print(f"{Colors.GREEN}✓ Исходные файлы не затронуты.{Colors.RESET}")
+    if was_converting:
+        print(f"{Colors.DIM}  Готовые части сохранены в папке .*{PARTS_SUFFIX} рядом с результатом: "
+              f"повторный запуск продолжит с них.{Colors.RESET}")
+    sys.exit(130)
+
+
+def stop_container():
+    """Остановка контейнера: завершения одного клиента docker ему может не хватить"""
+    if current_container:
+        subprocess.run(['docker', 'kill', current_container], capture_output=True)
+    if current_process and current_process.poll() is None:
+        try:
+            current_process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            current_process.kill()
+
+
+def print_banner():
+    """Вывод красивого баннера"""
+    banner = f"""
+{Colors.CYAN}╔══════════════════════════════════════════════════════════════╗
+║  {Colors.BOLD}H264 → AV2 Converter{Colors.RESET}{Colors.CYAN}                                        ║
+║  {Colors.DIM}Кодирование на GPU через Vulkan (Docker){Colors.RESET}{Colors.CYAN}                    ║
+╚══════════════════════════════════════════════════════════════╝{Colors.RESET}
+"""
+    print(banner)
+
+
+class DockerRunner:
+    """Запуск ffprobe и конвертера av2conv из образа"""
+    
+    def __init__(self, image: str = DOCKER_IMAGE):
+        self.image = image
+    
+    @staticmethod
+    def _mount(host_dir: Path, container_dir: str, read_only: bool = False) -> list[str]:
+        """Папка хоста в контейнере. Кавычки нужны для запятых в пути, а с --mount можно и двоеточия."""
+        quote = '"'
+        fields = ['type=bind', f"source={host_dir}", f"target={container_dir}"]
+        if read_only:
+            fields.append('readonly')
+        return ['--mount', ','.join(quote + f.replace(quote, quote * 2) + quote for f in fields)]
+    
+    def _base_cmd(self) -> list[str]:
+        """Без сети и от имени пользователя, чтобы результат принадлежал ему, а не root"""
+        return [
+            'docker', 'run', '--rm', '--init', '--network=none',
+            f'--user={os.getuid()}:{os.getgid()}',
+            '--security-opt=label=disable',  # иначе SELinux не пускает к файлам
+        ]
+    
+    def _probe_cmd(self, file_path: Path) -> list[str]:
+        path = file_path.resolve()
+        return self._base_cmd() + self._mount(path.parent, '/in', read_only=True) + [
+            '--entrypoint=ffprobe',
+            self.image,
+            '-v', 'quiet',
+            '-print_format', 'json',
+            '-show_format', '-show_streams',
+            f'/in/{path.name}'
+        ]
+    
+    def run_ffprobe(self, file_path: Path) -> subprocess.CompletedProcess:
+        """Запуск ffprobe через Docker"""
+        return subprocess.run(
+            self._probe_cmd(file_path),
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',  # ffprobe может вернуть байты вне UTF-8
+            check=False
+        )
+    
+    async def run_ffprobe_async(self, file_path: Path) -> tuple[int, str]:
+        """Асинхронный запуск ffprobe через Docker"""
+        proc = await asyncio.create_subprocess_exec(
+            *self._probe_cmd(file_path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL
+        )
+        stdout, _ = await proc.communicate()
+        return proc.returncode or 0, stdout.decode('utf-8', errors='replace')
+    
+    def convert_cmd(self, source: Path, output: Path, name: str, options: list[str]) -> list[str]:
+        """Команда, которая перекодирует один файл"""
+        source, output = source.resolve(), output.resolve()
+        cmd = self._base_cmd() + [f'--name={name}', '--device=/dev/dri']
+        # Устройства GPU часто открыты только для групп render и video
+        groups = {node.stat().st_gid for node in Path('/dev/dri').glob('renderD*')}
+        cmd += [f'--group-add={group}' for group in sorted(groups)]
+        cmd += self._mount(CACHE_DIR, '/cache') + ['-e', 'MESA_SHADER_CACHE_DIR=/cache']
+        cmd += self._mount(source.parent, '/in', read_only=True)
+        cmd += self._mount(output.parent, '/out')
+        if os.environ.get('AV2_GPU'):
+            options = options + ['--gpu', os.environ['AV2_GPU']]
+        return cmd + [self.image, *options, f'/in/{source.name}', f'/out/{output.name}']
+
+
+# Глобальный экземпляр Docker runner
+docker_runner = DockerRunner()
+
+
+def get_video_info(file_path: Path) -> Optional[VideoInfo]:
+    """Получение информации о видеофайле через ffprobe (Docker)"""
+    result = docker_runner.run_ffprobe(file_path)
+    return parse_video_info(file_path, result.stdout) if result.returncode == 0 else None
+
+
+async def get_video_info_async(file_path: Path) -> Optional[VideoInfo]:
+    """То же асинхронно"""
+    returncode, stdout = await docker_runner.run_ffprobe_async(file_path)
+    return parse_video_info(file_path, stdout) if returncode == 0 else None
+
+
+def parse_video_info(file_path: Path, text: str) -> Optional[VideoInfo]:
+    """Разбор ответа ffprobe"""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    
+    # Находим видеопоток и аудиопоток
+    video_stream = None
+    audio_stream = None
+    for stream in data.get('streams', []):
+        is_cover = stream.get('disposition', {}).get('attached_pic')
+        if stream.get('codec_type') == 'video' and not is_cover and video_stream is None:
+            video_stream = stream
+        elif stream.get('codec_type') == 'audio' and audio_stream is None:
+            audio_stream = stream
+    
+    if not video_stream:
+        return None
+    
+    format_info = data.get('format', {})
+    
+    # Получаем битрейт (может быть в разных местах)
+    bitrate = 0
+    if 'bit_rate' in video_stream:
+        bitrate = int(video_stream['bit_rate']) // 1000
+    elif 'bit_rate' in format_info:
+        bitrate = int(format_info['bit_rate']) // 1000
+    
+    # Если битрейт не найден, вычисляем из размера файла и длительности
+    if bitrate == 0:
+        duration = float(format_info.get('duration', 0))
+        size = int(format_info.get('size', 0))
+        if duration > 0 and size > 0:
+            bitrate = int((size * 8) / duration / 1000)
+    
+    # Получаем FPS
+    fps = 30.0
+    fps_str = video_stream.get('r_frame_rate', '30/1')
+    if '/' in fps_str:
+        num, den = fps_str.split('/')
+        if int(den) > 0:
+            fps = float(num) / float(den)
+    
+    # Получаем кодек аудио (если есть аудиопоток)
+    audio_codec = audio_stream.get('codec_name') if audio_stream else None
+    
+    return VideoInfo(
+        path=file_path,
+        bitrate=bitrate,
+        duration=float(format_info.get('duration', 0)),
+        codec=video_stream.get('codec_name', 'unknown'),
+        width=int(video_stream.get('width', 0)),
+        height=int(video_stream.get('height', 0)),
+        fps=fps,
+        size_bytes=int(format_info.get('size', 0)),
+        audio_codec=audio_codec,
+        audio_count=sum(s.get('codec_type') == 'audio' for s in data.get('streams', [])),
+        # Такие субтитры в MKV не кладутся
+        subtitle_count=sum(s.get('codec_type') == 'subtitle' and s.get('codec_name') != 'eia_608'
+                           for s in data.get('streams', []))
+    )
+
+
+def validate_converted_file(
+    output_path: Path,
+    source_info: VideoInfo,
+    result: ConversionResult,
+    duration_tolerance: float = 3.0
+) -> tuple[bool, str]:
+    """
+    Валидация выходного файла перед удалением исходника.
+    
+    Каждый кадр конвертер уже раскодировал и сравнил с исходником. Здесь проверяем, что нет
+    испорченных кадров, на месте все дорожки и совпадает длительность.
+    """
+    if result.worst_psnr is None:
+        return False, "Результат не сравнивался с исходником"
+    if result.worst_psnr < DAMAGED_PSNR:
+        return False, (f"Возможно, испорчен кадр на {format_eta(result.worst_time)} "
+                       f"(PSNR {result.worst_psnr:.1f} дБ)")
+    
+    info = get_video_info(output_path)
+    if not info:
+        return False, "ffprobe не смог прочитать выходной файл"
+    if info.codec != 'av2':
+        return False, f"Видеопоток не AV2, а {info.codec}"
+    if info.audio_count != source_info.audio_count:
+        return False, f"Аудиодорожек {info.audio_count} вместо {source_info.audio_count}"
+    if info.subtitle_count != source_info.subtitle_count:
+        return False, f"Субтитров {info.subtitle_count} вместо {source_info.subtitle_count}"
+    if info.duration == 0:
+        return False, "Не удалось определить длительность выходного файла"
+    
+    duration_diff = abs(info.duration - source_info.duration)
+    if duration_diff > duration_tolerance:
+        return False, (f"Длительность не совпадает: исходник {source_info.duration:.1f}с, "
+                       f"выход {info.duration:.1f}с")
+    return True, "OK"
+
+
+def format_size(size_bytes: int) -> str:
+    """Форматирование размера файла"""
+    for unit in ['Б', 'КБ', 'МБ', 'ГБ']:
+        if abs(size_bytes) < 1024.0:
+            return f"{size_bytes:.1f} {unit}"
+        size_bytes /= 1024.0
+    return f"{size_bytes:.1f} ТБ"
+
+
+def format_duration(seconds: float) -> str:
+    """Форматирование длительности"""
+    hours = int(seconds // 3600)
+    minutes = int((seconds % 3600) // 60)
+    secs = int(seconds % 60)
+    
+    if hours > 0:
+        return f"{hours}ч {minutes}м {secs}с"
+    elif minutes > 0:
+        return f"{minutes}м {secs}с"
+    else:
+        return f"{secs}с"
+
+
+def format_eta(seconds: float) -> str:
+    """Форматирование ETA в компактный вид HH:MM:SS или MM:SS"""
+    total = max(0, int(round(seconds)))
+    hours = total // 3600
+    minutes = (total % 3600) // 60
+    secs = total % 60
+    
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    else:
+        return f"{minutes:02d}:{secs:02d}"
+
+
+def print_video_info(info: VideoInfo):
+    """Вывод информации о видео"""
+    print(f"\n{Colors.BLUE}📹 Информация о видео:{Colors.RESET}")
+    print(f"   Файл: {Colors.BOLD}{info.path.name}{Colors.RESET}")
+    print(f"   Кодек: {info.codec}")
+    print(f"   Разрешение: {info.width}x{info.height}")
+    print(f"   FPS: {info.fps:.2f}")
+    print(f"   Битрейт: {info.bitrate} kbps")
+    print(f"   Длительность: {format_duration(info.duration)}")
+    print(f"   Размер: {format_size(info.size_bytes)}")
+
+
+def fields_of(line: str) -> dict[str, str]:
+    """Строка av2conv: слово и поля вида имя=значение"""
+    return dict(part.split('=', 1) for part in line.split()[1:] if '=' in part)
+
+
+def print_progress(fields: dict[str, str]):
+    """Полоса прогресса"""
+    done, total = int(fields['pictures']), max(int(fields['total']), 1)
+    fps = float(fields['fps'])
+    part = min(done / total, 1.0)
+    bar_width = 40
+    filled = int(bar_width * part)
+    bar = '█' * filled + '░' * (bar_width - filled)
+    eta = f" ETA {format_eta((total - done) / fps)}" if fps > 0 else ""
+    print(
+        f"\r   {Colors.CYAN}[{bar}] {int(part * 100):3d}%{eta} @ {fps:.1f} fps, "
+        f"{format_size(int(fields['bytes']))}{Colors.RESET}\033[K",
+        end='',
+        flush=True
+    )
+
+
+def convert_video(source_path: Path, output_path: Path, video_info: VideoInfo) -> ConversionResult:
+    """Перекодирование одного файла в AV2 через Docker"""
+    global current_process, current_container, conversion_state
+    # Хвост вывода, чтобы показать ошибку при сбое
+    log_tail = deque(maxlen=50)
+    size = video_info.size_bytes
+    
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    options = ['-q', str(quality), '--least', str(WORTHINESS_THRESHOLD)]
+    current_container = f"av2-{os.getpid()}"
+    cmd = docker_runner.convert_cmd(source_path, output_path, current_container, options)
+    conversion_state = ConversionState.IN_PROGRESS
+    print(f"\n{Colors.GREEN}▶ Начало конвертации (качество {quality})...{Colors.RESET}")
+    
+    result: dict[str, str] = {}
+    try:
+        current_process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding='utf-8',
+            errors='replace'
+        )
+        for line in current_process.stdout:
+            line = line.strip()
+            word = line.split(' ', 1)[0]
+            if word == 'progress':
+                print_progress(fields_of(line))
+            elif word == 'start':
+                fields = fields_of(line)
+                print(f"   {Colors.DIM}{fields['device'].replace('_', ' ')}, частей: {fields['parts']}, "
+                      f"одновременно: {fields['jobs']}{Colors.RESET}\n")
+            elif word == 'resume':
+                print(f"   {Colors.DIM}Продолжаю: {fields_of(line)['pictures']} кадров уже готово{Colors.RESET}")
+            elif word == 'mux':
+                print(f"\n   {Colors.DIM}Собираю файл со звуком и субтитрами...{Colors.RESET}")
+            elif word == 'done':
+                result = fields_of(line)
+            elif word != 'too_large':
+                log_tail.append(line)
+        returncode = current_process.wait()
+    except OSError as e:
+        conversion_state = ConversionState.FAILED
+        return ConversionResult(False, size, 0, f"Исключение: {e}")
+    finally:
+        current_process = None
+        current_container = None
+    
+    if returncode == 3:
+        conversion_state = ConversionState.COMPLETED
+        return ConversionResult(False, size, 0, "видео не стало бы заметно меньше", not_worth=True)
+    if returncode != 0 or not result or not output_path.exists():
+        conversion_state = ConversionState.FAILED
+        return ConversionResult(False, size, 0, '\n'.join(log_tail)[-4000:] or f"код {returncode}")
+    
+    for line in log_tail:
+        print(f"   {Colors.YELLOW}{line}{Colors.RESET}")
+    conversion_state = ConversionState.COMPLETED
+    return ConversionResult(
+        True, size, output_path.stat().st_size, "Успешно",
+        psnr=float(result['psnr']) if 'psnr' in result else None,
+        worst_psnr=float(result['worst']) if 'worst' in result else None,
+        worst_time=float(result.get('worst_time', 0))
+    )
+
+
+def print_result(result: ConversionResult, output_path: Path):
+    """Вывод результата конвертации"""
+    if result.success:
+        saved = result.source_size - result.output_size
+        saved_percent = (saved / result.source_size * 100) if result.source_size > 0 else 0
+        
+        print(f"\n{Colors.GREEN}{'═' * 60}{Colors.RESET}")
+        print(f"{Colors.GREEN}✓ КОНВЕРТАЦИЯ ЗАВЕРШЕНА УСПЕШНО{Colors.RESET}")
+        print(f"{Colors.GREEN}{'═' * 60}{Colors.RESET}")
+        print(f"\n   📁 Результат: {Colors.BOLD}{output_path}{Colors.RESET}")
+        print(f"\n   {Colors.BLUE}📊 Статистика:{Colors.RESET}")
+        print(f"   ┌─────────────────────────────────────────┐")
+        print(f"   │ Исходный размер:  {format_size(result.source_size):>15} │")
+        print(f"   │ Новый размер:     {format_size(result.output_size):>15} │")
+        print(f"   │{'─' * 41}│")
+        
+        if saved >= 0:
+            print(f"   │ {Colors.GREEN}💾 Сэкономлено:    {format_size(saved):>15} ({saved_percent:.1f}%){Colors.RESET} │")
+        else:
+            print(f"   │ {Colors.YELLOW}⚠ Увеличение:     {format_size(abs(saved)):>15} ({abs(saved_percent):.1f}%){Colors.RESET} │")
+        
+        print(f"   └─────────────────────────────────────────┘")
+        if result.psnr is not None:
+            print(f"   Сверено с исходником: PSNR {result.psnr:.1f} дБ, худший кадр {result.worst_psnr:.1f} дБ "
+                  f"на {format_eta(result.worst_time)}")
+            if result.worst_psnr < DAMAGED_PSNR:
+                print(f"   {Colors.RED}⚠ Этот кадр может быть испорчен, проверьте его.{Colors.RESET}")
+    elif result.not_worth:
+        print(f"\n{Colors.YELLOW}⏭ Пропуск: {result.message}{Colors.RESET}")
+    else:
+        print(f"\n{Colors.RED}✗ Ошибка конвертации: {result.message}{Colors.RESET}")
+
+
+def is_video_file(path: Path) -> bool:
+    """Проверка, является ли файл видео (mp4/mkv/m4v/mov/avi/webm)"""
+    return path.suffix.lower() in ['.mp4', '.mkv', '.m4v', '.mov', '.avi', '.webm']
+
+
+def get_video_files(directory: Path) -> list[Path]:
+    """Получение списка видеофайлов в директории (без рекурсии)"""
+    files = []
+    for f in directory.iterdir():
+        if f.is_file() and is_video_file(f):
+            files.append(f)
+    return sorted(files)
+
+
+def get_video_files_recursive(directory: Path) -> list[Path]:
+    """Рекурсивный поиск видеофайлов во всех подпапках"""
+    files = []
+    for f in directory.rglob('*'):
+        # В папках с частями лежат промежуточные файлы av2conv
+        is_part = any(parent.name.endswith(PARTS_SUFFIX) for parent in f.parents)
+        if f.is_file() and is_video_file(f) and not is_part:
+            files.append(f)
+    return sorted(files)
+
+
+async def analyze_files_for_conversion_async(
+    files: list[Path],
+    root_dir: Path,
+    max_workers: int = 0
+) -> tuple[list[FileToConvert], list[SkippedFile]]:
+    """
+    Асинхронный анализ файлов для Auto режима с параллельным запуском ffprobe.
+    Возвращает: (список файлов для конвертации, список пропущенных файлов)
+    
+    Args:
+        files: список путей к видеофайлам
+        root_dir: корневая директория для относительных путей
+        max_workers: максимальное количество параллельных ffprobe (0 = auto по CPU)
+    """
+    if max_workers <= 0:
+        max_workers = os.cpu_count() or 4
+    
+    total = len(files)
+    print(f"\n{Colors.DIM}Анализ {total} файлов (параллельно, до {max_workers} потоков)...{Colors.RESET}")
+    
+    # Счётчик прогресса с блокировкой
+    completed = 0
+    progress_lock = asyncio.Lock()
+    
+    # Семафор для ограничения параллелизма
+    semaphore = asyncio.Semaphore(max_workers)
+    
+    # Результаты анализа: (path, video_info или None, skip_reason или None)
+    AnalysisResult = tuple[Path, Optional[VideoInfo], Optional[str], int]
+    
+    async def analyze_one(file_path: Path) -> AnalysisResult:
+        """Анализ одного файла"""
+        nonlocal completed
+        
+        size_bytes = file_path.stat().st_size if file_path.exists() else 0
+        
+        # Быстрые проверки до ffprobe (не требуют семафора)
+        # Пропускаем файлы, которые уже являются результатом конвертации (-av2.mkv)
+        if file_path.stem.endswith('-av2') and file_path.suffix.lower() == '.mkv':
+            async with progress_lock:
+                completed += 1
+                print(f"\r{Colors.DIM}  Проанализировано: {completed}/{total}{Colors.RESET}", end='', flush=True)
+            return file_path, None, "уже конвертирован (-av2.mkv)", size_bytes
+        
+        # Проверяем, существует ли уже конвертированная версия рядом
+        output_path = generate_output_path(file_path, output_dir=None)
+        if output_path.exists():
+            async with progress_lock:
+                completed += 1
+                print(f"\r{Colors.DIM}  Проанализировано: {completed}/{total}{Colors.RESET}", end='', flush=True)
+            return file_path, None, f"уже есть {output_path.name}", size_bytes
+        
+        # Получаем информацию о видео (требует ffprobe, используем семафор)
+        async with semaphore:
+            video_info = await get_video_info_async(file_path)
+        
+        async with progress_lock:
+            completed += 1
+            print(f"\r{Colors.DIM}  Проанализировано: {completed}/{total}{Colors.RESET}", end='', flush=True)
+        
+        if not video_info:
+            return file_path, None, "не удалось прочитать", size_bytes
+        
+        # Пропускаем уже эффективные кодеки
+        if video_info.codec.lower() in SKIP_CODECS:
+            return file_path, None, f"уже {SKIP_CODECS[video_info.codec.lower()]}", video_info.size_bytes
+        
+        # Файл подходит для конвертации
+        return file_path, video_info, None, video_info.size_bytes
+    
+    # Запускаем все задачи параллельно
+    tasks = [analyze_one(f) for f in files]
+    results: list[AnalysisResult] = await asyncio.gather(*tasks)
+    
+    print()  # Новая строка после прогресса
+    
+    # Обрабатываем результаты
+    to_convert: list[FileToConvert] = []
+    to_skip: list[SkippedFile] = []
+    
+    for file_path, video_info, skip_reason, size_bytes in results:
+        if skip_reason is not None:
+            to_skip.append(SkippedFile(
+                path=file_path,
+                reason=skip_reason,
+                size_bytes=size_bytes
+            ))
+        elif video_info is not None:
+            output_path = generate_output_path(file_path, output_dir=None)
+            to_convert.append(FileToConvert(
+                path=file_path,
+                video_info=video_info,
+                output_path=output_path
+            ))
+    
+    return to_convert, to_skip
+
+
+def print_conversion_plan(
+    to_convert: list[FileToConvert],
+    to_skip: list[SkippedFile],
+    root_dir: Path
+) -> None:
+    """Вывод наглядного плана конвертации для Auto режима"""
+    
+    print(f"\n{Colors.CYAN}╔════════════════════════════════════════════════════════════╗{Colors.RESET}")
+    print(f"{Colors.CYAN}║  {Colors.BOLD}ПЛАН КОНВЕРТАЦИИ (Auto режим){Colors.RESET}{Colors.CYAN}                             ║{Colors.RESET}")
+    print(f"{Colors.CYAN}╚════════════════════════════════════════════════════════════╝{Colors.RESET}")
+    
+    print(f"\n📁 Корневая папка: {Colors.BOLD}{root_dir}{Colors.RESET}")
+    
+    # Файлы для конвертации
+    if to_convert:
+        total_size = sum(f.video_info.size_bytes for f in to_convert)
+        print(f"\n{Colors.GREEN}┌─ БУДУТ КОНВЕРТИРОВАНЫ ({len(to_convert)} файлов, ~{format_size(total_size)}):{Colors.RESET}")
+        
+        # Показываем первые 10 файлов
+        display_count = min(10, len(to_convert))
+        for i, f in enumerate(to_convert[:display_count]):
+            # Относительный путь от корня
+            try:
+                rel_path = f.path.relative_to(root_dir)
+            except ValueError:
+                rel_path = f.path.name
+            
+            prefix = "└─" if i == display_count - 1 and len(to_convert) <= 10 else "├─"
+            size_str = format_size(f.video_info.size_bytes)
+            print(f"{Colors.GREEN}│  {prefix} {rel_path} ({size_str}) → {f.output_path.name}{Colors.RESET}")
+        
+        if len(to_convert) > 10:
+            print(f"{Colors.GREEN}│  └─ ... и ещё {len(to_convert) - 10} файлов{Colors.RESET}")
+    else:
+        print(f"\n{Colors.YELLOW}┌─ НЕТ ФАЙЛОВ ДЛЯ КОНВЕРТАЦИИ{Colors.RESET}")
+    
+    # Пропущенные файлы
+    if to_skip:
+        total_skip_size = sum(f.size_bytes for f in to_skip)
+        print(f"\n{Colors.YELLOW}┌─ БУДУТ ПРОПУЩЕНЫ ({len(to_skip)} файлов, ~{format_size(total_skip_size)}):{Colors.RESET}")
+        
+        # Группируем по причинам
+        by_reason: dict[str, list[SkippedFile]] = {}
+        for f in to_skip:
+            by_reason.setdefault(f.reason, []).append(f)
+        
+        for reason, files in by_reason.items():
+            print(f"{Colors.YELLOW}│  ├─ {reason}: {len(files)} файлов{Colors.RESET}")
+    
+    # Предупреждение об удалении
+    if to_convert:
+        print(f"\n{Colors.RED}{Colors.BOLD}⚠ ПОСЛЕ УСПЕШНОЙ КОНВЕРТАЦИИ ИСХОДНИКИ БУДУТ УДАЛЕНЫ!{Colors.RESET}")
+        print(f"{Colors.YELLOW}  Обычные плееры пока не открывают AV2 в MKV: без исходника такой файл "
+              f"смотреть нечем, пока поддержка не появится.{Colors.RESET}")
+
+
+def run_auto_mode() -> None:
+    """Основной цикл Auto режима с рекурсивной конвертацией и удалением исходников"""
+    
+    while True:
+        # Запрос папки
+        print(f"\n{Colors.BOLD}Введите путь к папке для рекурсивной конвертации:{Colors.RESET}")
+        print(f"{Colors.DIM}(или 'q' для возврата в меню){Colors.RESET}")
+        
+        input_path_str = prompt_input("Путь")
+        
+        if input_path_str.lower() in ['q', 'quit', 'exit', 'в', 'выход', 'назад']:
+            return
+        
+        if not input_path_str:
+            print(f"{Colors.YELLOW}Путь не указан{Colors.RESET}")
+            continue
+        
+        input_path = Path(input_path_str).expanduser().resolve()
+        
+        if not input_path.exists():
+            print(f"{Colors.RED}Путь не существует: {input_path}{Colors.RESET}")
+            continue
+        
+        if not input_path.is_dir():
+            print(f"{Colors.RED}Путь должен быть папкой: {input_path}{Colors.RESET}")
+            continue
+        
+        # Рекурсивный поиск видеофайлов
+        print(f"\n{Colors.CYAN}🔍 Поиск видеофайлов...{Colors.RESET}")
+        all_files = get_video_files_recursive(input_path)
+        
+        if not all_files:
+            print(f"{Colors.YELLOW}Видеофайлы не найдены в папке и подпапках{Colors.RESET}")
+            continue
+        
+        print(f"{Colors.GREEN}Найдено видеофайлов: {len(all_files)}{Colors.RESET}")
+        
+        # Анализ файлов (асинхронный параллельный)
+        to_convert, to_skip = asyncio.run(
+            analyze_files_for_conversion_async(all_files, input_path)
+        )
+        
+        # Вывод плана
+        print_conversion_plan(to_convert, to_skip, input_path)
+        
+        if not to_convert:
+            print(f"\n{Colors.YELLOW}Нет файлов для конвертации.{Colors.RESET}")
+            continue
+        
+        # Подтверждение: исходники удаляются, поэтому Enter — это «нет»
+        if not prompt_yes_no(f"\n{Colors.YELLOW}Начать конвертацию?{Colors.RESET}", default=False):
+            print(f"{Colors.DIM}Отменено{Colors.RESET}")
+            continue
+        
+        # Обработка файлов
+        total_files = len(to_convert)
+        successful = 0
+        failed = 0
+        deleted = 0
+        validation_failed = 0
+        total_saved = 0
+        
+        for idx, file_info in enumerate(to_convert, 1):
+            print(f"\n{Colors.HEADER}{'═' * 60}{Colors.RESET}")
+            print(f"{Colors.HEADER}[{idx}/{total_files}] Обработка: {file_info.path.name}{Colors.RESET}")
+            print(f"{Colors.HEADER}{'═' * 60}{Colors.RESET}")
+            
+            print_video_info(file_info.video_info)
+            
+            # Конвертируем
+            result = convert_video(file_info.path, file_info.output_path, file_info.video_info)
+            print_result(result, file_info.output_path)
+            
+            if result.success:
+                successful += 1
+                total_saved += (result.source_size - result.output_size)
+                
+                # Валидация выходного файла перед удалением исходника
+                valid, validation_msg = validate_converted_file(
+                    file_info.output_path, file_info.video_info, result
+                )
+                
+                if not valid:
+                    validation_failed += 1
+                    print(f"{Colors.RED}⚠ Валидация не пройдена: {validation_msg}{Colors.RESET}")
+                    print(f"{Colors.YELLOW}   Исходник сохранён: {file_info.path.name}{Colors.RESET}")
+                    continue
+                
+                # Удаляем исходник только после успешной валидации
+                try:
+                    file_info.path.unlink()
+                    deleted += 1
+                    print(f"{Colors.GREEN}🗑 Исходник удалён: {file_info.path.name}{Colors.RESET}")
+                except OSError as e:
+                    print(f"{Colors.RED}⚠ Не удалось удалить исходник: {e}{Colors.RESET}")
+            elif result.not_worth:
+                to_skip.append(SkippedFile(file_info.path, result.message, result.source_size))
+            else:
+                failed += 1
+        
+        # Итоговая статистика
+        print(f"\n{Colors.CYAN}{'═' * 60}{Colors.RESET}")
+        print(f"{Colors.CYAN}📊 ИТОГОВАЯ СТАТИСТИКА (Auto режим){Colors.RESET}")
+        print(f"{Colors.CYAN}{'═' * 60}{Colors.RESET}")
+        print(f"   Всего в плане: {total_files}")
+        print(f"   {Colors.GREEN}✓ Успешно конвертировано: {successful}{Colors.RESET}")
+        if deleted > 0:
+            print(f"   {Colors.GREEN}🗑 Исходников удалено: {deleted}{Colors.RESET}")
+        if failed > 0:
+            print(f"   {Colors.RED}✗ Ошибок: {failed}{Colors.RESET}")
+        if validation_failed > 0:
+            print(f"   {Colors.YELLOW}⚠ Не прошли валидацию: {validation_failed}{Colors.RESET}")
+        if to_skip:
+            print(f"   {Colors.YELLOW}⏭ Пропущено: {len(to_skip)}{Colors.RESET}")
+        
+        if total_saved >= 0:
+            print(f"\n   {Colors.GREEN}💾 Всего сэкономлено: {format_size(total_saved)}{Colors.RESET}")
+        else:
+            print(f"\n   {Colors.YELLOW}⚠ Общее увеличение: {format_size(abs(total_saved))}{Colors.RESET}")
+        
+        print()
+
+
+def generate_output_path(input_path: Path, output_dir: Optional[Path] = None) -> Path:
+    """Генерация пути для выходного файла (контейнер MKV)"""
+    stem = input_path.stem
+    # Убираем существующий суффикс -av2 если есть
+    if stem.endswith('-av2'):
+        stem = stem[:-4]
+    
+    new_name = f"{stem}-av2.mkv"
+    
+    if output_dir:
+        return output_dir / new_name
+    else:
+        return input_path.parent / new_name
+
+
+def ensure_mkv_output_path(path: Path) -> Path:
+    """
+    Принудительно использовать контейнер MKV, даже если пользователь указал другое расширение.
+    """
+    if path.suffix.lower() != '.mkv':
+        new_path = path.with_suffix('.mkv')
+        print(f"{Colors.DIM}Используем безопасный контейнер MKV: {path.name} → {new_path.name}{Colors.RESET}")
+        return new_path
+    return path
+
+
+def prompt_input(prompt: str, default: str = "") -> str:
+    """Запрос ввода с поддержкой значения по умолчанию"""
+    if default:
+        full_prompt = f"{prompt} [{Colors.DIM}{default}{Colors.RESET}]: "
+    else:
+        full_prompt = f"{prompt}: "
+    
+    try:
+        value = input(full_prompt).strip()
+        return value if value else default
+    except EOFError:
+        return default
+
+
+def prompt_yes_no(prompt: str, default: bool = True) -> bool:
+    """Запрос да/нет"""
+    default_str = "Д/н" if default else "д/Н"
+    try:
+        answer = input(f"{prompt} [{default_str}]: ").strip().lower()
+        if not answer:
+            return default
+        return answer in ['y', 'yes', 'д', 'да', '1']
+    except EOFError:
+        return default
+
+
+def prompt_overwrite_choice(prompt: str, default: str = "n") -> str:
+    """
+    Подтверждение перезаписи с ускоренными вариантами (RU/EN):
+    'y/д' — перезаписать, 'n/н' — пропустить,
+    'all/a/в' — перезаписывать все, 'skip_all/s/п' — пропускать все.
+    Возвращает одно из: 'y', 'n', 'all', 'skip_all'.
+    """
+    default = default.lower()
+    if default not in {"y", "n", "all", "skip_all"}:
+        default = "n"
+    
+    default_hint = {
+        "y": "Д/н/в/п | Y/n/a/s",
+        "n": "д/Н/в/п | y/N/a/s",
+        "all": "д/н/В/п | y/n/A/s",
+        "skip_all": "д/н/в/П | y/n/a/S"
+    }[default]
+    
+    mapping = {
+        'y': 'y', 'д': 'y', 'd': 'y', 'yes': 'y',
+        'n': 'n', 'н': 'n', 'no': 'n',
+        'a': 'all', 'в': 'all', 'all': 'all',
+        's': 'skip_all', 'п': 'skip_all', 'skip': 'skip_all',
+        'sa': 'skip_all', 'skip_all': 'skip_all', 'skipall': 'skip_all'
+    }
+    
+    try:
+        answer = input(f"{prompt} [{default_hint}]: ").strip().lower()
+    except EOFError:
+        return default
+    
+    if not answer:
+        return default
+    
+    return mapping.get(answer, default)
+
+
+def prompt_mode_choice() -> str:
+    """
+    Выбор режима работы: Auto или Manual.
+    Возвращает 'auto' или 'manual'.
+    """
+    print(f"\n{Colors.BOLD}Выберите режим работы:{Colors.RESET}")
+    print(f"  {Colors.CYAN}1{Colors.RESET}. {Colors.BOLD}Auto{Colors.RESET}   — рекурсивная конвертация папки с удалением исходников")
+    print(f"  {Colors.CYAN}2{Colors.RESET}. {Colors.BOLD}Manual{Colors.RESET} — ручной выбор файлов/папки (без удаления)")
+    
+    while True:
+        try:
+            answer = input(f"\nВыберите [{Colors.DIM}1/2{Colors.RESET}]: ").strip().lower()
+        except EOFError:
+            return "manual"
+        
+        if answer in ['1', 'auto', 'a', 'а', 'авто']:
+            return "auto"
+        elif answer in ['2', 'manual', 'm', 'м', 'ручной', '']:
+            return "manual"
+        else:
+            print(f"{Colors.YELLOW}Введите 1 (Auto) или 2 (Manual){Colors.RESET}")
+
+
+def check_docker(update: bool = False):
+    """Проверка наличия Docker и образа, загрузка образа с Docker Hub"""
+    # Проверяем Docker
+    if not shutil.which('docker'):
+        print(f"{Colors.RED}Ошибка: Docker не найден. Установите Docker.{Colors.RESET}")
+        sys.exit(1)
+    
+    # Проверяем что Docker daemon запущен
+    result = subprocess.run(['docker', 'info'], capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"{Colors.RED}Ошибка: Docker daemon не запущен.{Colors.RESET}")
+        print(f"{Colors.DIM}Запустите: sudo systemctl start docker{Colors.RESET}")
+        sys.exit(1)
+    
+    # Проверяем наличие образа (или тянем)
+    print(f"{Colors.DIM}Проверка Docker образа {DOCKER_IMAGE}...{Colors.RESET}")
+    result = subprocess.run(
+        ['docker', 'image', 'inspect', DOCKER_IMAGE],
+        capture_output=True, text=True
+    )
+    if update or result.returncode != 0:
+        print(f"{Colors.YELLOW}Загружаем {DOCKER_IMAGE}...{Colors.RESET}")
+        pull_result = subprocess.run(
+            ['docker', 'pull', DOCKER_IMAGE],
+            capture_output=False
+        )
+        if pull_result.returncode != 0:
+            print(f"{Colors.RED}Ошибка загрузки образа.{Colors.RESET}")
+            sys.exit(1)
+    
+    print(f"{Colors.GREEN}✓ Docker готов{Colors.RESET}")
+
+
+def convert_files(
+    files_to_process: list[Path],
+    output_dir: Optional[Path],
+    output_path: Optional[Path],
+    overwrite_mode: str = "ask",  # ask | all_yes | all_no
+    can_ask: bool = True
+) -> bool:
+    """Конвертация списка файлов без удаления исходников. Возвращает, обошлось ли без ошибок."""
+    total_files = len(files_to_process)
+    successful = 0
+    failed = 0
+    total_saved = 0
+    skipped_files: list[tuple[Path, str]] = []
+    
+    for idx, file_path in enumerate(files_to_process, 1):
+        print(f"\n{Colors.HEADER}{'═' * 60}{Colors.RESET}")
+        print(f"{Colors.HEADER}[{idx}/{total_files}] Обработка: {file_path.name}{Colors.RESET}")
+        print(f"{Colors.HEADER}{'═' * 60}{Colors.RESET}")
+        
+        # Получаем информацию о видео
+        video_info = get_video_info(file_path)
+        
+        if not video_info:
+            print(f"{Colors.RED}Не удалось получить информацию о видео{Colors.RESET}")
+            failed += 1
+            continue
+        
+        # Пропускаем кодеки, которые уже не хуже
+        if video_info.codec.lower() in SKIP_CODECS:
+            codec_name = SKIP_CODECS[video_info.codec.lower()]
+            print(f"{Colors.YELLOW}⏭ Пропуск: файл уже в формате {codec_name}{Colors.RESET}")
+            skipped_files.append((file_path, codec_name))
+            continue
+        
+        print_video_info(video_info)
+        # Определяем выходной путь
+        if output_dir:
+            out_path = generate_output_path(file_path, output_dir)
+        else:
+            out_path = output_path  # Для одиночного файла
+        
+        if out_path == file_path:
+            print(f"{Colors.RED}Выходной файл совпадает с исходным{Colors.RESET}")
+            failed += 1
+            continue
+        
+        # Проверяем, не существует ли уже выходной файл
+        if out_path.exists():
+            if overwrite_mode == "all_no":
+                print(f"{Colors.DIM}Пропуск: {out_path.name} (выбрано 'пропускать все / skip all'){Colors.RESET}")
+                continue
+            elif overwrite_mode == "all_yes":
+                pass
+            else:
+                print(f"{Colors.YELLOW}Файл уже существует:{Colors.RESET} {out_path}")
+                print(f"{Colors.DIM}Варианты: д/y — перезаписать; н/n — пропустить; в/a — перезаписывать все; п/s — пропускать все.{Colors.RESET}")
+                choice = prompt_overwrite_choice(
+                    f"{Colors.YELLOW}Перезаписать файл {out_path.name}?{Colors.RESET}",
+                    default="n"
+                )
+                if choice == "all":
+                    overwrite_mode = "all_yes"
+                    print(f"{Colors.DIM}Выбрано: перезаписывать все последующие (all){Colors.RESET}")
+                elif choice == "skip_all":
+                    overwrite_mode = "all_no"
+                    print(f"{Colors.DIM}Выбрано: пропускать все последующие (skip all){Colors.RESET}")
+                
+                if choice in {"n", "skip_all"}:
+                    reason = "пропуск этого файла" if choice == "n" else "пропуск всех последующих"
+                    print(f"{Colors.DIM}Пропуск: {out_path.name} ({reason}){Colors.RESET}")
+                    continue
+        
+        # Конвертируем
+        result = convert_video(file_path, out_path, video_info)
+        print_result(result, out_path)
+        
+        if result.success:
+            successful += 1
+            total_saved += (result.source_size - result.output_size)
+        elif result.not_worth:
+            skipped_files.append((file_path, "Нецелесообразно"))
+        else:
+            failed += 1
+    
+    # Итоговая статистика для пакетной обработки
+    if total_files > 1:
+        print(f"\n{Colors.CYAN}{'═' * 60}{Colors.RESET}")
+        print(f"{Colors.CYAN}📊 ИТОГОВАЯ СТАТИСТИКА{Colors.RESET}")
+        print(f"{Colors.CYAN}{'═' * 60}{Colors.RESET}")
+        print(f"   Всего файлов: {total_files}")
+        print(f"   {Colors.GREEN}✓ Успешно: {successful}{Colors.RESET}")
+        if failed > 0:
+            print(f"   {Colors.RED}✗ Ошибок: {failed}{Colors.RESET}")
+        if skipped_files:
+            print(f"   {Colors.YELLOW}⏭ Пропущено: {len(skipped_files)}{Colors.RESET}")
+        
+        if total_saved >= 0:
+            print(f"\n   {Colors.GREEN}💾 Всего сэкономлено: {format_size(total_saved)}{Colors.RESET}")
+        else:
+            print(f"\n   {Colors.YELLOW}⚠ Общее увеличение: {format_size(abs(total_saved))}{Colors.RESET}")
+    
+    # Предложение скопировать пропущенные файлы
+    if can_ask and skipped_files and successful > 0 and output_dir:
+        print(f"\n{Colors.CYAN}{'─' * 60}{Colors.RESET}")
+        print(f"{Colors.BOLD}📁 Обнаружены пропущенные файлы:{Colors.RESET}")
+        for skip_path, skip_reason in skipped_files[:5]:
+            print(f"   • {skip_path.name} ({skip_reason})")
+        if len(skipped_files) > 5:
+            print(f"   ... и ещё {len(skipped_files) - 5}")
+        
+        print(f"\n{Colors.DIM}Скопировать их в выходную папку для полной коллекции?{Colors.RESET}")
+        if prompt_yes_no(f"{Colors.YELLOW}Копировать {len(skipped_files)} файл(ов)?{Colors.RESET}", default=False):
+            copied = 0
+            for skip_path, _ in skipped_files:
+                dest_path = output_dir / skip_path.name
+                try:
+                    if dest_path.exists():
+                        print(f"   {Colors.DIM}⏭ Пропуск (существует): {skip_path.name}{Colors.RESET}")
+                    else:
+                        shutil.copy2(str(skip_path), str(dest_path))
+                        print(f"   {Colors.GREEN}✓ Скопирован: {skip_path.name}{Colors.RESET}")
+                        copied += 1
+                except OSError as e:
+                    print(f"   {Colors.RED}✗ Ошибка копирования {skip_path.name}: {e}{Colors.RESET}")
+            
+            if copied > 0:
+                print(f"\n{Colors.GREEN}✓ Скопировано файлов: {copied}{Colors.RESET}")
+        else:
+            print(f"{Colors.DIM}Копирование отклонено{Colors.RESET}")
+    
+    return failed == 0
+
+
+def run_manual_mode() -> None:
+    """Ручной режим: выбор файлов/папки без удаления исходников"""
+    
+    while True:
+        # Запрос пути
+        print(f"\n{Colors.BOLD}Введите путь к файлу или папке с видео:{Colors.RESET}")
+        print(f"{Colors.DIM}(или 'q' для возврата в меню){Colors.RESET}")
+        
+        input_path_str = prompt_input("Путь")
+        
+        if input_path_str.lower() in ['q', 'quit', 'exit', 'в', 'выход', 'назад']:
+            return
+        
+        if not input_path_str:
+            print(f"{Colors.YELLOW}Путь не указан{Colors.RESET}")
+            continue
+        
+        input_path = Path(input_path_str).expanduser().resolve()
+        
+        if not input_path.exists():
+            print(f"{Colors.RED}Путь не существует: {input_path}{Colors.RESET}")
+            continue
+        
+        # Определяем файлы для обработки
+        files_to_process: list[Path] = []
+        output_dir: Optional[Path] = None
+        
+        if input_path.is_file():
+            if not is_video_file(input_path):
+                print(f"{Colors.RED}Файл не является видео (mp4/mkv/m4v/mov/avi/webm): {input_path}{Colors.RESET}")
+                continue
+            files_to_process = [input_path]
+            
+            # Предлагаем путь сохранения
+            default_output = generate_output_path(input_path)
+            print(f"\n{Colors.BOLD}Путь для сохранения:{Colors.RESET}")
+            output_str = prompt_input("Выходной файл", str(default_output))
+            output_path = Path(output_str).expanduser().resolve()
+            output_path = ensure_mkv_output_path(output_path)
+            
+            # Создаём директорию если нужно
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            
+        elif input_path.is_dir():
+            files_to_process = get_video_files(input_path)
+            
+            if not files_to_process:
+                print(f"{Colors.YELLOW}В папке нет видеофайлов (mp4/mkv/m4v/mov/avi/webm){Colors.RESET}")
+                continue
+            
+            print(f"\n{Colors.BLUE}Найдено видеофайлов: {len(files_to_process)}{Colors.RESET}")
+            for f in files_to_process[:5]:
+                print(f"   • {f.name}")
+            if len(files_to_process) > 5:
+                print(f"   ... и ещё {len(files_to_process) - 5}")
+            
+            # Предлагаем папку для сохранения
+            default_output_dir = input_path.parent / f"{input_path.name}-av2"
+            print(f"\n{Colors.BOLD}Папка для сохранения:{Colors.RESET}")
+            output_dir_str = prompt_input("Выходная папка", str(default_output_dir))
+            output_dir = Path(output_dir_str).expanduser().resolve()
+            output_dir.mkdir(parents=True, exist_ok=True)
+        
+        # Подтверждение
+        if not prompt_yes_no(f"\n{Colors.YELLOW}Начать конвертацию?{Colors.RESET}"):
+            print(f"{Colors.DIM}Отменено{Colors.RESET}")
+            continue
+        
+        convert_files(files_to_process, output_dir, output_path if not output_dir else None)
+        print()
+
+
+def parse_arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog='av2',
+        description='Перекодирует видео в AV2 на GPU (Vulkan, Docker). Без пути — интерактивный режим.',
+        epilog='Переменные: AV2_IMAGE — другой образ, AV2_GPU — часть названия видеокарты.'
+    )
+    parser.add_argument('path', nargs='?', type=Path, help='файл или папка с видео')
+    parser.add_argument('output', nargs='?', type=Path, help='выходной файл .mkv или папка')
+    parser.add_argument('-q', '--quality', type=int, default=DEFAULT_QUALITY, metavar='N',
+                        help=f'1..255, меньше — лучше и больше (по умолчанию {DEFAULT_QUALITY})')
+    parser.add_argument('-y', '--overwrite', action='store_true',
+                        help='перезаписывать готовые файлы (иначе они пропускаются)')
+    parser.add_argument('--pull', action='store_true', help='обновить образ с Docker Hub')
+    arguments = parser.parse_args()
+    if not 1 <= arguments.quality <= 255:
+        parser.error('качество должно быть от 1 до 255')
+    return arguments
+
+
+def run_command_line(arguments: argparse.Namespace) -> int:
+    """Конвертация пути из командной строки без вопросов"""
+    path = arguments.path.expanduser().resolve()
+    output = arguments.output.expanduser().resolve() if arguments.output else None
+    overwrite_mode = 'all_yes' if arguments.overwrite else 'all_no'
+    if path.is_file():
+        output_path = ensure_mkv_output_path(output or generate_output_path(path))
+        if output_path == path:
+            print(f"{Colors.RED}Выходной файл совпадает с исходным: {path}{Colors.RESET}")
+            return 1
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        ok = convert_files([path], None, output_path, overwrite_mode, can_ask=False)
+    elif path.is_dir():
+        files = get_video_files(path)
+        if not files:
+            print(f"{Colors.YELLOW}В папке нет видеофайлов: {path}{Colors.RESET}")
+            return 1
+        output_dir = output or path.parent / f"{path.name}-av2"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        ok = convert_files(files, output_dir, None, overwrite_mode, can_ask=False)
+    else:
+        print(f"{Colors.RED}Путь не существует: {path}{Colors.RESET}")
+        return 1
+    return 0 if ok else 1
+
+
+def main():
+    """Главная функция"""
+    # Устанавливаем обработчики сигналов
+    global quality
+    arguments = parse_arguments()
+    quality = arguments.quality
+    signal.signal(signal.SIGINT, signal_handler)
+    signal.signal(signal.SIGTERM, signal_handler)
+    
+    print_banner()
+    
+    # Проверяем Docker вместо локального ffmpeg
+    check_docker(arguments.pull)
+    
+    if arguments.path:
+        sys.exit(run_command_line(arguments))
+    
+    while True:
+        # Выбор режима работы
+        mode = prompt_mode_choice()
+        
+        if mode == "auto":
+            run_auto_mode()
+        else:
+            run_manual_mode()
+        
+        # После завершения режима спрашиваем о продолжении
+        print(f"\n{Colors.CYAN}{'─' * 60}{Colors.RESET}")
+        if not prompt_yes_no(f"{Colors.BOLD}Продолжить работу?{Colors.RESET}"):
+            print(f"\n{Colors.CYAN}До свидания!{Colors.RESET}")
+            break
+
+
+if __name__ == '__main__':
+    main()

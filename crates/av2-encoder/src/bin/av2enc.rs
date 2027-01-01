@@ -6,11 +6,11 @@
 //! encoded at the same time, `AV2_ENC_JOBS` at once (5 if it is missing). They have as many outputs,
 //! or one, which gets their streams one after another: this is for the parts of a long video.
 //! `AV2_ENC_GPU=1` plans blocks on the GPU, and `AV2_ENC_TRACE=1` prints how long each stage takes.
-use av2_dsp::plane::Plane;
-use av2_encoder::{Encoder, Picture, Settings};
+use av2_encoder::y4m::{read_header, read_picture};
+use av2_encoder::{Encoder, Settings};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -19,55 +19,6 @@ use std::time::Instant;
 static ALLOCATOR: av2_gpu::BlockCache = av2_gpu::BlockCache::new();
 
 type Error = Box<dyn std::error::Error>;
-
-/// The size and the bit depth of the pictures in a Y4M file.
-fn read_header(input: &mut impl BufRead) -> Result<(usize, usize, u8), Error> {
-    let mut line = String::new();
-    input.take(1000).read_line(&mut line)?;
-    let mut parts = line.split_whitespace();
-    if parts.next() != Some("YUV4MPEG2") {
-        return Err("not a Y4M file".into());
-    }
-    let (mut width, mut height, mut bit_depth) = (0, 0, 8);
-    for part in parts {
-        match part.split_at(1) {
-            ("W", value) => width = value.parse()?,
-            ("H", value) => height = value.parse()?,
-            ("C", "420" | "420jpeg" | "420mpeg2" | "420paldv") => {}
-            ("C", "420p10") => bit_depth = 10,
-            ("C", _) => return Err("only 4:2:0 with 8 or 10 bits is supported".into()),
-            _ => {}
-        }
-    }
-    if !(1..=65536).contains(&width) || !(1..=65536).contains(&height) {
-        return Err("the picture size is not supported".into());
-    }
-    Ok((width, height, bit_depth))
-}
-
-fn read_picture(
-    input: &mut impl BufRead,
-    (width, height, bit_depth): (usize, usize, u8),
-) -> Result<Option<Picture>, Error> {
-    let mut line = String::new();
-    input.take(1000).read_line(&mut line)?;
-    if line.is_empty() {
-        return Ok(None);
-    }
-    let bytes = if bit_depth > 8 { 2 } else { 1 };
-    let mut planes =
-        [0, 1, 1].map(|ss| Plane::new(width.div_ceil(1 << ss), height.div_ceil(1 << ss)));
-    for plane in &mut planes {
-        let mut row = vec![0; plane.width * bytes];
-        for y in 0..plane.height {
-            input.read_exact(&mut row)?;
-            for (sample, bytes) in plane.block_mut(0, y).iter_mut().zip(row.chunks(bytes)) {
-                *sample = bytes.iter().rev().fold(0, |value, &byte| value << 8 | u16::from(byte));
-            }
-        }
-    }
-    Ok(Some(Picture { width, height, planes }))
-}
 
 /// Encodes one file. Returns the number of pictures.
 fn encode(
