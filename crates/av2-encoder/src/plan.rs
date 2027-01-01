@@ -110,8 +110,7 @@ pub fn vectors(
         searches.iter().map(move |search| search.starts(at))
     };
     let pictures = [source].into_iter().chain(references.iter().copied());
-    let mut pass = device.plan();
-    let output = pass.run(&PlanInput {
+    let output = device.plan().run(&PlanInput {
         pictures: &pictures.map(std::slice::from_ref).collect::<Vec<_>>(),
         decoded: None,
         has_tip: false,
@@ -172,8 +171,7 @@ pub fn key_superblocks(
             step: 1,
             only_vectors: false,
         };
-        let mut pass = device.plan();
-        let output = stage("3k key: intra costs", || pass.run(&input))?;
+        let output = stage("3k key: intra costs", || device.plan().run(&input))?;
         let ways = if decoded.is_some() { WAYS } else { [1; 3] };
         let shape = |costs: &[[[f32; 2]; INTRA_MODES]]| {
             let costs = costs.iter().map(|costs| intra_cost(costs, quant.lambda)).collect();
@@ -181,7 +179,6 @@ pub fn key_superblocks(
         };
         let shapes: Vec<Shape> =
             output.intra_costs.par_chunks(areas.list.len()).map(shape).collect();
-        drop(pass);
         let schedule = stage("3k key: schedule", || Schedule::new(source, &shapes));
         let input = TrialInput {
             source,
@@ -318,9 +315,8 @@ pub fn superblocks(
     numbers.tip_bits = bits.tip();
     (numbers.intra_bits, numbers.intra_most) = (INTRA_BITS, 1.0 + INTRA_MARGIN);
     numbers.divided_bits = DIVIDED_BITS;
-    let mut pass = device.plan();
     let output = stage("3a plan inter: device", || {
-        pass.run(&PlanInput {
+        device.plan().run(&PlanInput {
             pictures: &pictures,
             decoded: None,
             has_tip: tip.is_some(),

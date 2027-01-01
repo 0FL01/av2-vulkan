@@ -183,7 +183,8 @@ struct Passes {
 }
 
 impl Passes {
-    /// A plan that no other frame uses, if there is one
+    /// A plan that no other frame uses, if there is one. Tasks of the thread pool wait for it, so
+    /// nothing may use the pool while it is locked.
     fn plan(&self) -> MutexGuard<'_, PlanPass> {
         let free = self.plans.iter().find_map(|plan| plan.try_lock().ok());
         free.unwrap_or_else(|| lock(&self.plans[0]))

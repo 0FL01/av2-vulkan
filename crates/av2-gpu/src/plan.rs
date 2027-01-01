@@ -147,15 +147,15 @@ pub struct PlanInput<'a> {
 }
 
 /// The results for each superblock and area
-pub struct PlanOutput<'a> {
+pub struct PlanOutput {
     /// For each reference
-    pub found: &'a [Found],
-    pub pairs: &'a [Pair],
-    pub costs: &'a [[f32; KINDS]],
+    pub found: Vec<Found>,
+    pub pairs: Vec<Pair>,
+    pub costs: Vec<[f32; KINDS]>,
     /// For the two best references
-    pub warps: &'a [[Warp; 2]],
+    pub warps: Vec<[Warp; 2]>,
     /// Of luma and of chroma
-    pub intra_costs: &'a [[[f32; 2]; INTRA_MODES]],
+    pub intra_costs: Vec<[[f32; 2]; INTRA_MODES]>,
     /// How long the device took for each of [`PLAN_PARTS`], if it can tell
     pub times: Option<[Duration; PLAN_PARTS.len()]>,
     /// How long the host took to prepare the buffers
@@ -223,7 +223,7 @@ impl PlanPass {
         })
     }
 
-    pub fn run(&mut self, input: &PlanInput) -> Result<PlanOutput<'_>> {
+    pub fn run(&mut self, input: &PlanInput) -> Result<PlanOutput> {
         let began = Instant::now();
         let context = self.context.clone();
         let depth = input.bit_depth;
@@ -430,11 +430,11 @@ impl PlanPass {
         // Without references, only the intra modes have results.
         let results = if references == 0 || input.only_vectors { 0 } else { count };
         let mut output = PlanOutput {
-            found: found.host.slice(count * references)?,
-            pairs: pairs.host.slice(results)?,
-            costs: costs.host.slice(results)?,
-            intra_costs: modes.host.slice(if input.only_vectors { 0 } else { count })?,
-            warps: warps.host.slice(results)?,
+            found: found.host.slice(count * references)?.to_vec(),
+            pairs: pairs.host.slice(results)?.to_vec(),
+            costs: costs.host.slice(results)?.to_vec(),
+            intra_costs: modes.host.slice(if input.only_vectors { 0 } else { count })?.to_vec(),
+            warps: warps.host.slice(results)?.to_vec(),
             times: None,
             host_time: prepared,
         };
