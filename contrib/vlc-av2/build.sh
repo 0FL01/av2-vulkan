@@ -13,6 +13,6 @@ out=${CARGO_TARGET_DIR:-target}/vlc
 cargo build --release --target-dir "$out" -p av2-ffi --no-default-features --features vlc,gpu
 mkdir -p "$out/plugins"
 "${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror -fPIC -shared -DMODULE_STRING='"av2"' \
-    $("${pc[@]}" --cflags vlc-plugin) -Icrates/av2-ffi/include contrib/vlc-av2/{av2,demux}.c \
+    $("${pc[@]}" --cflags vlc-plugin) -Icrates/av2-ffi/include contrib/vlc-av2/{av2,demux,matroska}.c \
     "$out/release/libav2.a" -Wl,--exclude-libs,ALL -Wl,-z,defs $("${pc[@]}" --libs vlc-plugin) \
     -lpthread -ldl -lm -s -o "$out/plugins/libav2_plugin.so"

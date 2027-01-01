@@ -1,7 +1,8 @@
 # AV2 Vulkan and CPU playback in VLC 3 (Linux)
 
-One external `libav2_plugin.so` contains a demuxer and a video decoder. It
-statically links `av2-ffi` with `--no-default-features --features vlc,gpu`.
+One external `libav2_plugin.so` contains the video decoder, raw/IVF demuxer
+and Matroska track adapter. It statically links `av2-ffi` with
+`--no-default-features --features vlc,gpu`.
 It prefers a hardware Vulkan 1.3 compute device. If the driver or device is
 unavailable at open, or only software Vulkan is found, it uses the CPU decoder.
 No VLC source changes, FFmpeg patch or separate `libav2.so` are needed.
@@ -16,7 +17,7 @@ From the repository root with Rust 1.95+, a C compiler, pkg-config, Flatpak and
 contrib/vlc-av2/bundle.sh
 flatpak install --user ./target/vlc/org.videolan.VLC.Plugin.av2.flatpak
 flatpak run org.videolan.VLC --list | grep ' av2 '
-flatpak run org.videolan.VLC /path/to/clip.obu
+flatpak run org.videolan.VLC /path/to/clip.mkv
 ```
 
 Quit any running VLC instance first. The bundle installs a per-user extension,
@@ -64,20 +65,40 @@ that happens. The parser acknowledges all OBUs, including those without a
 picture. The same bound applies after seeking. Other GPU clients retain the
 normal asynchronous behavior unless they opt in to `with_output_delay`.
 
-## Formats and timing
+## Matroska with audio and subtitles
+
+Open the `.mkv` produced by [av2conv](../../docs/convert.md) directly. No
+transcoding, extraction or FPS override is needed. The plugin recognizes one
+`V_AV2` video track with `av2C` version 0 and a sequence header in CodecPrivate.
+It restores the omitted temporal delimiters and uses the container timestamps,
+including variable frame rates and reordered pictures. Audio, subtitles, cues,
+chapters, attachments and track selection stay with VLC's native Matroska
+module. Use VLC's **Audio Track** and **Subtitle Track** menus as usual.
+
+The Flathub build includes the required `mkv` demuxer. For native installations,
+check `vlc --list` for `mkv` and install the distribution's Matroska module if
+missing. In verbose logs VLC 3 may print ``unknown codec id=`V_AV2'`` during
+its initial scan. The adapter supplies the missing track format at registration;
+look for `AV2 Matroska: native demux` and `using video decoder module "av2"`.
+
+The probe reads up to 8 MiB for Tracks before the first Cluster. It declines
+other mappings, including ambiguous multiple video tracks. The mapping used
+by this project is provisional; this is not support for AV2 in MP4.
+
+## Other formats and timing
 
 - AV2 v1.0.0 length-prefixed raw OBUs with an initial temporal delimiter or
   sequence header, and IVF (`DKIF`/`AV02`) with one complete unit per packet.
-  Detection checks the AV2 sequence header, not the filename. No audio,
-  MP4/Matroska track mapping or AV2 encoding. VLC's file chooser may require
+  Detection checks the AV2 sequence header, not the filename. These two formats
+  carry video only. VLC's file chooser may require
   **All files**. Drag and drop works independently of file associations.
 - Raw OBU has no packet PTS. The decoder dates frames in presentation order,
   not decode order. `--av2-fps=23.976` overrides the initial content timing;
   absent both, the fallback is 25 fps. IVF uses the container clock and PTS
   relative to the first timestamp. Rates from 0.1 to 1000 Hz are supported.
 - 8/10/12-bit planar gray, 4:2:0, 4:2:2 and 4:4:4 on little-endian hosts.
-  Maximum unit size is 64 MiB, maximum frame area 8192 × 4320 pixels.
-- Fast-seek inputs are scanned at open for duration and seek offsets. Seeking
+  Maximum raw/IVF unit size is 64 MiB, maximum frame area 8192 × 4320 pixels.
+- Fast-seek raw and IVF inputs are scanned at open for duration and seek offsets. Seeking
   replays from a closed-loop key with a sequence header, or from the beginning
   if needed. Other inputs play linearly. High resolutions can be slower than
   real time on the scalar CPU decoder; try `--rate=0.4` for slow playback.
@@ -109,3 +130,20 @@ This streams VLC's YUV output through a pipe, with normal late-frame dropping
 and no GUI. It checks hardware selection, time from first to last frame and VLC
 warnings. The CPU reference runs separately, after timing. This measures the
 playback path including GPU readback, not peak decoder or GUI rendering speed.
+
+For an `av2conv` MKV with audio and subtitles (at least eight seconds, with
+non-silent audio), check PCM callbacks, track selection, pause and seeking:
+
+```sh
+flatpak run --command=python3 --env=VLC_PLUGIN_PATH= org.videolan.VLC \
+    -B "$PWD/contrib/vlc-av2/tracks.py" "$PWD/clip.mkv"
+```
+
+To check paced 8-bit constant-rate MKV playback with decoded audio and compare
+video frames, first remux the video alone to IVF using the patched `ffmpeg`
+from the conversion image. This extraction is for the test oracle only.
+
+```sh
+ffmpeg -i clip.mkv -map 0:v:0 -c copy reference.ivf
+python3 contrib/vlc-av2/realtime.py --audio-track 0 --reference reference.ivf clip.mkv
+```

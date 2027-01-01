@@ -88,9 +88,12 @@ of the work as possible; the CPU only keeps what pays there.
   `vlc`). Raw timestamps follow output order, not coded packet order. Preserve bounded
   GPU lookahead: VLC starts its clock when the input FIFO empties. See the plugin README
   for libVLC YUV tests, Flatpak packaging and the paced Vulkan check (`realtime.py`).
+  For `av2conv` MKV, `matroska.c` maps the validated `V_AV2` track at `es_out_Add`;
+  leave audio, subtitles and cues with VLC. Reserve the `mka` shortcut for delegation
+  to the stock module. Test track switching and seeks with `tracks.py`.
   For deployment, install the bundle with `flatpak install --system --noninteractive`
   when authorized; otherwise use `--user` and report the scope. Keep a bundle copy in
-  `${XDG_DATA_HOME:-$HOME/.local/share}/av2-vulkan/` outside the checkout. Verify both
+  `${XDG_DATA_HOME:-$HOME/.local/share}/av2-vulkan/` outside the checkout. Verify all three
   modules with `flatpak run org.videolan.VLC --list` without `VLC_PLUGIN_PATH`. Never
   deploy via a symlink into the repo or record host-specific details here.
 - `contrib/ffmpeg-av2/` — FFmpeg `FFCodec` decoder (`libav2dec.c`, modeled on

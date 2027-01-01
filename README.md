@@ -39,7 +39,8 @@ scaled references, and all prediction tools for inter blocks.
 - `crates/av2-convert`: `av2conv`, which converts video files to AV2 in Matroska.
 - `docker`: an image with `av2conv`, and the patch for its FFmpeg.
 - `scripts/av2`: converts files and directories with that image.
-- [`contrib/vlc-av2`](contrib/vlc-av2/README.md): external VLC 3 Vulkan/CPU playback plugin for raw OBU and IVF (native Linux and Flatpak).
+- [`contrib/vlc-av2`](contrib/vlc-av2/README.md): external VLC 3 Vulkan/CPU playback plugin
+  for `av2conv` Matroska with audio and subtitles, raw OBU and IVF (Linux and Flatpak).
 - `contrib/ffmpeg-av2`: FFmpeg `FFCodec` decoder (`libav2dec.c`, zero-copy
   `AVBufferRef` + packed 8-bit) and encoder (`libav2enc.c`) wrappers, plus a
   TU-framed `av2obu` demuxer/muxer patch for FFmpeg 7.1.

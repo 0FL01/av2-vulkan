@@ -37,6 +37,10 @@ distance between levels. 8 bits stay 8 bits. 4:2:2 and 4:4:4 become 4:2:0.
 
 ## AV2 in Matroska
 
+The [VLC 3 plugin](../contrib/vlc-av2/README.md) plays the resulting MKV directly,
+with the original timing, selectable audio and subtitles. It uses VLC's own
+Matroska demuxer; the patched FFmpeg is not needed for playback.
+
 There is no official mapping yet. This one follows that of AV1, with the contents that the
 [draft for MP4](https://github.com/AOMediaCodec/av2-isobmff) of the Alliance for Open Media has (as of
 December 2026):

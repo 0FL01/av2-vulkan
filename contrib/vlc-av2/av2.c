@@ -42,6 +42,11 @@ vlc_module_begin()
     set_callbacks(OpenDemux, CloseDemux)
     set_subcategory(SUBCAT_INPUT_DEMUX)
     add_float_with_range("av2-fps", 0., 0., 1000., "Raw AV2 frame rate (0: automatic)", NULL, false)
+    add_submodule()
+    set_description("AV2 Matroska track support")
+    set_capability("demux", 60)
+    add_shortcut("mkv", "av2mkv")
+    set_callbacks(OpenMatroska, CloseMatroska)
 vlc_module_end()
 
 struct decoder_sys_t
@@ -50,6 +55,7 @@ struct decoder_sys_t
     uint32_t sar_num, sar_den;
     uint8_t primaries, transfer, matrix, full_range;
     bool format_set;
+    bool configured;
     int width;
     int height;
     int bpc;
@@ -125,6 +131,25 @@ static int UpdateFormat(decoder_t *dec, const Av2Picture *pic)
         v->i_sar_num = pic->sar_num;
         v->i_sar_den = pic->sar_den;
     }
+    if (dec->fmt_in.i_extra)
+    {
+        const video_format_t *in = &dec->fmt_in.video;
+        if (in->primaries != COLOR_PRIMARIES_UNDEF)
+            v->primaries = in->primaries;
+        if (in->transfer != TRANSFER_FUNC_UNDEF)
+            v->transfer = in->transfer;
+        if (in->space != COLOR_SPACE_UNDEF)
+            v->space = in->space;
+        v->b_color_range_full = in->b_color_range_full;
+        v->chroma_location = in->chroma_location;
+        v->mastering = in->mastering;
+        v->lighting = in->lighting;
+        if (in->i_sar_num && in->i_sar_den)
+        {
+            v->i_sar_num = in->i_sar_num;
+            v->i_sar_den = in->i_sar_den;
+        }
+    }
     p_sys->width = pic->width;
     p_sys->height = pic->height;
     p_sys->bpc = pic->bpc;
@@ -172,7 +197,22 @@ static int Decode(decoder_t *dec, block_t *block)
         if (date_Get(&p_sys->display) == VLC_TICK_INVALID)
             date_Set(&p_sys->display, block->i_dts);
         int64_t pts = block->i_pts != VLC_TICK_INVALID ? block->i_pts : AV2_NOPTS_VALUE;
-        int res = av2_send_data_with_pts(p_sys->dec, block->p_buffer, block->i_buffer, pts, NULL);
+        int res = AV2_OK;
+        if (dec->fmt_in.i_extra)
+        {
+            /* Matroska stores the sequence in av2C and omits the temporal
+             * delimiter of each block. Restore it without copying the block. */
+            static const uint8_t delimiter[] = { 1, 8 };
+            if (!p_sys->configured)
+            {
+                res = av2_send_data(p_sys->dec, dec->fmt_in.p_extra, dec->fmt_in.i_extra);
+                p_sys->configured = res == AV2_OK;
+            }
+            if (res == AV2_OK)
+                res = av2_send_data_with_pts(p_sys->dec, delimiter, sizeof(delimiter), pts, NULL);
+        }
+        if (res == AV2_OK)
+            res = av2_send_data_with_pts(p_sys->dec, block->p_buffer, block->i_buffer, pts, NULL);
         if (res == AV2_ERROR)
         {
             const char *err = av2_last_error(p_sys->dec);
@@ -247,6 +287,7 @@ static void FlushDecoder(decoder_t *dec)
     if (p_sys->dec)
         av2_decoder_flush(p_sys->dec);
     p_sys->format_set = false;
+    p_sys->configured = false;
     date_Set(&p_sys->display, VLC_TICK_INVALID);
 }
 

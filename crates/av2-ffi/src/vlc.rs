@@ -1,5 +1,7 @@
 //! Private ABI for contrib/vlc-av2. Scan a borrowed VLC peek buffer without
 //! consuming bytes (other demuxers must still be able to probe on failure).
+mod matroska;
+
 use av2_bitstream::{Error, Obu, ObuType::*, Result, leb128};
 
 #[derive(Default)]

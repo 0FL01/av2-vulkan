@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 import time
+import wave
 
 
 def frames(stream, size, framed):
@@ -25,10 +26,15 @@ def frames(stream, size, framed):
         yield hashlib.sha256(data).digest()
 
 
-def playback(path, fps):
+def playback(path, fps, audio, track):
     args = ['flatpak', 'run', 'org.videolan.VLC', '--no-one-instance', '-I', 'dummy',
-            '--no-video-title-show', '--no-osd', '--no-audio', '--vout=yuv',
+            '--no-video-title-show', '--no-osd', '--no-spu', '--vout=yuv',
             '--yuv-file=/dev/stdout', '--play-and-exit', '-vvv']
+    if audio:
+        args.extend(['--aout=afile', '--audiofile-format=s16', '--audiofile-channels=2',
+                     f'--audiofile-file={audio}', f'--audio-track={track}'])
+    else:
+        args.append('--no-audio')
     if fps:
         args.append(f'--av2-fps={fps}')
     started = time.monotonic()
@@ -56,13 +62,21 @@ def playback(path, fps):
     if not device or not queued:
         raise RuntimeError('VLC did not use the Vulkan AV2 decoder')
     late = text.count('too late to be displayed')
-    actual = (len(hashes) - 1) / (last - first)
+    count = int(queued[1])
+    actual = (count - 1) / (last - first)
     print(f'{device[1]}: {w}x{h}, startup {first-started:.3f}s, {actual:.3f}/{num/den:.3f} fps')
     print(f'Queued {queued[1]}, YUV output {len(hashes)}, late drops {late}')
+    if audio:
+        with wave.open(str(audio)) as pcm:
+            seconds = pcm.getnframes() / pcm.getframerate()
+            print(f'PCM track {track}: {seconds:.3f}s at {pcm.getframerate()} Hz')
+            if not seconds or not any(any(block) for block in iter(lambda: pcm.readframes(4096), b'')):
+                raise RuntimeError('No non-silent PCM samples')
+    # VLC may repaint the final picture while the audio drains.
     if (late or 'buffer deadlock prevented' in text or actual < .99 * num / den
-            or len(hashes) != int(queued[1])):
+            or len(hashes) < count or any(h != hashes[count-1] for h in hashes[count:])):
         raise RuntimeError('Playback missed its real-time target')
-    return size, hashes, int(queued[1])
+    return size, hashes[:count], count
 
 
 def main():
@@ -70,11 +84,18 @@ def main():
     parser.add_argument('clip', type=Path)
     parser.add_argument('--fps', type=float, help='override raw OBU frame rate')
     parser.add_argument('--compare', action='store_true', help='also verify every frame with av2dec')
+    parser.add_argument('--reference', type=Path, help='compare MKV against a remuxed IVF file')
+    parser.add_argument('--audio-track', type=int, help='decode this zero-based track to temporary PCM')
     args = parser.parse_args()
-    size, hashes, queued = playback(args.clip, args.fps)
-    if args.compare:
+    if args.audio_track is not None:
+        cache = Path.home() / '.var/app/org.videolan.VLC/cache'
+        with tempfile.TemporaryDirectory(dir=cache) as tmp:
+            size, hashes, queued = playback(args.clip, args.fps, Path(tmp) / 'audio.wav', args.audio_track)
+    else:
+        size, hashes, queued = playback(args.clip, args.fps, None, None)
+    if args.compare or args.reference:
         binary = Path(__file__).resolve().parents[2] / 'target/release/av2dec'
-        with subprocess.Popen([binary, args.clip, '-'], stdout=subprocess.PIPE) as dec:
+        with subprocess.Popen([binary, args.reference or args.clip, '-'], stdout=subprocess.PIPE) as dec:
             expected = list(frames(dec.stdout, size, False))
             if dec.wait() or queued != len(expected) or hashes != expected:
                 raise RuntimeError(f'VLC output differs from av2dec ({len(expected)} frames)')
