@@ -6,7 +6,7 @@ use av2_bitstream::ref_frame::TIP;
 use av2_bitstream::{Motion, WarpParams};
 use av2_dsp::inter::SUBPEL_FILTERS;
 use av2_dsp::plane::Plane;
-use av2_gpu::{MeBlock, MotionPass, RADIUS, SMALL_RADIUS};
+use av2_gpu::{MeBlock, MotionPass, NOWHERE, RADIUS, SMALL_RADIUS, STEP, stored_len};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::sync::{Mutex, OnceLock};
@@ -141,6 +141,20 @@ fn sad(a: &[u16], a_stride: usize, b: &[u16], b_stride: usize, (w, h): (usize, u
     .sum()
 }
 
+/// The squared errors of 8 bits of the samples
+fn squares(
+    a: &[u16],
+    a_stride: usize,
+    b: &[u16],
+    b_stride: usize,
+    (w, h): (usize, usize),
+    shift: u32,
+) -> u32 {
+    let rows = a.chunks(a_stride).zip(b.chunks(b_stride)).take(h);
+    let square = |(&a, &b): (&u16, &u16)| u32::from((a >> shift).abs_diff(b >> shift)).pow(2);
+    rows.map(|(a, b)| a[..w].iter().zip(&b[..w]).map(square).sum::<u32>()).sum()
+}
+
 /// The filter for a fraction in units of 1/8
 fn filter(phase: usize) -> [i32; 8] {
     SUBPEL_FILTERS[0][16 / PHASES * phase].map(i32::from)
@@ -225,6 +239,11 @@ impl Reference {
         let max = (1 << bit_depth) - 1;
         let (small, rows) = Default::default();
         Self { size, max, whole, small, rows, phases: Vec::new() }
+    }
+
+    /// How many bits samples have besides 8
+    fn shift(&self) -> u32 {
+        (self.max + 1).ilog2() - 8
     }
 
     /// A quarter of the size, with a border
@@ -437,11 +456,12 @@ impl<'a> Search<'a> {
             Some(pass) => starts_on_device(pass, references, source)?,
             None => {
                 let starts = |reference: &&Reference| {
-                    let near = (0..count).into_par_iter().map(|i| {
+                    let near = |(i, far): (usize, Mv)| {
                         let at = (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
-                        near(reference, source, at)
-                    });
-                    near.zip(far(reference, source)).map(|(near, far)| [near, far]).collect()
+                        [([0; 2], STEP), (far, 1)].map(|around| near(reference, source, at, around))
+                    };
+                    let far = far(reference, source).into_par_iter().take(count);
+                    far.enumerate().map(near).collect()
                 };
                 references.iter().map(starts).collect()
             }
@@ -617,26 +637,33 @@ impl Search<'_> {
     }
 }
 
-/// The best vector of a superblock among those of an even number of samples up to [`RADIUS`].
-fn near(reference: &Reference, source: &Plane, at: (usize, usize)) -> Mv {
+/// The best whole vector of a superblock up to [`RADIUS`] times `distance` around one
+fn near(
+    reference: &Reference,
+    source: &Plane,
+    at: (usize, usize),
+    (around, distance): (Mv, u32),
+) -> Mv {
     let block = &source.data[at.1 * source.stride + at.0..];
     // Every fourth row is enough to compare.
     let (step, size) = (SUPERBLOCK / 16, (SUPERBLOCK, 16));
-    let radius = RADIUS as i32;
-    let mut best = (u32::MAX, [0; 2]);
-    for row in (-radius..=radius).step_by(2) {
-        for col in (-radius..=radius).step_by(2) {
-            let mv = [row * 8, col * 8];
-            let samples = &reference.whole.data
-                [reference.whole.index(at.0 as i32 + col, at.1 as i32 + row)..];
-            let stride = step * reference.whole.stride;
-            let sad = sad(block, step * source.stride, samples, stride, size);
-            if sad < best.0 {
-                best = (sad, mv);
-            }
-        }
-    }
-    best.1
+    let center = around.map(|v| v >> 3);
+    let error = |[row, col]: [i32; 2]| {
+        let (x, y) = (at.0 as i32 + center[1] + col, at.1 as i32 + center[0] + row);
+        let samples = &reference.whole.data[reference.whole.index(x, y)..];
+        let strides = (step * source.stride, step * reference.whole.stride);
+        squares(block, strides.0, samples, strides.1, size, reference.shift())
+    };
+    let [row, col] = best_movement(RADIUS as i32, distance as i32, error);
+    [(center[0] + row) * 8, (center[1] + col) * 8]
+}
+
+/// The movement with the smallest error, among those with up to `radius` times `distance`. Small ones are better if nothing else differs.
+fn best_movement(radius: i32, distance: i32, error: impl Fn([i32; 2]) -> u32) -> [i32; 2] {
+    let row = |row| (-radius..radius).map(move |col| [row * distance, col * distance]);
+    let rows = (-radius..radius).flat_map(row);
+    let cost = |by: &[i32; 2]| 16 * error(*by) + by[0].unsigned_abs() + by[1].unsigned_abs();
+    rows.min_by_key(cost).unwrap_or_default()
 }
 
 /// [`near`] and [`far`] for all superblocks
@@ -650,26 +677,34 @@ fn starts_on_device(
     let mut planes = vec![&source.data[..], &small[..]];
     // Where the planes of each reference begin
     let mut starts = Vec::new();
-    let mut end = source.data.len() + small.len();
+    let small_start = stored_len(source.data.len());
+    let mut end = small_start + stored_len(small.len());
     for reference in references {
         let of_reference = [&reference.whole.data[..], reference.small()];
         starts.push(end);
-        end += of_reference.iter().map(|plane| plane.len()).sum::<usize>();
+        end += of_reference.iter().map(|plane| stored_len(plane.len())).sum::<usize>();
         planes.extend(of_reference);
     }
     let index = SMALL_BORDER * small_stride + SMALL_BORDER;
-    let mut blocks: Vec<MeBlock> = Vec::new();
-    for is_small in [false, true] {
+    let in_frame = source.height / SUPERBLOCK * (source.width / SUPERBLOCK);
+    let count = references.len() * in_frame;
+    let mut blocks: Vec<MeBlock> = Vec::with_capacity(3 * count);
+    // Small pictures, then around no movement and around what small pictures have
+    for part in 0..3 {
+        let is_small = part == 0;
         for (reference, start) in references.iter().zip(&starts) {
             let samples = &reference.whole;
             let (size, cur, reference, strides) = if is_small {
-                let start = start + samples.data.len() + index;
-                (COARSE_BLOCK, source.data.len(), start, (source.width / 4, small_stride))
+                let start = start + stored_len(samples.data.len()) + index;
+                (COARSE_BLOCK, small_start, start, (source.width / 4, small_stride))
             } else {
                 (SUPERBLOCK, 0, start + samples.index(0, 0), (source.stride, samples.stride))
             };
+            // The rows of the source begin at words on the device.
+            assert!(strides.0.is_multiple_of(4));
             for row in 0..source.height / SUPERBLOCK {
                 for column in 0..source.width / SUPERBLOCK {
+                    let i = blocks.len();
                     blocks.push(MeBlock {
                         cur_base: cur as u32,
                         ref_base: reference as u32,
@@ -677,22 +712,20 @@ fn starts_on_device(
                         by: (row * size) as u32,
                         cur_stride: strides.0 as u32,
                         ref_stride: strides.1 as u32,
-                        dst: 3 * blocks.len() as u32,
+                        dst: 2 * i as u32,
+                        around: if part == 2 { 2 * (i - 2 * count) as u32 } else { NOWHERE },
                     });
                 }
             }
         }
     }
-    let mut results = vec![0; 3 * blocks.len()];
-    let count = blocks.len() / 2;
+    let mut results = vec![0; 2 * blocks.len()];
+    let shift = references.first().map_or(0, |reference| reference.shift());
     // Nothing else happens while this is locked, so that no thread waits for itself.
-    lock(pass).run(&planes, &blocks, count, &mut results)?;
-    let (near, far) = results.as_chunks::<3>().0.split_at(count);
-    let start = |(near, far): (&[i32; 3], &[i32; 3])| {
-        [[near[0] * 8, near[1] * 8], [far[0] * 32, far[1] * 32]]
-    };
-    let of_reference = (count / references.len().max(1)).max(1);
-    let near = near.chunks(of_reference).zip(far.chunks(of_reference));
+    lock(pass).run(&planes, shift, &blocks, &mut results)?;
+    let (near, far) = results.as_chunks::<2>().0[count..].split_at(count);
+    let start = |(near, far): (&[i32; 2], &[i32; 2])| [near, far].map(|mv| mv.map(|v| v * 8));
+    let near = near.chunks(in_frame.max(1)).zip(far.chunks(in_frame.max(1)));
     Ok(near.map(|(near, far)| near.iter().zip(far).map(start).collect()).collect())
 }
 
@@ -721,36 +754,25 @@ fn small_source(source: &Plane) -> Vec<u16> {
     smaller(&source.data, source.stride, (source.width / 4, source.height / 4))
 }
 
-/// The best vector of each superblock in a wider area, from smaller pictures.
+/// The best vector of each superblock in a wide area, from smaller pictures.
 fn far(reference: &Reference, source: &Plane) -> Vec<Mv> {
     let (width, height) = (source.width / 4, source.height / 4);
     let (source, stride) = (small_source(source), small_stride(source.width));
-    let reference = reference.small();
+    let (samples, shift) = (reference.small(), reference.shift());
     let (columns, rows) = (width / COARSE_BLOCK, height / COARSE_BLOCK);
-    (0..columns * rows)
-        .into_par_iter()
-        .map(|i| {
-            let (x, y) = (i % columns * COARSE_BLOCK, i / columns * COARSE_BLOCK);
-            let block = &source[y * width + x..];
-            let mut best = (u32::MAX, [0; 2]);
-            for row in -COARSE_RADIUS..=COARSE_RADIUS {
-                for col in -COARSE_RADIUS..=COARSE_RADIUS {
-                    let at =
-                        |at: usize, v: i32| (at + SMALL_BORDER).wrapping_add_signed(v as isize);
-                    let samples = &reference[at(y, row) * stride + at(x, col)..];
-                    // Every other row
-                    let size = (COARSE_BLOCK, COARSE_BLOCK / 2);
-                    // Small movements are better if nothing else differs.
-                    let sad = 16 * sad(block, 2 * width, samples, 2 * stride, size)
-                        + (row.abs() + col.abs()) as u32;
-                    if sad < best.0 {
-                        best = (sad, [row * 32, col * 32]);
-                    }
-                }
-            }
-            best.1
-        })
-        .collect()
+    let best = |i: usize| {
+        let (x, y) = (i % columns * COARSE_BLOCK, i / columns * COARSE_BLOCK);
+        let block = &source[y * width + x..];
+        let error = |[row, col]: [i32; 2]| {
+            let at = |at: usize, v: i32| (at + SMALL_BORDER).wrapping_add_signed(v as isize);
+            let samples = &samples[at(y, row) * stride + at(x, col)..];
+            // Every other row
+            let size = (COARSE_BLOCK, COARSE_BLOCK / 2);
+            squares(block, 2 * width, samples, 2 * stride, size, shift)
+        };
+        best_movement(COARSE_RADIUS, 1, error).map(|v| v * 32)
+    };
+    (0..columns * rows).into_par_iter().map(best).collect()
 }
 
 #[cfg(test)]
@@ -835,8 +857,11 @@ mod tests {
         flat.data.fill(90);
         let references = [&source, &flat].map(|other| Reference::new(other, 8));
         let expected = references.each_ref().map(|reference| {
-            let near = (0..6).map(|i| near(reference, &source, (i % 3 * 64, i / 3 * 64)));
-            near.zip(far(reference, &source)).map(|(near, far)| [near, far]).collect::<Vec<_>>()
+            let near = |(i, far): (usize, Mv)| {
+                let at = (i % 3 * 64, i / 3 * 64);
+                [([0; 2], STEP), (far, 1)].map(|around| near(reference, &source, at, around))
+            };
+            far(reference, &source).into_iter().enumerate().map(near).collect::<Vec<_>>()
         });
         assert_eq!(starts_on_device(&pass, &references.each_ref(), &source).unwrap(), expected);
     }

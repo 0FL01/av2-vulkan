@@ -1,0 +1,117 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The squared errors of a picture after CDEF with several strengths, in one of four blocks. An
+// invocation filters an 8x8 luma block and its chroma with all of them, and does not store the
+// samples. Gives the same samples as cdef.comp.
+#include "atomics.glsl"
+#define OWN_PUSH_CONSTANTS
+#include "filters.glsl"
+#include "cdef.glsl"
+
+layout(std430, binding = 7) readonly buffer Source { uint source[]; };
+// For each workgroup, strength and plane
+layout(std430, binding = 8) writeonly buffer Sums { uint sums[]; };
+
+const int MOST = 16; // strengths
+layout(push_constant) uniform Push {
+    int damping;
+    int count;
+    // From the low byte: primary and secondary of luma, then of chroma
+    uint strengths[MOST];
+};
+
+// 64 blocks of 64 samples with the largest error that 10 bits can have fit into a word.
+shared uint parts[MOST * 3];
+
+int sourceAt(int at) { return int(source[at >> 1] >> ((at & 1) * 16) & 0xffffu); }
+
+int constrained(int difference, int threshold, int shift) {
+    int size = abs(difference);
+    return clamp(threshold - (size >> shift), 0, size) * sign(difference);
+}
+
+void main() {
+    ivec2 quad = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 block = 2 * quad + (quad.yx & 1);
+    bool is_inside = all(lessThan(block * 2, ivec2(miCols, miRows)));
+    if (gl_LocalInvocationIndex < MOST * 3) parts[gl_LocalInvocationIndex] = 0u;
+    barrier();
+    // Nothing changes blocks without a residual.
+    if (is_inside && !isSkipped(block)) {
+        ivec2 found = findDirection(block * 8);
+        int cell = cellAt(block.x * 8, block.y * 8);
+        int variance = min(findMSB(max(found.y >> 6, 1)), 12);
+        for (int plane = 0; plane < 3; plane++) {
+            ivec2 ss = ivec2(planes[plane].ssX, planes[plane].ssY);
+            ivec4 region = bounds(cell + CELL_REGION) >> ivec4(ss.xx, ss.yy);
+            ivec2 origin = block * 8 >> ss, size = ivec2(8) >> ss;
+            int directions[2] = {found.x, 0}; // with a primary strength and without one
+            if (plane > 0 && ss == ivec2(1, 0)) directions[0] = DIRECTIONS_422[found.x];
+            int own_damping = damping + bitDepth - 8 - (plane > 0 ? 1 : 0);
+            bool isUsed[2] = {false, false};
+            for (int k = 0; k < count; k++) {
+                isUsed[(strengths[k] >> (plane > 0 ? 16 : 0) & 255u) != 0u ? 0 : 1] = true;
+            }
+            uint errors[MOST];
+            for (int i = 0; i < count; i++) errors[i] = 0u;
+            for (int i = 0; i < size.x * size.y; i++) {
+                ivec2 at = origin + ivec2(i % size.x, i / size.x);
+                int from = position(plane, at.x, at.y), center = sampleA(from);
+                int wanted = sourceAt(from);
+                for (int which = 0; which < 2; which++) {
+                    if (!isUsed[which]) continue;
+                    // The differences of the primary taps, and then of the secondary ones
+                    int taps[12], low[3] = {0, 0, 0}, high[3] = {0, 0, 0};
+                    for (int j = 0; j < 12; j++) {
+                        int turn = j < 4 ? 0 : j < 8 ? 6 : 2;
+                        ivec2 to = DIRECTIONS[(directions[which] + turn & 7) * 2 + (j >> 1 & 1)];
+                        to = at + ((j & 1) == 0 ? -to : to);
+                        bool is_known = to.x >= region.x && to.x < region.y && to.y >= region.z
+                            && to.y < region.w;
+                        taps[j] = is_known ? sampleA(position(plane, to.x, to.y)) - center : 0;
+                        int kind = j < 4 ? 0 : 1;
+                        low[kind] = min(low[kind], taps[j]);
+                        high[kind] = max(high[kind], taps[j]);
+                    }
+                    for (int k = 0; k < count; k++) {
+                        uint own = strengths[k] >> (plane > 0 ? 16 : 0);
+                        int primary = int(own & 255u), secondary = int(own >> 8 & 255u);
+                        if ((primary == 0 ? 1 : 0) != which) continue;
+                        primary <<= bitDepth - 8;
+                        secondary <<= bitDepth - 8;
+                        if (plane == 0) {
+                            primary = found.y != 0 ? (primary * (4 + variance) + 8) >> 4 : 0;
+                        }
+                        ivec2 weights =
+                            (primary >> (bitDepth - 8) & 1) == 0 ? ivec2(4, 2) : ivec2(3, 3);
+                        int sum = 0, least = 0, most = 0;
+                        if (primary != 0) {
+                            int shift = shiftFor(own_damping, primary);
+                            for (int j = 0; j < 4; j++) {
+                                sum += weights[j >> 1] * constrained(taps[j], primary, shift);
+                            }
+                            least = low[0];
+                            most = high[0];
+                        }
+                        if (secondary != 0) {
+                            int shift = shiftFor(own_damping, secondary);
+                            for (int j = 4; j < 12; j++) {
+                                sum += (2 - (j >> 1 & 1)) * constrained(taps[j], secondary, shift);
+                            }
+                            least = min(least, low[1]);
+                            most = max(most, high[1]);
+                        }
+                        int change = clamp((8 + sum - int(sum < 0)) >> 4, least, most);
+                        int error = center + change - wanted;
+                        errors[k] += uint(error * error);
+                    }
+                }
+            }
+            for (int k = 0; k < count; k++) ADD(parts[k * 3 + plane], errors[k]);
+        }
+    }
+    barrier();
+    uint i = gl_LocalInvocationIndex;
+    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (i < count * 3) sums[group * count * 3 + i] = parts[i];
+}

@@ -10,7 +10,6 @@
 
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint IS_CHROMA = 0;
-layout(constant_id = 1) const uint BIT_DEPTH = 8;
 const uint MODES = 13;
 
 // The first ones have the numbers of the specification.

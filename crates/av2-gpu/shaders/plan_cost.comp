@@ -10,7 +10,6 @@
 
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint IS_CHROMA = 0;
-layout(constant_id = 1) const uint BIT_DEPTH = 8;
 
 const uint KINDS = 6;
 const uint BEST = 0, SECOND = 1, TIP = 2, PAIR = 3, FIRST_WARP = 4;
@@ -99,7 +98,6 @@ float choose(uint superblock, uint index, uint kind) {
 }
 
 void main() {
-    max_sample = float((1 << BIT_DEPTH) - 1);
     uint superblock = 0, index = 0, kind = 0;
     bool has_item = next_item(superblock, index, kind);
     if (SLOTS == 1 && !has_item) return;

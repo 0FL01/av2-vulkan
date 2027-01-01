@@ -9,7 +9,6 @@
 #include "plan.glsl"
 
 layout(local_size_x = 64) in;
-layout(constant_id = 1) const uint BIT_DEPTH = 8;
 
 // Each model is improved once. Three rounds, and warps for the second best reference too, saved up
 // to 0.4% of the data.
@@ -19,8 +18,12 @@ const float MAX_DELTA = 14.0;
 const float NEW_WARP_BITS = 3.5;
 
 const int TERMS = 6;
-const int PRODUCTS = 21;
-// The products of the terms, those with the residual, the terms, and the residual
+// The terms are the gradients in x and in y, and both times the position in x and in y. The position
+// of a unit is good enough for all of its samples. So these are the sums of the products of the
+// gradients (xx, xy, yy) for each of MOMENTS, and of the gradients times the residual, the gradients
+// (x, y), and the residual.
+const int MOMENTS = 6; // 1, x, y, xx, xy, yy
+const int PRODUCTS = 3 * MOMENTS;
 const int SUMS = PRODUCTS + TERMS + TERMS + 1;
 
 shared uint absolute[SLOTS];
@@ -46,6 +49,12 @@ float model_bits(vec4 units, bool is_affine) {
     return bits;
 }
 
+// The terms in order: gx, gy, gx * x, gx * y, gy * x, gy * y
+int is_y(int term) { return term == 1 || term >= 4 ? 1 : 0; }
+int moment_of(int term) { return term < 2 ? 0 : 1 + (term & 1); }
+// Which of MOMENTS is the product of two of the first three
+int moment_of(int a, int b) { return a == 0 ? b : b == 0 ? a : a + b + 1; }
+
 // Predicts the area if there is something to do. Returns its transformed differences, and leaves in
 // `totals` what is needed to improve the model.
 float measure(Model m, bool is_wanted, bool is_last) {
@@ -68,23 +77,30 @@ float measure(Model m, bool is_wanted, bool is_last) {
         }
         ADD(absolute[slot()], transformed());
         if (is_last) continue;
+        vec3 products = vec3(0.0);
+        vec2 residuals = vec2(0.0), gradients = vec2(0.0);
+        vec4 differences = vec4(0.0);
         [[unroll]] for (int y = 0; y < 4; y++) {
             int up = max(y - 1, 0), down = min(y + 1, 3);
             vec4 p = unit[y];
             vec4 gx = vec4(p.y - p.x, 0.5 * (p.z - p.x), 0.5 * (p.w - p.y), p.w - p.z);
             vec4 gy = (unit[down] - unit[up]) / float(down - up);
-            vec4 dx = vec4(offset.x) + vec4(0.5, 1.5, 2.5, 3.5) - center.x;
-            float dy = offset.y + y + 0.5 - center.y;
             vec4 difference = target[y] - p;
-            vec4 terms[TERMS] = {gx, gy, gx * dx, gx * dy, gy * dx, gy * dy};
-            int n = 0;
-            [[unroll]] for (int a = 0; a < TERMS; a++) {
-                [[unroll]] for (int b = a; b < TERMS; b++) own[n++] += dot(terms[a], terms[b]);
-                own[PRODUCTS + a] += dot(terms[a], difference);
-                own[PRODUCTS + TERMS + a] += dot(terms[a], vec4(1.0));
-            }
-            own[SUMS - 1] += dot(difference, vec4(1.0));
+            products += vec3(dot(gx, gx), dot(gx, gy), dot(gy, gy));
+            residuals += vec2(dot(gx, difference), dot(gy, difference));
+            gradients += vec2(dot(gx, vec4(1.0)), dot(gy, vec4(1.0)));
+            differences += difference;
         }
+        float moments[MOMENTS] = {1.0, d.x, d.y, d.x * d.x, d.x * d.y, d.y * d.y};
+        [[unroll]] for (int i = 0; i < MOMENTS; i++) {
+            [[unroll]] for (int j = 0; j < 3; j++) own[3 * i + j] += products[j] * moments[i];
+        }
+        [[unroll]] for (int i = 0; i < TERMS; i++) {
+            int axis = is_y(i);
+            own[PRODUCTS + i] += residuals[axis] * moments[moment_of(i)];
+            own[PRODUCTS + TERMS + i] += gradients[axis] * moments[moment_of(i)];
+        }
+        own[SUMS - 1] += dot(differences, vec4(1.0));
     }
     if (!is_last) {
         [[unroll]] for (int i = 0; i < SUMS; i++) parts[gl_LocalInvocationIndex][i] = own[i];
@@ -107,12 +123,12 @@ bool improve(inout Model m, bool is_affine) {
     int from = 2 * slot() + best_totals;
     float matrix[TERMS][TERMS], right_side[TERMS];
     float count = float(size.x * size.y);
-    int n = 0;
     [[unroll]] for (int a = 0; a < TERMS; a++) {
         float sum = totals[from][PRODUCTS + TERMS + a];
         // The best difference of brightness is no part of the model.
         [[unroll]] for (int b = a; b < TERMS; b++) {
-            matrix[a][b] = totals[from][n++] - sum * totals[from][PRODUCTS + TERMS + b] / count;
+            int at = 3 * moment_of(moment_of(a), moment_of(b)) + is_y(a) + is_y(b);
+            matrix[a][b] = totals[from][at] - sum * totals[from][PRODUCTS + TERMS + b] / count;
             matrix[b][a] = matrix[a][b];
         }
         right_side[a] = totals[from][PRODUCTS + a] - sum * totals[from][SUMS - 1] / count;
@@ -213,7 +229,6 @@ void fit(Model own, bool is_wanted, bool has_parent, Model parent) {
 }
 
 void main() {
-    max_sample = float((1 << BIT_DEPTH) - 1);
     uint superblock = 0, index = 0, which = 0;
     bool has_item = next_item(superblock, index, which);
     if (SLOTS == 1 && !has_item) return;

@@ -172,26 +172,33 @@ pub const PLAN_PARTS: [&str; 6] = [
     "3b device: copies",
 ];
 
-fn write_with_border(plane: &Plane, buffer: &mut Buffer<u16>, start: usize) {
+/// Writes the samples of a plane and its border from a byte on: as bytes, or with 16 bits each
+fn write_with_border(plane: &Plane, is_narrow: bool, buffer: &mut Buffer<u8>, start: usize) {
     let stride = plane.width + 2 * BORDER;
+    let line_size = if is_narrow { stride } else { 2 * stride };
     let mut line = vec![0; stride];
+    let mut bytes = vec![0; line_size];
     for y in 0..plane.height + 2 * BORDER {
         // The rows above the first one and below the last one repeat it.
-        if (1..=BORDER).contains(&y) || y >= plane.height + BORDER {
-            buffer.write(start + y * stride, &line);
-            continue;
+        if !(1..=BORDER).contains(&y) && y < plane.height + BORDER {
+            let row = plane.row(y.saturating_sub(BORDER));
+            line[..BORDER].fill(row[0]);
+            line[BORDER..][..plane.width].copy_from_slice(&row[..plane.width]);
+            line[BORDER + plane.width..].fill(row[plane.width - 1]);
+            if is_narrow {
+                bytes.iter_mut().zip(&line).for_each(|(byte, &sample)| *byte = sample as u8);
+            } else {
+                let pairs = bytes.chunks_exact_mut(2).zip(&line);
+                pairs.for_each(|(pair, sample)| pair.copy_from_slice(&sample.to_ne_bytes()));
+            }
         }
-        let row = plane.row(y.saturating_sub(BORDER));
-        line[..BORDER].fill(row[0]);
-        line[BORDER..][..plane.width].copy_from_slice(&row[..plane.width]);
-        line[BORDER + plane.width..].fill(row[plane.width - 1]);
-        buffer.write(start + y * stride, &line);
+        buffer.write(start + y * line_size, &bytes);
     }
 }
 
 #[derive(Default)]
 struct Buffers {
-    samples: Staged<u16>,
+    samples: Staged<u8>,
     layouts: Staged<[u32; 4]>,
     areas: Staged<[u32; 2]>,
     starts: Staged<i32>,
@@ -236,6 +243,7 @@ impl PlanPass {
                 (shader!("plan_cost"), 0),
                 (shader!("plan_cost"), 1),
                 (shader!("plan_intra"), 0),
+                (shader!("plan_intra"), 0),
                 (shader!("plan_intra"), 1),
             ];
             let mut all = Vec::new();
@@ -257,13 +265,15 @@ impl PlanPass {
         let len = |plane: &Plane| (plane.width + 2 * BORDER) * (plane.height + 2 * BORDER);
 
         let buffers = &mut self.buffers;
-        let count_samples = planes().map(len).sum();
+        // Samples of 8 bits are bytes.
+        let sample_size = if depth == 8 { 1 } else { 2 };
+        let count_samples = planes().map(len).sum::<usize>() * sample_size;
         let samples = buffers.samples.reserve(&context, count_samples, MemoryUse::Upload)?;
         let mut layouts = Vec::new();
         let mut start = 0;
         for picture in input.pictures.iter().copied().chain(input.decoded) {
             for plane in picture {
-                write_with_border(plane, samples.host, start);
+                write_with_border(plane, depth == 8, samples.host, start * sample_size);
                 let stride = plane.width + 2 * BORDER;
                 let offset = start + BORDER * stride + BORDER;
                 layouts.push([offset, stride, plane.width, plane.height].map(|v| v as u32));
@@ -312,10 +322,12 @@ impl PlanPass {
             by_level(&mut steps, 2, 2);
             steps.push((3, 0, areas.len(), 3));
             steps.push((4, 0, areas.len(), 3));
+            // One mode tells whether the others are worth it.
+            steps.push((5, 0, areas.len(), 4));
         }
         if !input.only_vectors {
-            steps.push((5, 0, areas.len(), 4));
             steps.push((6, 0, areas.len(), 4));
+            steps.push((7, 0, areas.len(), 4));
         }
         let (band, in_area) = match references {
             0 => ((SUBMITTED_GROUPS / (areas.len() * INTRA_MODES)).max(1), INTRA_MODES),

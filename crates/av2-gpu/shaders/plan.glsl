@@ -1,7 +1,12 @@
 // What the passes of the encoder that look at all areas of all superblocks share. Areas are
 // the blocks that a superblock can be divided into. Mirrors src/plan.rs.
 
+#extension GL_EXT_integer_dot_product : require
 #include "lanes.glsl"
+
+layout(constant_id = 1) const uint BIT_DEPTH = 8;
+// Samples are bytes if they fit.
+const uint PER_WORD = BIT_DEPTH == 8 ? 4 : 2;
 
 struct PlaneLayout {
     uint offset; // of the first sample. There are BORDER samples around each plane.
@@ -26,7 +31,7 @@ struct Warp {
     vec4 model;    // how the movement in x and in y changes with the distances from it in x and y
 };
 
-// Two 16-bit samples per word: the source, then the references
+// The source, then the references: bytes if samples have 8 bits, or else 16 bits for each
 layout(std430, binding = 0) readonly buffer Samples { uint samples[]; };
 // Three for each picture
 layout(std430, binding = 1) readonly buffer Layouts { PlaneLayout layouts[]; };
@@ -223,9 +228,38 @@ const vec4 TAPS[2 * 16 * 2] = {
     vec4(0, 0, -2, 8), vec4(126, -4, 0, 0)
 };
 
+// Halves of these, which fit into signed bytes
+const uint PACKED_TAPS[2 * 16 * 2] = {
+    0x40000000u, 0x00000000u, 0x3ffd0100u, 0x0000ff04u,
+    0x3dfb0100u, 0x0000fe09u, 0x3afa0100u, 0x0001fc0eu,
+    0x37f90100u, 0x0001fb13u, 0x33f90100u, 0x0001fa18u,
+    0x2ff80100u, 0x0001fa1du, 0x2af90100u, 0x0001fa21u,
+    0x26f90100u, 0x0001f926u, 0x21fa0100u, 0x0001f92au,
+    0x1dfa0100u, 0x0001f82fu, 0x18fa0100u, 0x0001f933u,
+    0x13fb0100u, 0x0001f937u, 0x0efc0100u, 0x0001fa3au,
+    0x09fe0000u, 0x0001fb3du, 0x04ff0000u, 0x0001fd3fu,
+    0x40000000u, 0x00000000u, 0x3ffe0000u, 0x0000ff04u,
+    0x3dfc0000u, 0x0000fe09u, 0x3afb0000u, 0x0000fd0eu,
+    0x37fa0000u, 0x0000fc13u, 0x33fa0000u, 0x0000fb18u,
+    0x2ff90000u, 0x0000fb1du, 0x2afa0000u, 0x0000fb21u,
+    0x26fa0000u, 0x0000fa26u, 0x21fb0000u, 0x0000fa2au,
+    0x1dfb0000u, 0x0000f92fu, 0x18fb0000u, 0x0000fa33u,
+    0x13fc0000u, 0x0000fa37u, 0x0efd0000u, 0x0000fb3au,
+    0x09fe0000u, 0x0000fc3du, 0x04ff0000u, 0x0000fe3fu
+};
+
+// The word that begins at a bit of the first one
+uint joined(uint low, uint high, uint bit) {
+    return bit == 0 ? low : low >> bit | high << (32 - bit);
+}
+
 // Four samples next to each other
 vec4 samples_at(PlaneLayout p, ivec2 at) {
-    uint first_sample = p.offset + at.y * p.stride + at.x, word = first_sample >> 1;
+    uint first_sample = p.offset + at.y * p.stride + at.x, word = first_sample / PER_WORD;
+    if (BIT_DEPTH == 8) {
+        uint v = joined(samples[word], samples[word + 1], 8 * (first_sample & 3));
+        return vec4(v & 0xff, v >> 8 & 0xff, v >> 16 & 0xff, v >> 24);
+    }
     uvec3 w = uvec3(samples[word], samples[word + 1], samples[word + 2]);
     if ((first_sample & 1) == 1) w.xy = w.xy >> 16 | w.yz << 16;
     return vec4(w.x & 0xffff, w.x >> 16, w.y & 0xffff, w.y >> 16);
@@ -236,7 +270,20 @@ vec4 samples_at(PlaneLayout p, ivec2 at) {
 // are exact here, and faster to multiply than integers.
 vec4 unit[4];
 
-float max_sample; // set by main
+// A row of a unit after the horizontal filter, from packed samples of 8 bits that begin 3 to the
+// left: 64 times the difference to 128.
+vec4 filtered_row(uint first_sample, int a, int b) {
+    uint word = first_sample / 4, bit = 8 * (first_sample & 3);
+    uvec4 w = uvec4(samples[word], samples[word + 1], samples[word + 2], samples[word + 3]);
+    // As signed numbers, because not all devices multiply signed and unsigned ones
+    w ^= 0x80808080u;
+    uint x = joined(w.x, w.y, bit), y = joined(w.y, w.z, bit), z = joined(w.z, w.w, bit);
+    return vec4(
+        dotPacked4x8EXT(a, int(x)) + dotPacked4x8EXT(b, int(y)),
+        dotPacked4x8EXT(a, int(joined(x, y, 8))) + dotPacked4x8EXT(b, int(joined(y, z, 8))),
+        dotPacked4x8EXT(a, int(joined(x, y, 16))) + dotPacked4x8EXT(b, int(joined(y, z, 16))),
+        dotPacked4x8EXT(a, int(joined(x, y, 24))) + dotPacked4x8EXT(b, int(joined(y, z, 24))));
+}
 
 // Predicts a unit. `position` is in units of 1/16 sample.
 void predict_unit(PlaneLayout p, ivec2 position, int filter_set) {
@@ -248,30 +295,40 @@ void predict_unit(PlaneLayout p, ivec2 position, int filter_set) {
         return;
     }
     int index = 2 * (filter_set * 16 + phase.x);
-    vec4 a = TAPS[index], b = TAPS[index + 1];
     vec4 rows[11];
-    [[unroll]] for (int y = 0; y < 11; y++) {
-        uint first_sample = p.offset + (at.y + y - 3) * p.stride + at.x - 3, word = first_sample >> 1;
-        uvec4 v = uvec4(samples[word], samples[word + 1], samples[word + 2], samples[word + 3]);
-        uvec2 w = uvec2(samples[word + 4], samples[word + 5]);
-        if ((first_sample & 1) == 1) {
-            v = v >> 16 | uvec4(v.yzw, w.x) << 16;
-            w = w >> 16 | uvec2(w.y, 0) << 16;
+    uint first_sample = p.offset + (at.y - 3) * p.stride + at.x - 3;
+    if (BIT_DEPTH == 8) {
+        // Without the rounding between the two filters
+        int a = int(PACKED_TAPS[index]), b = int(PACKED_TAPS[index + 1]);
+        [[unroll]] for (int y = 0; y < 11; y++) {
+            rows[y] = filtered_row(first_sample + y * p.stride, a, b);
         }
-        vec4 s = vec4(v.x & 0xffff, v.x >> 16, v.y & 0xffff, v.y >> 16);
-        vec4 t = vec4(v.z & 0xffff, v.z >> 16, v.w & 0xffff, v.w >> 16);
-        vec4 u = vec4(w.x & 0xffff, w.x >> 16, w.y & 0xffff, 0);
-        rows[y] = floor((a.x * s + a.y * vec4(s.yzw, t.x) + a.z * vec4(s.zw, t.xy)
-            + a.w * vec4(s.w, t.xyz) + b.x * t + b.y * vec4(t.yzw, u.x)
-            + b.z * vec4(t.zw, u.xy) + b.w * vec4(t.w, u.xyz) + 4.0) / 8.0);
+    } else {
+        vec4 a = TAPS[index], b = TAPS[index + 1];
+        [[unroll]] for (int y = 0; y < 11; y++) {
+            uint from = first_sample + y * p.stride, word = from >> 1;
+            uvec4 v = uvec4(samples[word], samples[word + 1], samples[word + 2], samples[word + 3]);
+            uvec2 w = uvec2(samples[word + 4], samples[word + 5]);
+            if ((from & 1) == 1) {
+                v = v >> 16 | uvec4(v.yzw, w.x) << 16;
+                w = w >> 16 | uvec2(w.y, 0) << 16;
+            }
+            vec4 s = vec4(v.x & 0xffff, v.x >> 16, v.y & 0xffff, v.y >> 16);
+            vec4 t = vec4(v.z & 0xffff, v.z >> 16, v.w & 0xffff, v.w >> 16);
+            vec4 u = vec4(w.x & 0xffff, w.x >> 16, w.y & 0xffff, 0);
+            rows[y] = floor((a.x * s + a.y * vec4(s.yzw, t.x) + a.z * vec4(s.zw, t.xy)
+                + a.w * vec4(s.w, t.xyz) + b.x * t + b.y * vec4(t.yzw, u.x)
+                + b.z * vec4(t.zw, u.xy) + b.w * vec4(t.w, u.xyz) + 4.0) / 8.0);
+        }
     }
     index = 2 * (filter_set * 16 + phase.y);
-    a = TAPS[index];
-    b = TAPS[index + 1];
+    vec4 a = TAPS[index], b = TAPS[index + 1];
+    float scale = BIT_DEPTH == 8 ? 1.0 / 8192.0 : 1.0 / 2048.0;
+    float offset = BIT_DEPTH == 8 ? 128.5 : 0.5, most = float((1 << BIT_DEPTH) - 1);
     [[unroll]] for (int y = 0; y < 4; y++) {
         vec4 sum = a.x * rows[y] + a.y * rows[y + 1] + a.z * rows[y + 2] + a.w * rows[y + 3]
             + b.x * rows[y + 4] + b.y * rows[y + 5] + b.z * rows[y + 6] + b.w * rows[y + 7];
-        unit[y] = clamp(floor((sum + 1024.0) / 2048.0), 0.0, max_sample);
+        unit[y] = clamp(floor(sum * scale + offset), 0.0, most);
     }
 }
 

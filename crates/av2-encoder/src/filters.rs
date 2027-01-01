@@ -3,7 +3,7 @@ use crate::Result;
 use av2_bitstream::{CdefParams, CdefStrength, CodedFrame, FrameHeader};
 use av2_decoder::{Stage, filter};
 use av2_dsp::plane::Plane;
-use av2_gpu::FilterTrials;
+use av2_gpu::{FilterTrials, tried_block};
 use rayon::prelude::*;
 use std::sync::Arc;
 
@@ -63,24 +63,30 @@ pub fn choose(
         header
     };
     let mut strength = CdefStrength { y_pri: 0, y_sec: 0, uv_pri: 0, uv_sec: 0 };
-    let headers = PRIMARY.map(|v| with_cdef(CdefStrength { y_pri: v, uv_pri: v, ..strength }));
+    // The errors in some of the blocks are enough to choose.
+    let cdef_on_host = |strengths: &[CdefStrength]| -> Vec<[u64; 3]> {
+        let errors = |&strength: &CdefStrength| {
+            let filtered = run(&deblocked, &with_cdef(strength));
+            std::array::from_fn(|i| some_squared_errors(&filtered[i], &source[i], i > 0))
+        };
+        strengths.par_iter().map(errors).collect()
+    };
+    let strengths = PRIMARY.map(|v| CdefStrength { y_pri: v, uv_pri: v, ..strength });
     let errors = match &mut device {
-        Some(device) => device.errors(frame, Some(&deblocking), &headers, Stage::Cdef)?,
-        None => on_host(&deblocked, &headers),
+        Some(device) => device.cdef_errors(frame, Some(&deblocking), damping, &strengths)?,
+        None => cdef_on_host(&strengths),
     };
     strength.y_pri = PRIMARY[best(&errors, 0..1)];
     strength.uv_pri = PRIMARY[best(&errors, 1..3)];
     let secondary = [0, 1, 2, 4].map(|v| CdefStrength { y_sec: v, uv_sec: v, ..strength });
-    let headers = secondary.map(with_cdef);
     let errors = match &mut device {
-        Some(device) => device.errors(frame, None, &headers, Stage::Cdef)?,
-        None => on_host(&deblocked, &headers),
+        Some(device) => device.cdef_errors(frame, None, damping, &secondary)?,
+        None => cdef_on_host(&secondary),
     };
     // The strengths of luma do not change chroma.
     let (luma, chroma) = (best(&errors, 0..1), best(&errors, 1..3));
     strength.y_sec = secondary[luma].y_sec;
     strength.uv_sec = secondary[chroma].uv_sec;
-    let errors = [errors[luma][0], errors[chroma][1], errors[chroma][2]];
 
     let filtered = match &mut device {
         Some(device) => {
@@ -91,6 +97,7 @@ pub fn choose(
         None => run(&deblocked, &with_cdef(strength)),
     };
     let filtered = <[Plane; 3]>::try_from(filtered).expect("there are three planes");
+    let errors = std::array::from_fn(|i| squared_errors(&filtered[i], &source[i]));
     header.deblock = [true; 4];
     header.deblock_delta_q = deltas;
     let has_cdef = [strength.y_pri, strength.y_sec, strength.uv_pri, strength.uv_sec] != [0; 4];
@@ -100,7 +107,32 @@ pub fn choose(
 }
 
 pub fn squared_errors(a: &Plane, b: &Plane) -> u64 {
+    // As many samples as fit into the sum
+    const PART: usize = 1024;
     let rows = a.data.chunks(a.stride).zip(b.data.chunks(b.stride)).take(b.height);
-    let square = |(a, b): (&u16, &u16)| u64::from(a.abs_diff(*b)).pow(2);
-    rows.map(|(a, b_row)| a.iter().zip(&b_row[..b.width]).map(square).sum::<u64>()).sum()
+    let parts = |(a, b_row): (&[u16], &[u16])| -> u64 {
+        let parts = a[..b.width].chunks(PART).zip(b_row[..b.width].chunks(PART));
+        parts.map(|(a, b)| u64::from(squares(a, b))).sum()
+    };
+    rows.map(parts).sum()
+}
+
+fn squares(a: &[u16], b: &[u16]) -> u32 {
+    a.iter().zip(b).map(|(a, b)| u32::from(a.abs_diff(*b)).pow(2)).sum()
+}
+
+/// The squared errors in the blocks that the device looks at
+fn some_squared_errors(a: &Plane, b: &Plane, is_chroma: bool) -> u64 {
+    let size = if is_chroma { 4 } else { 8 };
+    let squares_of = |(x, y): (usize, usize)| -> u64 {
+        let (x, y) = tried_block(x, y);
+        let row = |plane: &Plane, i: usize| (y * size + i) * plane.stride + x * size;
+        let rows = (0..size).map(|i| {
+            let (from, to) = (row(a, i), row(b, i));
+            u64::from(squares(&a.data[from..from + size], &b.data[to..to + size]))
+        });
+        rows.sum()
+    };
+    let (columns, rows) = (a.width / (2 * size), a.height / (2 * size));
+    (0..rows).flat_map(|y| (0..columns).map(move |x| (x, y))).map(squares_of).sum()
 }

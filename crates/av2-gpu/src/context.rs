@@ -210,7 +210,9 @@ impl Context {
         let mut queues = vec![queue_info(family, &priorities)];
         queues.extend(copy_family.map(|family| queue_info(family, &[1.0])));
         // Verified in select_device().
-        let mut features = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+        let mut features = vk::PhysicalDeviceVulkan13Features::default()
+            .synchronization2(true)
+            .shader_integer_dot_product(true);
         let mut addresses = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
             .vulkan_memory_model(true)
@@ -916,6 +918,7 @@ fn select_device(
             vk::PhysicalDeviceFeatures2::default().push_next(&mut v13).push_next(&mut v12);
         unsafe { instance.get_physical_device_features2(physical, &mut features2) };
         if v13.synchronization2 != vk::TRUE
+            || v13.shader_integer_dot_product != vk::TRUE
             || v12.timeline_semaphore != vk::TRUE
             || v12.buffer_device_address != vk::TRUE
             || v12.vulkan_memory_model != vk::TRUE

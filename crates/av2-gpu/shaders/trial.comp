@@ -79,7 +79,10 @@ layout(push_constant) uniform Push {
 const int ssX = 1, ssY = 1, lumaFilter = 0;
 
 #include "intra.glsl"
+const uint BIT_DEPTH = uint(bitDepth);
 #define KEEP_COEFFICIENTS
+// Only these stages use them.
+const bool KEEPS_COEFFICIENTS = STAGE == DECODE_LUMA || STAGE == DECODE_CHROMA;
 #include "plan_transform.glsl"
 
 const uint NONE = 0xffffffff;

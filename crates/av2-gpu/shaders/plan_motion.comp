@@ -9,7 +9,6 @@
 
 layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint PAIRS = 0;
-layout(constant_id = 1) const uint BIT_DEPTH = 8;
 
 const int MOST = 8; // vectors at once
 const ivec2 AROUND[8] = {ivec2(0, -1), ivec2(0, 1), ivec2(-1, 0), ivec2(1, 0),
@@ -24,11 +23,35 @@ shared uint is_searching[SLOTS];
 shared uint wanted[PAIRS == 0 ? 1 : LANES == 64 ? 2048 : 512];
 
 ivec4 area; // x and y in the picture, width, height
-ivec2 candidates[MOST];
 
 ivec2 limited(ivec2 mv, PlaneLayout p) {
     ivec2 at = area.yx, size = area.wz, end = ivec2(p.height, p.width);
     return clamp(mv, (-size - MARGIN - at) * 8, (end + MARGIN - at) * 8);
+}
+
+// The candidates: their numbers in 4 bits each, from the lowest ones, and what these mean. An array of
+// vectors would be much slower, because indices differ between invocations.
+uint chosen_numbers;
+bool is_start; // the first three numbers are `starts_near`, and the others no movement
+ivec2 starts_near[3];
+ivec2 middle;
+int apart; // the distance to the vectors around `middle`
+
+ivec2 best;
+float best_cost;
+float best_error;
+
+ivec2 numbered(int i, PlaneLayout p, bool is_whole) {
+    ivec2 mv = middle + apart * AROUND[i];
+    if (is_start) {
+        mv = i == 0 ? starts_near[0] : i == 1 ? starts_near[1] : i == 2 ? starts_near[2] : middle;
+    }
+    mv = limited(mv, p);
+    return is_whole ? mv & ~7 : mv;
+}
+
+ivec2 candidate(int which, PlaneLayout p, bool is_whole) {
+    return numbered(int(chosen_numbers >> (4 * which) & 15), p, is_whole);
 }
 
 const int SAMPLES = 0, TRANSFORMED = 1; // what differences are compared
@@ -50,15 +73,39 @@ void fix_other(uint reference, ivec2 mv) {
     }
 }
 
-// The costs of the first `count` candidates without their bits, in `sums`. In units of 1/8.
+// The squared errors of 4x4 whole samples, in units of SQUARES. Blocks of the source begin at words.
+const float SQUARES = BIT_DEPTH == 8 ? 1.0 : 16.0;
+uint squared_errors(PlaneLayout source, ivec2 at, PlaneLayout picture, ivec2 from) {
+    uint sum = 0;
+    if (BIT_DEPTH == 8) {
+        uint first_sample = picture.offset + from.y * picture.stride + from.x;
+        uint own = (source.offset + at.y * source.stride + at.x) / 4, bit = 8 * (first_sample & 3);
+        [[unroll]] for (int y = 0; y < 4; y++) {
+            uint word = (first_sample + y * picture.stride) / 4;
+            uint a = samples[own + y * source.stride / 4];
+            uint b = joined(samples[word], samples[word + 1], bit);
+            sum += dotPacked4x8EXT(a, a) + dotPacked4x8EXT(b, b) - 2 * dotPacked4x8EXT(a, b);
+        }
+        return sum;
+    }
+    float total = 0.0;
+    [[unroll]] for (int y = 0; y < 4; y++) {
+        vec4 d = samples_at(source, at + ivec2(0, y)) - samples_at(picture, from + ivec2(0, y));
+        total += dot(d, d);
+    }
+    return uint(total / SQUARES);
+}
+
+// The costs of the first `count` candidates without their bits, in `sums`: transformed differences in
+// units of 1/8, or squared errors in units of SQUARES.
 void evaluate(int count, uint reference, int kind) {
     int first_sum = slot() * MOST, base = slot() * int(LANES) * 8;
     barrier();
     if (lane() < MOST) sums[first_sum + lane()] = errors[first_sum + lane()] = 0;
     barrier();
     ivec2 units = area.zw / 4;
-    // Large areas only need every other unit.
-    bool skips = units.x * units.y >= 64;
+    // Areas that are not small only need every other unit.
+    bool skips = units.x > 1 && units.x * units.y >= 16;
     int items = units.x * units.y * count / (skips ? 2 : 1);
     PlaneLayout source = layouts[0], picture = layouts[3 * (reference + 1)];
     for (int i = lane(); i < items; i += int(LANES)) {
@@ -66,7 +113,8 @@ void evaluate(int count, uint reference, int kind) {
         // Like a chessboard
         if (skips) c = 2 * c + (2 * c / units.x & 1);
         ivec2 at = area.xy + 4 * ivec2(c % units.x, c / units.x);
-        [[unroll]] for (int y = 0; y < 4; y++) {
+        ivec2 mv = candidate(which, picture, kind == SAMPLES);
+        if (kind != SAMPLES) [[unroll]] for (int y = 0; y < 4; y++) {
             if (PAIRS == 1) {
                 // The error is half of the difference to this.
                 ivec2 v = ivec2(wanted[base + 8 * c + 2 * y], wanted[base + 8 * c + 2 * y + 1]);
@@ -75,9 +123,12 @@ void evaluate(int count, uint reference, int kind) {
                 target[y] = samples_at(source, at + ivec2(0, y));
             }
         }
-        predict_unit(picture, at * 16 + 2 * candidates[which].yx, 0);
         uint sum = 0;
-        if (kind == TRANSFORMED) {
+        if (kind == SAMPLES) {
+            sum = squared_errors(source, at, picture, at + (mv.yx >> 3))
+                << (skips ? 1 : 0);
+        } else {
+            predict_unit(picture, at * 16 + 2 * mv.yx, 0);
             sum = transformed() << (skips ? 1 : 0);
             if (PAIRS == 0) {
                 float total = 0.0;
@@ -87,30 +138,24 @@ void evaluate(int count, uint reference, int kind) {
                 }
                 ADD(errors[first_sum + which], uint(min(total, 2097152.0)) << (skips ? 1 : 0));
             }
-        } else {
-            vec4 total = vec4(0.0);
-            [[unroll]] for (int y = 0; y < 4; y++) total += abs(target[y] - unit[y]);
-            sum = uint((skips ? 16.0 : 8.0) * dot(total, vec4(1.0)));
         }
         ADD(sums[first_sum + which], sum);
     }
     barrier();
 }
 
-ivec2 best;
-float best_cost;
-float best_error;
-
 // Takes the best candidate if it is better. The bits are those of the difference to `predicted`.
-bool choose(int count, ivec2 predicted) {
-    float scale = (PAIRS == 1 ? 0.5 : 1.0) / 8.0;
+bool choose(int count, PlaneLayout picture, int kind) {
+    float scale = kind == SAMPLES ? SQUARES : (PAIRS == 1 ? 0.5 : 1.0) / 8.0;
+    float bit = kind == SAMPLES ? lambda_root * lambda_root : lambda_root;
     bool is_better = false;
     for (int i = 0; i < count; i++) {
+        ivec2 mv = candidate(i, picture, kind == SAMPLES);
         float cost = scale * float(sums[slot() * MOST + i])
-            + lambda_root * difference_bits(candidates[i] - predicted);
+            + bit * difference_bits(mv - starts_near[0]);
         if (cost < best_cost) {
             best_cost = cost;
-            best = candidates[i];
+            best = mv;
             best_error = float(errors[slot() * MOST + i]);
             is_better = true;
         }
@@ -127,9 +172,9 @@ const int ROUNDS[STEPS] = {3, 6, 1, 1, 1, 1};
 // Finds the best vector around some, and leaves it in `best`. For one reference, `best_error` is
 // its squared error. Nothing is left to do if `is_found`. There is one place in the shader that
 // evaluates candidates, because compilers copy all functions to where they are called.
-void find(uint reference, ivec2 near[3], int step, bool is_found) {
+void find(uint reference, int step, bool is_found) {
     PlaneLayout picture = layouts[3 * (reference + 1)];
-    bool is_start = true;
+    is_start = true;
     int round = 0;
     best = ivec2(0);
     ivec2 before = ivec2(0); // the best one of the last round
@@ -149,22 +194,25 @@ void find(uint reference, ivec2 near[3], int step, bool is_found) {
         // The first steps only try whole samples, which need no filter.
         bool is_exact = step >= COARSE_STEPS;
         int most = is_found ? 0 : is_start || is_exact ? 4 : 8, count = 0;
+        middle = best;
+        apart = DISTANCES[step];
+        chosen_numbers = 0;
         for (int i = 0; i < most; i++) {
-            ivec2 mv = best + DISTANCES[step] * AROUND[i];
-            if (is_start) mv = i < 3 ? near[i] : best;
-            mv = limited(mv, picture);
-            if (!is_exact) mv &= ~7;
+            ivec2 mv = numbered(i, picture, !is_exact);
             // Those of the last round are known.
             ivec2 far = abs(mv - before);
-            bool is_known = !is_start && round > 0 && max(far.x, far.y) <= DISTANCES[step];
-            for (int j = 0; j < count; j++) is_known = is_known || candidates[j] == mv;
-            if (!is_known) candidates[count++] = mv;
+            bool is_known = !is_start && (round > 0 && max(far.x, far.y) <= apart || mv == middle);
+            for (int j = 0; is_start && j < i; j++) {
+                is_known = is_known || numbered(j, picture, !is_exact) == mv;
+            }
+            if (!is_known) chosen_numbers |= uint(i) << (4 * count++);
         }
         ivec2 center = best;
-        evaluate(count, reference, is_exact ? TRANSFORMED : SAMPLES);
+        int kind = is_exact ? TRANSFORMED : SAMPLES;
+        evaluate(count, reference, kind);
         if (is_found) continue;
         if (is_start) best_cost = 1e30;
-        bool is_better = choose(count, near[0]);
+        bool is_better = choose(count, picture, kind);
         round = is_start ? 0 : round + 1;
         before = center;
         if (!is_start && (!is_better || round == ROUNDS[step])) {
@@ -181,7 +229,6 @@ void find(uint reference, ivec2 near[3], int step, bool is_found) {
 }
 
 void main() {
-    max_sample = float((1 << BIT_DEPTH) - 1);
     uint superblock = 0, index = 0, which = 0;
     bool has_item = next_item(superblock, index, which);
     if (SLOTS == 1 && !has_item) return;
@@ -192,6 +239,7 @@ void main() {
 
     int references[2] = {int(which), 0};
     ivec2 mvs[2] = {ivec2(0), ivec2(0)};
+    int first_step = PAIRS == 1 ? COARSE_STEPS : 0;
     uint out_at = superblock * area_count + index;
     if (PAIRS == 1 && has_item) {
         ivec2 both = pair_of(superblock, index);
@@ -201,14 +249,15 @@ void main() {
         }
     }
     [[dont_unroll]] for (int side = PAIRS == 1 ? 1 : 0; side >= 0; side--) {
-        ivec2 near[3];
         if (PAIRS == 1) {
             fix_other(references[1 - side], mvs[1 - side]);
-            near = ivec2[3](mvs[side], mvs[side], mvs[side]);
+            starts_near = ivec2[3](mvs[side], mvs[side], mvs[side]);
         } else {
-            starts_of(superblock, index, references[0], near);
+            starts_of(superblock, index, references[0], starts_near);
+            // Those around areas that are no squares have good vectors for them.
+            if (area.z != area.w) first_step = COARSE_STEPS + 1;
         }
-        find(references[side], near, PAIRS == 1 ? COARSE_STEPS : 0, !has_item);
+        find(references[side], first_step, !has_item);
         mvs[side] = best;
     }
     if (!has_item || lane() != 0) return;

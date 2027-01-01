@@ -4,7 +4,11 @@
 
 // Each slot has as many as its lanes can have samples.
 shared float values[1024];
-shared float energy[64];
+// The energy of the residual of each slot, in units of 2 / ENERGY_HALVES, and the last diagonal with
+// a level that is not 0
+shared uint energy[SLOTS];
+shared int last_levels[SLOTS];
+const uint ENERGY_HALVES = BIT_DEPTH == 8 ? 16 : 1; // half units
 
 // Orthonormal DCTs. Those of N samples consist of one for the sums of the outer pairs of samples,
 // which gives the even frequencies, and a matrix for their differences.
@@ -190,9 +194,8 @@ void store_unit(ivec2 size, ivec2 offset, vec4 residual[4]) {
 }
 
 // The transform of the residual that all invocations stored
-void forward_transform(ivec2 size) {
+void forward_transform(ivec2 coded) {
     int base = slot() * int(LANES) * 16;
-    ivec2 coded = min(size, ivec2(32));
     // The rows, then the columns
     [[dont_unroll]] for (int pass = 0; pass < 2; pass++) {
         barrier();
@@ -261,29 +264,53 @@ float level_bits(vec4 costs, float level) {
 // the coefficients after quantization.
 float coded_cost(uint plane, ivec2 size) {
     int id = lane(), base = slot() * int(LANES) * 16, first_diagonal = slot() * int(DIAGONALS);
-    ivec2 coded = min(size, ivec2(32));
-    energy[gl_LocalInvocationIndex] = own_energy;
-    forward_transform(size);
-    ivec2 full = findMSB(size) - 2;
-    int step_at = ((full.x * 5 + full.y) * 3 + int(plane)) * 2, count = coded.x * coded.y;
+    ivec2 coded = min(size, ivec2(32)), full = findMSB(size) - 2;
+    int step_at = ((full.x * 5 + full.y) * 3 + int(plane)) * 2;
     vec2 quantizers = vec2(steps[step_at], steps[step_at + 1]);
     float unit = weights[plane] / lambda; // bits for a squared error
+    barrier();
+    if (id == 0) {
+        energy[slot()] = 0;
+        last_levels[slot()] = -1;
+    }
+    barrier();
+    float energy_units = 0.5 * float(ENERGY_HALVES);
+    ADD(energy[slot()], uint(own_energy * energy_units + 0.5));
+    barrier();
+    float total = float(energy[slot()]) / energy_units;
+#ifndef KEEP_COEFFICIENTS
+    const bool KEEPS_COEFFICIENTS = false;
+#endif
+    // No coefficient can have more than all of the energy, and levels begin at half a step.
+    float least_step = 0.5 * min(quantizers.x, quantizers.y);
+    if (!KEEPS_COEFFICIENTS && total + 64.0 / energy_units < least_step * least_step) {
+        coded = ivec2(0);
+        if (SLOTS == 1) return weights[plane] * total + 0.5 * lambda;
+    }
+    forward_transform(coded);
 
-    // Levels by rounding, then the best ones next to those, then what these cost
-    [[dont_unroll]] for (int pass = 0; pass < 3; pass++) {
-        if (pass == 0) {
-            for (int i = id; i < DIAGONALS; i += int(LANES)) diagonal_costs[first_diagonal + i] = 0;
-        }
-        if (pass == 2) barrier();
-        for (int i = id; i < count; i += int(LANES)) {
-            ivec2 at = ivec2(i % coded.x, i / coded.x);
+    // Levels by rounding
+    int count = coded.x * coded.y, own_last = -1;
+    for (int i = id; i < DIAGONALS; i += int(LANES)) diagonal_costs[first_diagonal + i] = 0;
+    for (int i = id; i < count; i += int(LANES)) {
+        float scaled = abs(values[base + i]) / (i == 0 ? quantizers.x : quantizers.y);
+        levels[base + i] = uint(scaled + 0.4);
+        if (scaled >= 0.5) own_last = max(own_last, i % coded.x + i / coded.x);
+    }
+    atomicMax(last_levels[slot()], own_last, gl_ScopeWorkgroup, gl_StorageSemanticsNone,
+              gl_SemanticsRelaxed);
+    barrier();
+    // Most coefficients are after the last level, and take no bits.
+    int last_level = last_levels[slot()];
+    ivec2 region = min(coded, ivec2(last_level + 1));
+    // The best levels next to those, then what these cost
+    [[dont_unroll]] for (int pass = 1; pass < 3; pass++) {
+        for (int i = id; i < region.x * region.y; i += int(LANES)) {
+            ivec2 at = ivec2(i % region.x, i / region.x);
+            if (at.x + at.y > last_level) continue;
+            int from = base + at.y * coded.x + at.x;
             float quantizer = i == 0 ? quantizers.x : quantizers.y;
-            float scaled = abs(values[base + i]) / quantizer;
-            if (pass == 0) {
-                levels[base + i] = uint(scaled + 0.4);
-                continue;
-            }
-            float error = unit * quantizer * quantizer;
+            float scaled = abs(values[from]) / quantizer, error = unit * quantizer * quantizer;
             if (pass == 1) {
                 if (scaled < 0.5) continue;
                 vec4 costs = level_costs(coded, at, 0);
@@ -297,10 +324,10 @@ float coded_cost(uint plane, ivec2 size) {
                         best = level;
                     }
                 }
-                ADD(levels[base + i], uint(best) << 16);
+                ADD(levels[from], uint(best) << 16);
                 continue;
             }
-            float level = float(levels[base + i] >> 16);
+            float level = float(levels[from] >> 16);
             float cost = level_bits(level_costs(coded, at, 1), level)
                 + error * ((scaled - level) * (scaled - level) - scaled * scaled);
             ADD(diagonal_costs[first_diagonal + at.x + at.y], int(round(16.0 * cost)));
@@ -309,11 +336,10 @@ float coded_cost(uint plane, ivec2 size) {
     }
 
     // The best last diagonal
-    float total = 0.0, sum = 0.0, least = 1e30;
+    float sum = 0.0, least = 1e30;
     int last = 0;
     vec2 position_bits = plane == 0 ? vec2(3.1, 1.25) : vec2(1.2, 2.0);
-    for (int i = 0; i < LANES; i++) total += energy[slot() * LANES + i];
-    for (int i = 0; i < coded.x + coded.y - 1; i++) {
+    for (int i = 0; i <= last_level; i++) {
         sum += float(diagonal_costs[first_diagonal + i]) / 16.0;
         // The last coefficient has other bits for its level.
         float cost = sum + position_bits.x + position_bits.y * log2(float(i + 1)) - 1.5;
@@ -322,10 +348,10 @@ float coded_cost(uint plane, ivec2 size) {
             last = i;
         }
     }
-    barrier();
     float empty = weights[plane] * total + 0.5 * lambda;
 #ifdef KEEP_COEFFICIENTS
     has_coefficients = least < 0.0;
+    if (!KEEPS_COEFFICIENTS) return empty + lambda * min(least, 0.0);
     for (int i = id; i < count; i += int(LANES)) {
         float level = i % coded.x + i / coded.x <= last ? float(levels[base + i] >> 16) : 0.0;
         values[base + i] = level * (i == 0 ? quantizers.x : quantizers.y) * sign(values[base + i]);

@@ -5,6 +5,7 @@ use super::*;
 pub struct FilterTrials {
     filters: FilterPass,
     errors: [Program; 2],
+    cdef: Program,
     /// The frame without filters
     input: Option<Buffer<u16>>,
     /// The picture that the frame should look like
@@ -20,12 +21,31 @@ pub struct FilterTrials {
 /// The side of the squares that shaders/squared_errors.comp adds up
 const SQUARE: usize = 32;
 
+/// The blocks that shaders/cdef_trials.comp looks at are in squares of this many luma samples: it
+/// has one 8x8 block of each.
+const TRIED: usize = 16;
+/// How many strengths it can try at once
+const MOST_STRENGTHS: usize = 16;
+const CDEF_BINDINGS: usize = 9;
+
+/// The position of the 8x8 block of luma that stands for a square of 16x16 samples in trials of
+/// CDEF. The arguments and the result are in units of these sizes.
+pub fn tried_block(x: usize, y: usize) -> (usize, usize) {
+    (2 * x + y % 2, 2 * y + x % 2)
+}
+
 impl FilterTrials {
     pub fn new(context: &Arc<Context>) -> Result<Self> {
         let program = || Program::new(context, 3, 20, &[(shader!("squared_errors"), &[])]);
         Ok(Self {
             filters: FilterPass::new(context)?,
             errors: [program()?, program()?],
+            cdef: Program::new(
+                context,
+                CDEF_BINDINGS,
+                4 * (2 + MOST_STRENGTHS),
+                &[(shader!("cdef_trials"), &[])],
+            )?,
             input: None,
             source: None,
             sides: None,
@@ -93,7 +113,7 @@ impl FilterTrials {
                 at += count;
             }
         };
-        self.run(frame, first, headers, last, record, |commands| {
+        self.run(frame, first, headers, (last, "6b device: deblock"), record, |commands| {
             barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
         })?;
         let sums = self.sums.as_ref().expect("reserved above").slice(len)?;
@@ -108,6 +128,55 @@ impl FilterTrials {
             errors
         };
         Ok(sums.chunks(per_header).map(of_header).collect())
+    }
+
+    /// The squared errors of each plane in some of the blocks, see [`tried_block`], after CDEF with
+    /// each of `strengths`, but without the blocks that have no residual. `first` is a header whose
+    /// filters up to deblocking come before that. Without one, this starts with what the last call
+    /// used.
+    pub fn cdef_errors(
+        &mut self,
+        frame: &CodedFrame,
+        first: Option<&FrameHeader>,
+        damping: u8,
+        strengths: &[CdefStrength],
+    ) -> Result<Vec<[u64; 3]>> {
+        assert!(strengths.len() <= MOST_STRENGTHS);
+        let context = self.filters.context.clone();
+        let (width, height) = (self.filters.layouts[0].width, self.filters.layouts[0].height);
+        let groups = (width.div_ceil(8 * TRIED), height.div_ceil(8 * TRIED));
+        let len = groups.0 * groups.1 * strengths.len() * 3;
+        let sums = Buffer::reserve(&mut self.sums, &context, len, MemoryUse::Readback)?.raw;
+        let source = self.source.as_ref().expect("start() comes first").raw;
+        let mut push = [0; 2 + MOST_STRENGTHS];
+        (push[0], push[1]) = (damping.into(), strengths.len() as i32);
+        for (word, s) in push[2..].iter_mut().zip(strengths) {
+            *word = i32::from_le_bytes([s.y_pri, s.y_sec, s.uv_pri, s.uv_sec]);
+        }
+        // This only deblocks.
+        let mut header = frame.header.as_ref().clone();
+        (header.deblock, header.cdef) = ([false; 4], None);
+        let header = first.unwrap_or(&header);
+        let each = |this: &Self, commands: Commands, _| {
+            this.filters.set_buffers_of(&this.cdef, &[source, sums]);
+            barrier(&context.device, commands, SHADER_ACCESS, SHADER_ACCESS);
+            this.cdef.bind(commands, 0);
+            this.cdef.push(commands, 0, &push);
+            this.cdef.dispatch(commands, groups);
+        };
+        let headers = std::slice::from_ref(header);
+        self.run(frame, None, headers, (Stage::Deblocking, "6b device: cdef"), each, |commands| {
+            barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
+        })?;
+        let sums = self.sums.as_ref().expect("reserved above").slice(len)?;
+        let mut errors = vec![[0; 3]; strengths.len()];
+        for group in sums.as_chunks().0.chunks(strengths.len()) {
+            for (errors, sums) in errors.iter_mut().zip(group) {
+                let sums: &[u32; 3] = sums;
+                errors.iter_mut().zip(sums).for_each(|(error, &sum)| *error += u64::from(sum));
+            }
+        }
+        Ok(errors)
     }
 
     /// Writes the frame after the filters of `header` up to the stage `last` to `planes`.
@@ -128,7 +197,7 @@ impl FilterTrials {
             frame,
             None,
             headers,
-            last,
+            (last, "6b device: final"),
             |_, _, _| (),
             |commands| {
                 context.copy_buffer(commands, samples, result, count as u64 * 2);
@@ -149,7 +218,7 @@ impl FilterTrials {
         frame: &CodedFrame,
         first: Option<&FrameHeader>,
         headers: &[FrameHeader],
-        last: Stage,
+        (last, name): (Stage, &'static str),
         each: impl Fn(&Self, Commands, usize),
         end: impl FnOnce(Commands),
     ) -> Result<()> {
@@ -210,7 +279,6 @@ impl FilterTrials {
             context.write_timestamp(commands, 1);
         })?;
         if let Some([time]) = times {
-            let name = if last == Stage::Cdef { "6b device: cdef" } else { "6b device: deblock" };
             crate::stages::add(name, time);
         }
         self.has_units = true;

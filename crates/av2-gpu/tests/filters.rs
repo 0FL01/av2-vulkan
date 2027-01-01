@@ -1,9 +1,9 @@
 //! Compares the GPU in-loop filters with the CPU decoder, which is itself
 //! tested against the reference decoder on the same streams.
-use av2_bitstream::{CodedFrame, FrameHeader, RestorationType};
+use av2_bitstream::{CdefStrength, CodedFrame, FrameHeader, RestorationType};
 use av2_decoder::{Stage, SubPus, filter, plan::sub_pus};
 use av2_dsp::{plane::Plane, testing::Rng};
-use av2_gpu::{Context, FilterPass, FilterTrials};
+use av2_gpu::{Context, FilterPass, FilterTrials, tried_block};
 use common::{TestFrame, differences, frames, streams};
 use std::sync::Arc;
 
@@ -108,7 +108,7 @@ fn trials_match_single_filters() {
         };
         std::array::from_fn(of_plane)
     };
-    let mut count = 0;
+    let (mut count, mut strength_count) = (0, 0);
     for frame in streams().iter().flat_map(frames) {
         let TestFrame { name, coded, stages, .. } = frame;
         if coded.sequence.bit_depth > 10 || coded.header.cdef.is_none() {
@@ -143,12 +143,58 @@ fn trials_match_single_filters() {
         let expected = headers.each_ref().map(|h| run(&deblocked, h, Stage::Cdef));
         let found = trials.errors(&coded, Some(&with_delta(3)), &headers, Stage::Cdef).unwrap();
         assert_eq!(found, expected.each_ref().map(|p| errors(p, source)), "{name}: CDEF");
+
+        // Trials of many strengths only look at some blocks, and not at those without a residual.
+        let strengths = [[0, 0, 0, 0], [1, 0, 3, 0], [15, 1, 0, 2], [0, 4, 8, 4], [6, 2, 2, 0]]
+            .map(|[y_pri, y_sec, uv_pri, uv_sec]| CdefStrength { y_pri, y_sec, uv_pri, uv_sec });
+        let is_everywhere = {
+            let grid = &coded.parsed.cdef_idx;
+            (0..grid.rows).all(|row| (0..grid.cols).all(|col| grid.at(row, col) >= 0))
+        };
+        if is_everywhere && input.len() == 3 {
+            let damping = headers[0].cdef.as_ref().unwrap().damping;
+            let first = with_delta(3);
+            let found = trials.cdef_errors(&coded, Some(&first), damping, &strengths).unwrap();
+            let expected = strengths.map(|strength| {
+                let mut header = headers[0].clone();
+                header.cdef.iter_mut().flat_map(|c| &mut c.strengths).for_each(|s| *s = strength);
+                let filtered = run(&deblocked, &header, Stage::Cdef);
+                some_errors(&filtered, source)
+            });
+            // The blocks that are left out have the same errors for all strengths.
+            let compared = |errors: &[[u64; 3]]| -> Vec<[i64; 3]> {
+                let to_first =
+                    |own: &[u64; 3]| std::array::from_fn(|i| own[i] as i64 - errors[0][i] as i64);
+                errors.iter().map(to_first).collect()
+            };
+            assert_eq!(compared(&found), compared(&expected), "{name}: strengths");
+            strength_count += 1;
+        }
         let mut planes = input.to_vec();
         trials.finish(&coded, &headers[1], &mut planes, Stage::Cdef).unwrap();
         let wrong = differences(&planes, &expected[1]);
         assert!(wrong.is_empty(), "{name}: {}", wrong.join(", "));
         count += 1;
     }
-    assert!(count > 0);
+    assert!(count > 0 && strength_count > 0);
     assert_eq!(context.validation_errors(), 0);
+}
+
+/// The squared errors in the blocks that trials of CDEF look at
+fn some_errors(planes: &[Plane], source: &[Plane]) -> [u64; 3] {
+    let (columns, rows) = (planes[0].width / 8, planes[0].height / 8);
+    let of_plane = |i: usize| {
+        let size = (8 * planes[i].width / planes[0].width, 8 * planes[i].height / planes[0].height);
+        let blocks =
+            (0..rows.div_ceil(2)).flat_map(|y| (0..columns.div_ceil(2)).map(move |x| (x, y)));
+        let blocks =
+            blocks.map(|(x, y)| tried_block(x, y)).filter(|at| at.0 < columns && at.1 < rows);
+        let of_block = |(x, y): (usize, usize)| -> u64 {
+            let samples =
+                (0..size.0 * size.1).map(|k| (x * size.0 + k % size.0, y * size.1 + k / size.0));
+            samples.map(|(x, y)| (planes[i].at(x, y) - source[i].at(x, y)).pow(2) as u64).sum()
+        };
+        blocks.map(of_block).sum()
+    };
+    std::array::from_fn(of_plane)
 }

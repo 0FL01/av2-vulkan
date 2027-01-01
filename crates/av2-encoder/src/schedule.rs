@@ -20,8 +20,15 @@ use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
 /// How many frames are coded at the same time. More take more memory, but the device and the
-/// processors are busy with these.
+/// processors are busy with these. `AV2_ENC_FRAMES` is another number: with 1, the times of the
+/// stages do not depend on other frames.
 const MAX_RUNNING: usize = 5;
+
+fn max_running() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    let wanted = || std::env::var("AV2_ENC_FRAMES").ok()?.parse().ok();
+    *COUNT.get_or_init(|| wanted().unwrap_or(MAX_RUNNING).max(1))
+}
 
 /// Key frames get a finer quantizer if other frames follow, because these copy from them.
 const KEY_FRAME_BOOST: i32 = 18;
@@ -357,7 +364,7 @@ impl Schedule {
     /// Starts the frames that have everything they need. The last pictures of groups come first,
     /// because most others wait for them.
     fn start_jobs(&mut self) {
-        while self.running < MAX_RUNNING {
+        while self.running < max_running() {
             let is_ready = |(_, job): &(usize, &Job)| !job.is_started && job.known <= self.done;
             let ready = self.jobs.iter().enumerate().filter(is_ready);
             let Some((index, _)) = ready.min_by_key(|(i, job)| (job.step.level, *i)) else {

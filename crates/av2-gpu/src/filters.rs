@@ -19,7 +19,7 @@ use std::{
 };
 
 mod trials;
-pub use trials::FilterTrials;
+pub use trials::{FilterTrials, tried_block};
 
 const _: () = assert!(cfg!(target_endian = "little"));
 
@@ -576,6 +576,15 @@ impl FilterPass {
         let [a, b, c] = self.raw_samples;
         let (units, lists, tables) = (word(&self.units), word(&self.lists), self.tables.raw);
         self.program.set_buffers(&[self.frame.raw, units, a, b, c, side, tables, lists, raw]);
+    }
+
+    /// The same for a program whose first seven buffers are those of shaders/filters.glsl
+    fn set_buffers_of(&self, program: &Program, others: &[vk::Buffer]) {
+        let units = self.units.as_ref().map_or(vk::Buffer::null(), |b| b.raw);
+        let side = self.side.as_ref().map_or(vk::Buffer::null(), |b| b.raw);
+        let [a, b, c] = self.raw_samples;
+        let own = [self.frame.raw, units, a, b, c, side, self.tables.raw];
+        program.set_buffers(&[&own[..], others].concat());
     }
 
     fn sample_count(&self) -> usize {

@@ -57,10 +57,12 @@ layout(std430, binding = 4) buffer SamplesC { uint c[]; };
 layout(std430, binding = 5) readonly buffer Side { int side[]; };
 layout(std430, binding = 6) readonly buffer Tables { int tables[]; };
 
+#ifndef OWN_PUSH_CONSTANTS
 layout(push_constant) uniform Push {
     int planeIndex;
     int pass;
 };
+#endif
 
 const uint LEFT_EDGE = 1u;
 const uint TOP_EDGE = 2u;

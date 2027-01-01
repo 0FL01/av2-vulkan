@@ -183,6 +183,28 @@ by 10% and more with its clock. The streams are the same each time, also when se
 The device then took 231 ms for an inter frame. A smaller dense search, every other row in the wider one, and only
 DC and smooth prediction of chroma in the plans of inter frames make that 215 ms, for 0.2% more data.
 
+Then (2027-01-01) the shaders themselves became faster. An inter frame needs 160 to 170 instead of
+320 ms of the same device (two cartoons and a film, `AV2_ENC_FRAMES=1`), and three files at the same
+time 4.7 instead of 3.3 pictures per second, for 0.5 to 0.8% more data:
+
+- Samples of 8 bits are bytes on the device, and the horizontal filters are integer dot products of
+  four bytes, which Vulkan 1.3 always has (`plan.glsl`).
+- The costs of coefficients stop at the last level that is not 0, and blocks with so little energy
+  that they cannot have a level get no transform. Neither changes the result.
+- Warps add up the products of gradients for each unit of 4x4 samples, and multiply these with the
+  position of the unit.
+- `cdef_trials.comp` tries all strengths of CDEF at once, in one of four 8x8 blocks, and only adds up
+  the errors. Before, each strength filtered and compared the whole picture.
+- The first search compares squared errors of bytes: in the small picture, and then around the best
+  vector of that and around no movement in the whole one.
+- Only squares search with large steps. Other areas start from the vectors of those around them.
+- Intra modes of inter frames start with DC. The others follow where that is not much too expensive.
+
+What did not help: skipping the areas that are no squares where a square and its quarters have very
+different costs. This only works for 3 to 5% of the samples at 0.2% more data, because the
+differences are small in real pictures. Fewer rounds of the search with large steps save 15 ms, but
+take 1.2% more data in groups of 16, and only tests with at least 17 pictures show that.
+
 `av2enc` encodes several files at the same time if they have commas between them, with one device
 for all. Use that instead of several processes. `AV2_ENC_TRACE=1` prints how long each stage takes.
 
