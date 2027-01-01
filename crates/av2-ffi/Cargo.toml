@@ -13,6 +13,7 @@ name = "av2"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [features]
+vlc = [] # Private temporal-unit scanner for the VLC 3 plugin.
 default = ["gpu", "encoder"]
 gpu = ["dep:av2-gpu"]
 encoder = ["gpu", "dep:av2-encoder", "dep:av2-dsp"]

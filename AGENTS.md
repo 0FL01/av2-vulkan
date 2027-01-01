@@ -83,11 +83,15 @@ of the work as possible; the CPU only keeps what pays there.
   BT.709 / BT.2020 / Identity / full-range, HDR PQ/HLG tone-mapping, BT.2020→BT.709
   gamut mapping). Own build.rs compiles `shaders/*.vert|frag` (add new shaders to its
   `SHADERS` list).
-- `contrib/vlc-av2/` — a VLC codec module (`av2.c`, modeled on VLC's dav1d.c) plus a
-  README with the meson/fourcc steps to build VLC with AV2 playback. Requests
-  `pack_8bit = 1` for direct `memcpy` plane copies. Syntax-checked with
-  `tools/check-contrib.sh` (`gcc -std=c11 -Wall -Wextra -Werror` against stub headers,
-  plus a C linkage smoke test against `libav2`); not yet compiled against a VLC tree.
+- `contrib/vlc-av2/` — external VLC 3 CPU decoder and OBU/IVF demuxer, built with real
+  VLC headers. `demux.c` and `av2-ffi/src/vlc.rs` share a private `Unit` ABI (feature
+  `vlc`). Raw timestamps follow output order, not coded packet order. See the plugin
+  README for native libVLC YUV tests and the Flathub extension build.
+  For deployment, install the bundle with `flatpak install --system --noninteractive`
+  when authorized; otherwise use `--user` and report the scope. Keep a bundle copy in
+  `${XDG_DATA_HOME:-$HOME/.local/share}/av2-vulkan/` outside the checkout. Verify both
+  modules with `flatpak run org.videolan.VLC --list` without `VLC_PLUGIN_PATH`. Never
+  deploy via a symlink into the repo or record host-specific details here.
 - `contrib/ffmpeg-av2/` — FFmpeg `FFCodec` decoder (`libav2dec.c`, modeled on
   FFmpeg's `libdav1d.c`, zero-copy `AVBufferRef` + `pack_8bit = 1`) and encoder
   (`libav2enc.c`) wrappers, `ffmpeg-7.1-av2.patch` (adds `AV_CODEC_ID_AV2`, `AV02` IVF

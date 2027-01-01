@@ -31,6 +31,8 @@
 use av2_bitstream::{ChromaFormat, Error as StreamError, Obu, VisibleArea, leb128};
 
 mod encoder;
+#[cfg(feature = "vlc")]
+mod vlc;
 #[cfg(feature = "gpu")]
 use av2_bitstream::{ColorInfo, TimingInfo};
 use av2_decoder::{Decoder as CpuDecoder, Frame, PacketMeta};

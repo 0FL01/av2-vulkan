@@ -2,8 +2,7 @@
  * av2.c: AV2 decoder module for VLC, using the av2-vulkan C library
  *****************************************************************************
  * Modeled on modules/codec/dav1d.c, but decoding through libav2 (the
- * av2-vulkan project: https://github.com/fer-marino/av2-vulkan), which runs
- * the sample work in Vulkan compute shaders.
+ * av2-vulkan project: https://github.com/fer-marino/av2-vulkan), using its CPU backend.
  *
  * This program is free software; you can redistribute it and/or modify it
  * under the terms of the GNU Lesser General Public License as published by
@@ -21,37 +20,38 @@
 
 #include <av2.h>
 
-/* VLC master does not define the AV2 fourcc yet; add it to
- * include/vlc_fourcc.h when upstreaming:
- *   #define VLC_CODEC_AV2 VLC_FOURCC('a','v','2',' ')
- */
-#ifndef VLC_CODEC_AV2
-# define VLC_CODEC_AV2 VLC_FOURCC('a','v','2',' ')
-#endif
+#include "demux.h"
 
 static int  OpenDecoder(vlc_object_t *);
 static void CloseDecoder(vlc_object_t *);
 
 vlc_module_begin()
     set_shortname("av2")
-    set_description(N_("av2-vulkan AV2 video decoder (Vulkan compute)"))
+    set_description("AV2 software video decoder")
     set_capability("video decoder", 190)
     set_callbacks(OpenDecoder, CloseDecoder)
     set_subcategory(SUBCAT_INPUT_VCODEC)
-    add_bool("av2-gpu", true, "Decode on the GPU with Vulkan", NULL)
+    add_submodule()
+    set_description("AV2 raw OBU and IVF demuxer")
+    set_capability("demux", 250)
+    add_shortcut("av2obu", "av2ivf")
+    set_callbacks(OpenDemux, CloseDemux)
+    set_subcategory(SUBCAT_INPUT_DEMUX)
+    add_float_with_range("av2-fps", 0., 0., 1000., "Raw AV2 frame rate (0: automatic)", NULL, false)
 vlc_module_end()
 
-typedef struct
+struct decoder_sys_t
 {
     Av2Decoder *dec;
-    bool use_gpu;
+    uint32_t sar_num, sar_den;
+    uint8_t primaries, transfer, matrix, full_range;
     bool format_set;
     int width;
     int height;
     int bpc;
     int layout;
-    vlc_tick_t pts;
-} decoder_sys_t;
+    date_t display;
+};
 
 static vlc_fourcc_t ChromaOf(const Av2Picture *pic)
 {
@@ -76,8 +76,8 @@ static int UpdateFormat(decoder_t *dec, const Av2Picture *pic)
 
     v->i_visible_width  = pic->width;
     v->i_visible_height = pic->height;
-    v->i_width  = (pic->width  + 0x7F) & ~0x7F;
-    v->i_height = (pic->height + 0x7F) & ~0x7F;
+    v->i_width  = (pic->width  + 1) & ~1;
+    v->i_height = (pic->height + 1) & ~1;
     dec->fmt_out.i_codec = ChromaOf(pic);
     if (unlikely(dec->fmt_out.i_codec == 0))
         return -1;
@@ -107,16 +107,18 @@ static int UpdateFormat(decoder_t *dec, const Av2Picture *pic)
         case 10: v->space = COLOR_SPACE_BT2020; break;
         default: v->space = COLOR_SPACE_UNDEF; break;
     }
-    v->color_range = pic->full_range ? COLOR_RANGE_FULL : COLOR_RANGE_LIMITED;
+    v->b_color_range_full = pic->full_range;
+    p_sys->primaries = pic->color_primaries;
+    p_sys->transfer = pic->transfer_characteristics;
+    p_sys->matrix = pic->matrix_coefficients;
+    p_sys->full_range = pic->full_range;
+    p_sys->sar_num = pic->sar_num;
+    p_sys->sar_den = pic->sar_den;
+    v->i_sar_num = v->i_sar_den = 1;
     if (pic->sar_num > 0 && pic->sar_den > 0)
     {
         v->i_sar_num = pic->sar_num;
         v->i_sar_den = pic->sar_den;
-    }
-    if (!v->i_sar_num || !v->i_sar_den)
-    {
-        v->i_sar_num = 1;
-        v->i_sar_den = 1;
     }
     p_sys->width = pic->width;
     p_sys->height = pic->height;
@@ -138,47 +140,20 @@ static void CopyPlane(picture_t *dst, int plane, const Av2Picture *src,
     const ptrdiff_t src_stride = src->stride[plane];
     uint8_t *dst_pixels = dst->p[plane].p_pixels;
     const ptrdiff_t dst_stride = dst->p[plane].i_pitch; /* in bytes */
-    if (src->sample_bytes == 1)
-    {
-        for (int y = 0; y < height; y++)
-        {
-            memcpy(dst_pixels + (size_t)y * dst_stride,
-                   src_pixels + (size_t)y * src_stride,
-                   (size_t)width);
-        }
-    }
-    else if (src->bpc == 8)
-    {
-        for (int y = 0; y < height; y++)
-        {
-            const uint16_t *row = (const uint16_t *)(src_pixels + (size_t)y * src_stride * 2);
-            uint8_t *out = dst_pixels + (size_t)y * dst_stride;
-            for (int x = 0; x < width; x++)
-                out[x] = (uint8_t)row[x];
-        }
-    }
-    else
-    {
-        for (int y = 0; y < height; y++)
-        {
-            const uint16_t *row = (const uint16_t *)(src_pixels + (size_t)y * src_stride * 2);
-            uint8_t *out = dst_pixels + (size_t)y * dst_stride;
-            memcpy(out, row, (size_t)width * 2);
-        }
-    }
+    for (int y = 0; y < height; y++)
+        memcpy(dst_pixels + (size_t)y * dst_stride,
+               src_pixels + (size_t)y * src_stride * src->sample_bytes,
+               (size_t)width * src->sample_bytes);
 }
+
+static void FlushDecoder(decoder_t *dec);
 
 static int Decode(decoder_t *dec, block_t *block)
 {
     decoder_sys_t *p_sys = dec->p_sys;
 
-    if (p_sys->dec == NULL)
-    {
-        if (block)
-            block_Release(block);
-        return VLCDEC_ECRITICAL;
-    }
-
+    if (block && (block->i_flags & (BLOCK_FLAG_DISCONTINUITY | BLOCK_FLAG_CORRUPTED)))
+        FlushDecoder(dec);
     if (block && (block->i_flags & BLOCK_FLAG_CORRUPTED))
     {
         block_Release(block);
@@ -187,8 +162,11 @@ static int Decode(decoder_t *dec, block_t *block)
 
     if (block)
     {
-        p_sys->pts = block->i_pts != VLC_TICK_INVALID ? block->i_pts : block->i_dts;
-        int64_t pts = p_sys->pts != VLC_TICK_INVALID ? (int64_t)p_sys->pts : AV2_NOPTS_VALUE;
+        /* Raw OBU has decode order but no presentation timestamps. A TU
+         * can decode hidden frames or release several pictures at once. */
+        if (date_Get(&p_sys->display) == VLC_TICK_INVALID)
+            date_Set(&p_sys->display, block->i_dts);
+        int64_t pts = block->i_pts != VLC_TICK_INVALID ? block->i_pts : AV2_NOPTS_VALUE;
         int res = av2_send_data_with_pts(p_sys->dec, block->p_buffer, block->i_buffer, pts, NULL);
         if (res == AV2_ERROR)
         {
@@ -225,7 +203,10 @@ static int Decode(decoder_t *dec, block_t *block)
         }
 
         if ((!p_sys->format_set || pic.width != p_sys->width || pic.height != p_sys->height
-             || pic.bpc != p_sys->bpc || pic.layout != p_sys->layout)
+             || pic.bpc != p_sys->bpc || pic.layout != p_sys->layout
+             || pic.color_primaries != p_sys->primaries || pic.transfer_characteristics != p_sys->transfer
+             || pic.matrix_coefficients != p_sys->matrix || pic.full_range != p_sys->full_range
+             || pic.sar_num != p_sys->sar_num || pic.sar_den != p_sys->sar_den)
             && UpdateFormat(dec, &pic) != 0)
         {
             av2_picture_unref(&pic);
@@ -235,7 +216,7 @@ static int Decode(decoder_t *dec, block_t *block)
         if (unlikely(out == NULL))
         {
             av2_picture_unref(&pic);
-            return VLCDEC_EGENERIC;
+            return VLCDEC_SUCCESS;
         }
         const int ss_x = pic.layout == AV2_PIXEL_LAYOUT_I420 || pic.layout == AV2_PIXEL_LAYOUT_I422;
         const int ss_y = pic.layout == AV2_PIXEL_LAYOUT_I420;
@@ -246,7 +227,8 @@ static int Decode(decoder_t *dec, block_t *block)
             CopyPlane(out, 2, &pic, (pic.width + ss_x) >> ss_x, (pic.height + ss_y) >> ss_y);
         }
         out->b_progressive = true;
-        out->date = pic.pts != AV2_NOPTS_VALUE ? (vlc_tick_t)pic.pts : p_sys->pts;
+        out->date = pic.pts != AV2_NOPTS_VALUE ? pic.pts : date_Get(&p_sys->display);
+        date_Increment(&p_sys->display, 1);
         decoder_QueueVideo(dec, out);
         av2_picture_unref(&pic);
     }
@@ -259,28 +241,24 @@ static void FlushDecoder(decoder_t *dec)
     if (p_sys->dec)
         av2_decoder_flush(p_sys->dec);
     p_sys->format_set = false;
-    p_sys->width = 0;
-    p_sys->height = 0;
-    p_sys->bpc = 0;
-    p_sys->layout = 0;
-    p_sys->pts = VLC_TICK_INVALID;
+    date_Set(&p_sys->display, VLC_TICK_INVALID);
 }
 
 static int OpenDecoder(vlc_object_t *p_this)
 {
     decoder_t *dec = (decoder_t *)p_this;
 
-    if (dec->fmt_in->i_codec != VLC_CODEC_AV2)
+    if (dec->fmt_in.i_codec != VLC_CODEC_AV2)
         return VLC_EGENERIC;
 
-    decoder_sys_t *p_sys = vlc_obj_malloc(p_this, sizeof(*p_sys));
+    decoder_sys_t *p_sys = vlc_obj_calloc(p_this, 1, sizeof(*p_sys));
     if (!p_sys)
         return VLC_ENOMEM;
 
-    p_sys->use_gpu = var_InheritBool(p_this, "av2-gpu");
     Av2Settings settings;
     av2_default_settings(&settings);
-    settings.use_gpu = p_sys->use_gpu ? 1 : 0;
+    settings.use_gpu = 0;
+    settings.max_frame_pixels = 8192u * 4320;
     settings.pack_8bit = 1;
     if (av2_decoder_open(&p_sys->dec, &settings) != AV2_OK)
     {
@@ -288,19 +266,19 @@ static int OpenDecoder(vlc_object_t *p_this)
         return VLC_EGENERIC;
     }
     p_sys->format_set = false;
-    p_sys->width = 0;
-    p_sys->height = 0;
-    p_sys->bpc = 0;
-    p_sys->layout = 0;
-    p_sys->pts = VLC_TICK_INVALID;
+    if (dec->fmt_in.video.i_frame_rate && dec->fmt_in.video.i_frame_rate_base)
+        date_Init(&p_sys->display, dec->fmt_in.video.i_frame_rate, dec->fmt_in.video.i_frame_rate_base);
+    else
+        date_Init(&p_sys->display, 25, 1);
+    date_Set(&p_sys->display, VLC_TICK_INVALID);
 
     dec->fmt_out.i_codec = VLC_CODEC_I420;
-    dec->fmt_out.video.i_width  = dec->fmt_in->video.i_width;
-    dec->fmt_out.video.i_height = dec->fmt_in->video.i_height;
-    dec->fmt_out.video.i_visible_width  = dec->fmt_in->video.i_visible_width;
-    dec->fmt_out.video.i_visible_height = dec->fmt_in->video.i_visible_height;
-    dec->fmt_out.video.i_frame_rate = dec->fmt_in->video.i_frame_rate;
-    dec->fmt_out.video.i_frame_rate_base = dec->fmt_in->video.i_frame_rate_base;
+    dec->fmt_out.video.i_width  = dec->fmt_in.video.i_width;
+    dec->fmt_out.video.i_height = dec->fmt_in.video.i_height;
+    dec->fmt_out.video.i_visible_width  = dec->fmt_in.video.i_visible_width;
+    dec->fmt_out.video.i_visible_height = dec->fmt_in.video.i_visible_height;
+    dec->fmt_out.video.i_frame_rate = dec->fmt_in.video.i_frame_rate;
+    dec->fmt_out.video.i_frame_rate_base = dec->fmt_in.video.i_frame_rate_base;
 
     dec->p_sys = p_sys;
     dec->pf_decode = Decode;

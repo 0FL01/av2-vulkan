@@ -1,57 +1,76 @@
-# VLC integration for av2-vulkan
+# AV2 software playback in VLC 3 (Linux)
 
-`av2.c` is a VLC video decoder module for AV2, modeled on VLC's own
-`modules/codec/dav1d.c`, but decoding through the av2-vulkan C library
-(`crates/av2-ffi`, header `crates/av2-ffi/include/av2.h`) instead of libdav2d.
-The module feeds demuxed blocks to `av2_send_data_with_pts`, takes pictures with
-`av2_get_picture`, and copies them into VLC pictures (our samples are always
-16-bit; the module narrows to 8-bit for 8-bit streams). On seek/flush it calls
-`av2_decoder_flush` so the Vulkan context and compiled pipelines stay warm.
+One external `libav2_plugin.so` contains a demuxer and a video decoder. It
+statically links `av2-ffi` with `--no-default-features --features vlc` (CPU only).
+No VLC source changes, FFmpeg patch, Vulkan driver or separate `libav2.so` needed.
+The x86-64 build uses the repository's x86-64-v3 baseline.
 
-A `pkg-config` template is provided at `crates/av2-ffi/av2.pc.in`.
+## Flathub VLC
 
-It is written against the VLC 4.x codec API but has **not** been compiled
-against a VLC tree yet — treat it as a ready-to-test starting point.
+From the repository root with Rust 1.95+, a C compiler, pkg-config, Flatpak and
+`org.videolan.VLC` stable installed:
 
-## Applying to a VLC source tree
+```sh
+contrib/vlc-av2/bundle.sh
+flatpak install --user ./target/vlc/org.videolan.VLC.Plugin.av2.flatpak
+flatpak run org.videolan.VLC --list | grep ' av2 '
+flatpak run org.videolan.VLC /path/to/clip.obu
+```
 
-1. Build the static library and note the paths:
+Quit any running VLC instance first. The bundle installs a per-user extension,
+not a replacement player. The VLC Flatpak exports its SDK headers and merges
+extension plugins into its own search path. The script builds with the host
+compiler against these headers, so use a compatible host libc/toolchain; this
+is not a cross-distribution SDK build. Tested on Fedora 45 x86-64 with VLC
+3.0.23, extension branch `3-5.15-25.08`. Rebuild if the extension branch changes.
+Use `flatpak install --user --reinstall ./target/vlc/org.videolan.VLC.Plugin.av2.flatpak`
+to replace a local build, or `flatpak uninstall --user org.videolan.VLC.Plugin.av2`
+to remove it.
 
-       cargo build --release -p av2-ffi
-       # -> target/release/av2.lib (Windows) or libav2.a (Linux)
-       # header: crates/av2-ffi/include/av2.h
+## Native VLC
 
-2. Copy `av2.c` into `modules/codec/` of a VLC checkout and add a plugin to
-   `modules/codec/meson.build`:
+Install VLC 3 development files (`vlc-devel` on Fedora, `libvlccore-dev` on
+Debian/Ubuntu). `pkg-config --modversion vlc-plugin` should return 3.x.
 
-       av2_dep = declare_dependency(
-         include_directories: include_directories('/path/to/av2-vulkan/crates/av2-ffi/include'),
-         link_args: ['/path/to/av2-vulkan/target/release/av2.lib'],  # or -lav2 with -L
-       )
-       shared_module('av2_plugin', 'av2.c',
-         dependencies: [av2_dep],
-         name_prefix: 'lib', name_suffix: 'plugin',
-         install: true, install_dir: vlc_libdir / 'plugins' / 'codec')
+```sh
+contrib/vlc-av2/build.sh
+export VLC_PLUGIN_PATH="$PWD/target/vlc/plugins${VLC_PLUGIN_PATH:+:$VLC_PLUGIN_PATH}"
+vlc /path/to/clip.ivf
+```
 
-3. The fourcc: if `VLC_CODEC_AV2` is not yet in `include/vlc_fourcc.h`, add
+The native module was tested with libVLC 3.0.24. If `CARGO_TARGET_DIR` is set,
+substitute it for `target` in the output paths.
 
-       #define VLC_CODEC_AV2 VLC_FOURCC('a','v','2',' ')
+## Formats and timing
 
-   and register it in `src/misc/fourcc.c` ("av2 " / "V_AV2" descriptions).
-   `av2.c` has a fallback define, but demuxers need the real one.
+- AV2 v1.0.0 length-prefixed raw OBUs with an initial temporal delimiter or
+  sequence header, and IVF (`DKIF`/`AV02`) with one complete unit per packet.
+  Detection checks the AV2 sequence header, not the filename. No audio,
+  MP4/Matroska track mapping or AV2 encoding. VLC's file chooser may require
+  **All files**. Drag and drop works independently of file associations.
+- Raw OBU has no packet PTS. The decoder dates frames in presentation order,
+  not decode order. `--av2-fps=23.976` overrides the initial content timing;
+  absent both, the fallback is 25 fps. IVF uses the container clock and PTS
+  relative to the first timestamp. Rates from 0.1 to 1000 Hz are supported.
+- 8/10/12-bit planar gray, 4:2:0, 4:2:2 and 4:4:4 on little-endian hosts.
+  Maximum unit size is 64 MiB, maximum frame area 8192 × 4320 pixels.
+- Fast-seek inputs are scanned at open for duration and seek offsets. Seeking
+  replays from a closed-loop key with a sequence header, or from the beginning
+  if needed. Other inputs play linearly. High resolutions can be slower than
+  real time on the scalar CPU decoder; try `--rate=0.4` for slow playback.
 
-4. Demuxer mapping (upstream work, not in this repo): MP4 `av2C` sample entry
-   / `av2 ` sample entry, Matroska `V_AV2`, and the AV2-in-OBU temporal
-   delimiter demuxer must set `fmt.i_codec = VLC_CODEC_AV2`. dav2d's own VLC
-   module will also want AV2 eventually; this module registers at capability
-   190 so an upstream dav2d-based AV2 module (200) wins if both are present.
+## Verification
 
-5. Build VLC with the module and play any `.obu` (annex-B/section 5) file
-   or a container with AV2 tracks.
+```sh
+cargo test --release -p av2-ffi --no-default-features --features vlc
+cargo build --release -p av2-decoder
+contrib/vlc-av2/build.sh
+python3 contrib/vlc-av2/test.py
+```
 
-## Longer term
-
-VideoLAN's dav2d already lists "use more GPU decoding when possible" as a
-goal. Instead of a separate VLC module, the cleanest upstream path may be to
-contribute this Vulkan decode path into dav2d itself behind its API — the C
-API in `crates/av2-ffi` is shaped like dav1d's for exactly that reason.
+The Python test uses native `libvlc.so.5` and its `yuv` video output (no Python
+VLC bindings). It compares rendered planes byte for byte with `av2dec`, including
+reordering, high bit depths and IVF, and exercises duration, pause, seeks and
+restart. Run on an unloaded machine: VLC's display clock can repeat or drop
+frames independently of the decoder. The Rust scanner tests use both reference
+corpora and run without VLC.
