@@ -5,6 +5,30 @@ the sample work (inverse transform, prediction, in-loop filters, film grain). Th
 bit-exactness with the AVM v1.0.0 reference decoder on the test streams. See
 `docs/architecture.md` for the stage pipeline and why it is split this way.
 
+## Goal and hard rules of the encoder
+
+The purpose of the encoder is to convert existing H.264 files to AV2 so that they take less
+space on a disk: storage, not streaming. So small files at nearly the same quality come first,
+then the speed of the conversion, and latency does not matter. The device (Vulkan) does as much
+of the work as possible; the CPU only keeps what pays there.
+
+- **Every stream must be a standard AV2 v1.0.0 stream.** Any conforming decoder or player has to
+  decode it, not only the one in this repository. No private syntax, no metadata that decoding
+  depends on, no dependence on how our decoder behaves where it differs from the specification,
+  and no shortcut that leaves the limits of the specification (levels, tile sizes, ranges of
+  values). If a speedup needs any of that, drop the speedup.
+- **Check streams with a decoder that is not ours.** Our encoder and decoder share code, so a
+  common mistake is invisible to the tests. After a change to what the encoder writes, decode its
+  output with AVM v1.0.0 (`avmdec --rawvideo -o out.yuv in.obu`) and compare that with
+  `av2dec in.obu out.yuv`: they have to be the same bytes.
+- Estimates on the device may be rough, as they only choose what to code. What is coded and what
+  is predicted from has to be exact. The same input has to give the same stream each time.
+- Do not hold the lock of a pass of the device while the thread pool works: tasks of the pool wait
+  for the same passes, and that is a deadlock with several files. Before pushing a change to how
+  frames or files overlap, encode three or more files of 250+ frames in one run.
+- Keep each submission short (well under a second on an integrated GPU): the kernel resets the
+  device after about two.
+
 ## Layout
 
 - `crates/av2-bitstream` — OBU/header/tile parsing. The only unsafe code is the SSE2 symbol
