@@ -142,7 +142,7 @@ impl TrialPass {
         let depth = input.bit_depth;
         if self.program.as_ref().is_none_or(|program| program.0 != depth) {
             let stages = [0, 1, 2, 3, 4].map(|stage| [stage, depth]);
-            let shaders = stages.each_ref().map(|stage| (shader!("trial"), &stage[..]));
+            let shaders = stages.each_ref().map(|stage| (shader!("trial").narrow(), &stage[..]));
             self.program = Some((depth, Program::new(&context, 14, 17 * 4, &shaders)?));
         }
         let program = &self.program.as_ref().expect("just made").1;

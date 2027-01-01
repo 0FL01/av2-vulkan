@@ -132,6 +132,7 @@ If you add a new shader, also add its name to the `SHADERS` array in `build.rs`.
 ## Environment variables
 
 - `AV2_GPU=<text>` — pick the device whose name contains `<text>`.
+- `AV2_ENC_JOBS=<n>` — how many of its inputs `av2enc` encodes at the same time (default 5).
 - `AV2_ENC_GPU=1` — `av2enc` plans blocks and searches motion vectors on the GPU; the stream is
   not the same as without it (see `docs/encoder.md`).
 - `AV2_ENC_TRACE=1` — `av2enc` prints the time of each stage, on the host and on the device.

@@ -23,13 +23,18 @@ const MARGIN: f32 = 0.05;
 const DIVIDED_BITS: f32 = 160.0;
 /// How many ways to divide an area are tried at most
 const DIVISIONS: usize = 2;
-/// Intra modes are good in an area if they cost less than this times the cost of motion.
+/// Intra modes are good in an area if they cost less than this times the cost of motion. Then motion
+/// is not tried in it, because nine of ten such areas have intra modes at the end.
 const NEAR_INTRA: f32 = 1.1;
 /// Intra modes are tried in inter frames if their cost exceeds that of motion by up to this part of
 /// it.
 const INTRA_MARGIN: f32 = 0.6;
 
-/// All areas that a superblock can be divided into
+/// Squares up to this size can be divided into three parts in inter frames, and none into four. The
+/// device needs a third less time for the remaining areas, for 0.6% more data.
+const LARGEST_THREE: usize = 32;
+
+/// All areas that a superblock can be divided into, for key frames or for inter frames
 struct Areas {
     list: Vec<Area>,
     /// The area that each is a part of
@@ -41,12 +46,12 @@ struct Areas {
 }
 
 impl Areas {
-    fn get() -> &'static Self {
-        static AREAS: OnceLock<Areas> = OnceLock::new();
-        AREAS.get_or_init(Self::new)
+    fn get(is_key: bool) -> &'static Self {
+        static AREAS: [OnceLock<Areas>; 2] = [const { OnceLock::new() }; 2];
+        AREAS[usize::from(is_key)].get_or_init(|| Self::new(is_key))
     }
 
-    fn new() -> Self {
+    fn new(is_key: bool) -> Self {
         let (mut list, mut parents) = (vec![((0, 0), BlockSize::B64X64)], vec![0]);
         let mut ways = Vec::new();
         while ways.len() < list.len() {
@@ -60,8 +65,15 @@ impl Areas {
                     list.len() - 1
                 })
             };
+            let is_worth_it = |partition: Partition| match partition {
+                Partition::Horz | Partition::Vert => true,
+                Partition::Horz3 | Partition::Vert3 => {
+                    is_key || size.width().max(size.height()) <= LARGEST_THREE
+                }
+                _ => is_key,
+            };
             let ways_of_area = PARTITIONS.into_iter().filter_map(|(partition, bits)| {
-                let parts = parts(size, partition)?;
+                let parts = parts(size, partition).filter(|_| is_worth_it(partition))?;
                 Some((partition, bits, parts.into_iter().map(&mut index_of).collect()))
             });
             ways.push(ways_of_area.collect());
@@ -76,8 +88,7 @@ impl Areas {
 const INTRA_BITS: f32 = 14.0;
 
 /// The areas for a device
-fn list() -> Vec<PlanArea> {
-    let areas = Areas::get();
+fn list(areas: &Areas) -> Vec<PlanArea> {
     let list = areas.list.iter().zip(&areas.parents);
     let area = |(&(at, size), &parent): (&Area, &usize)| {
         let size: BlockSize = size;
@@ -153,8 +164,8 @@ pub fn key_superblocks(
     bit_depth: u32,
     quant: &Quantizers,
 ) -> Result<Vec<Known>, Error> {
-    let areas = Areas::get();
-    let list = list();
+    let areas = Areas::get(true);
+    let list = list(areas);
     let numbers = quant.numbers();
     let mut decoded: Option<[Plane; 3]> = None;
     // The estimates are much better with decoded samples around the areas. The first ones find an
@@ -290,7 +301,7 @@ pub fn superblocks(
     quant: &Quantizers,
     tip: Option<&[Plane; 3]>,
 ) -> Result<Vec<Known>, Error> {
-    let areas = Areas::get();
+    let areas = Areas::get(false);
     let (columns, rows) = (source[0].width / SUPERBLOCK, source[0].height / SUPERBLOCK);
     let position = |i: usize| (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
     let planes = inter.sources.iter().map(|source| source.planes);
@@ -321,7 +332,7 @@ pub fn superblocks(
             decoded: None,
             has_tip: tip.is_some(),
             bit_depth,
-            areas: &list(),
+            areas: &list(areas),
             starts: &starts,
             numbers: &numbers,
             step: inter.step,
@@ -383,8 +394,11 @@ fn known(
             _ => drop(known.allowed.insert(area, ways.iter().map(|way| way.0).collect())),
         }
         let motion = least(&costs[i]);
-        if intra_cost(&intra[i], lambda) > motion * (1.0 + INTRA_MARGIN) {
+        let intra = intra_cost(&intra[i], lambda);
+        if intra > motion * (1.0 + INTRA_MARGIN) {
             known.never_intra.insert(area);
+        } else if intra < motion * NEAR_INTRA {
+            known.only_intra.insert(area);
         }
         if motion < UNKNOWN {
             known.kinds.insert(area, costs[i].map(|cost| cost <= motion));

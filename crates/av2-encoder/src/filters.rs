@@ -34,7 +34,7 @@ pub fn choose(
         (0..errors.len()).min_by_key(error).unwrap_or(0)
     };
 
-    const DEBLOCK_DELTAS: [i32; 6] = [0, 1, -1, 2, -2, -4];
+    const DEBLOCK_DELTAS: [i32; 3] = [0, 2, -2];
     let with_deblock = |deltas: [i32; 4]| {
         let mut header = header.clone();
         (header.deblock, header.deblock_delta_q, header.cdef) = ([true; 4], deltas, None);

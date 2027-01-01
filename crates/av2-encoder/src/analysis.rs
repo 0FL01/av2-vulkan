@@ -2,7 +2,7 @@
 use crate::SUPERBLOCK;
 use crate::motion::{self, Mv, ReferenceBits, Search, Vectors};
 use crate::recon::{Levels, Quantizers};
-use crate::transform::{satd, satd_of_samples};
+use crate::transform::satd_of_samples;
 use crate::trial::Planned;
 use crate::warp::{self, Fitted};
 use av2_bitstream::ref_frame::TIP;
@@ -405,6 +405,8 @@ pub struct Known {
     pub kinds: HashMap<Area, [bool; 6]>,
     /// Where intra modes are not worth a trial
     pub never_intra: HashSet<Area>,
+    /// Those that are not worth trying motion in an inter frame
+    pub only_intra: HashSet<Area>,
     /// Good warps for a reference
     pub warps: HashMap<(Area, usize), warp::Model>,
     /// The best vector for each reference, with its cost
@@ -583,28 +585,6 @@ pub struct Inter<'a> {
 }
 
 impl Inter<'_> {
-    /// The difference between the source and the prediction of a plane.
-    pub fn residual(
-        &self,
-        source: &[Plane; 3],
-        bit_depth: u32,
-        (at, size): ((usize, usize), (usize, usize)),
-        vectors: &Vectors,
-        plane: usize,
-    ) -> Vec<f32> {
-        let ss = usize::from(plane > 0);
-        let ((x, y), (w, h)) = ((at.0 >> ss, at.1 >> ss), (size.0 >> ss, size.1 >> ss));
-        let source = &source[plane];
-        let rows = source.data[y * source.stride + x..].chunks(source.stride).take(h);
-        let samples = self.prediction(plane, bit_depth, ((x, y), (w, h)), vectors);
-        let mut residual = Vec::with_capacity(w * h);
-        for (a, b) in rows.zip(samples.chunks(w)) {
-            let pairs = a[..w].iter().zip(b);
-            residual.extend(pairs.map(|(&a, &b)| f32::from(a) - f32::from(b)));
-        }
-        residual
-    }
-
     /// The interpolation between the nearest references, for a block with the vector `mv`
     fn interpolation(
         &self,
@@ -697,12 +677,10 @@ impl Inter<'_> {
             let reference = self.sources[first as usize].search.reference;
             let mut scratch = motion::Scratch::default();
             let (samples, stride) = reference.block(at, vectors.mvs[0], size, &mut scratch);
-            return samples
-                .chunks(stride)
-                .take(size.1)
-                .flat_map(|row| &row[..size.0])
-                .copied()
-                .collect();
+            let mut result = Vec::with_capacity(size.0 * size.1);
+            let rows = samples.chunks(stride).take(size.1);
+            rows.for_each(|row| result.extend_from_slice(&row[..size.0]));
+            return result;
         }
         let ss = u32::from(plane > 0);
         let translate = |(source, mv): (usize, Mv), precision: Precision| {
@@ -730,6 +708,16 @@ impl Inter<'_> {
             _ => Vec::new(),
         }
     }
+}
+
+/// The difference between the source and a prediction with `w` columns.
+fn residual_of(source: &Plane, (x, y): (usize, usize), samples: &[u16], w: usize) -> Vec<f32> {
+    let rows = source.data[y * source.stride + x..].chunks(source.stride);
+    let mut residual = Vec::with_capacity(samples.len());
+    for (a, b) in rows.zip(samples.chunks_exact(w)) {
+        residual.extend(a[..w].iter().zip(b).map(|(&a, &b)| f32::from(a) - f32::from(b)));
+    }
+    residual
 }
 
 /// The columns and rows of a block that come from the inside of a reference
@@ -1249,8 +1237,10 @@ impl<'a> Analysis<'a> {
         let allowed = known.allowed.get(&((x, y), size)).cloned();
         let mut best: Option<(f32, Tree)> = None;
         if allowed.as_ref().is_none_or(|allowed| allowed.contains(&Partition::None)) {
+            let only_intra = known.only_intra.contains(&((x, y), size));
+            let inter = self.inter.filter(|_| !only_intra);
             let inter =
-                self.inter.map(|inter| self.inter_block(inter, state, known, (x, y), size, starts));
+                inter.map(|inter| self.inter_block(inter, state, known, (x, y), size, starts));
             let of_inter = |block: &Block| {
                 let levels = block.trial.levels.each_ref().map(|levels| Some(levels.clone()));
                 (block.cost, Choice::Inter(block.vectors, block.motion), levels)
@@ -1268,8 +1258,8 @@ impl<'a> Analysis<'a> {
                         self.block(state, (x, y), size, limit, known.has_plan);
                     match &inter {
                         Some(inter) if inter.cost < intra + INTRA_BITS * lambda => of_inter(inter),
-                        Some(_) => (intra + INTRA_BITS * lambda, Choice::Intra(modes), tried),
-                        None => (intra, Choice::Intra(modes), tried),
+                        None if !only_intra => (intra, Choice::Intra(modes), tried),
+                        _ => (intra + INTRA_BITS * lambda, Choice::Intra(modes), tried),
                     }
                 }
             };
@@ -1570,12 +1560,17 @@ impl<'a> Analysis<'a> {
         }
         // Only the best by a rough estimate are worth a trial.
         let mut order: Vec<(f32, usize)> = Vec::with_capacity(found.len());
-        let mut residuals = vec![None; found.len()];
+        // The sums of transformed differences, and the predictions where they were needed
+        let mut estimates: Vec<(f32, Option<Vec<u16>>)> = Vec::with_capacity(found.len());
+        let luma = &self.source[0];
+        let source = (&luma.data[at.1 * luma.stride + at.0..], luma.stride);
         for (i, (vectors, _, bits)) in found.iter().enumerate() {
+            let mut samples = None;
             let estimate = *rough.entry(((at, size), *vectors)).or_insert_with(|| {
-                let residual = inter.residual(self.source, self.bit_depth, (at, dims), vectors, 0);
-                satd(residuals[i].insert(residual), dims.0)
+                let predicted = inter.prediction(0, self.bit_depth, (at, dims), vectors);
+                satd_of_samples(source, (samples.insert(predicted), dims.0), dims)
             });
+            estimates.push((estimate, samples));
             order.push((estimate + lambda * bits, i));
         }
         order.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1587,8 +1582,9 @@ impl<'a> Analysis<'a> {
             let key = ((at, size), vectors);
             let mut trial = trials.get(&key).cloned();
             if trial.as_ref().is_none_or(|trial| !trial.is_whole && trial.cost < limit) {
-                let residual = residuals[i].take();
-                let new = self.with_vectors(inter, (at, size), &vectors, residual, limit, has_plan);
+                let (satd, luma) = std::mem::take(&mut estimates[i]);
+                let luma = (satd, luma);
+                let new = self.with_vectors(inter, (at, size), &vectors, luma, limit, has_plan);
                 trials.insert(key, new.clone());
                 trial = Some(new);
             }
@@ -1601,8 +1597,8 @@ impl<'a> Analysis<'a> {
         if has_plan && !best.trial.skip {
             // The transform types seldom change which vectors are best.
             let trial = finals.entry(((at, size), best.vectors)).or_insert_with(|| {
-                let vectors = &best.vectors;
-                let luma = inter.residual(self.source, self.bit_depth, (at, dims), vectors, 0);
+                let samples = inter.prediction(0, self.bit_depth, (at, dims), &best.vectors);
+                let luma = residual_of(luma, at, &samples, dims.0);
                 let [quick, all] = [true, false].map(|is_quick| {
                     self.quant.code_luma(tx_of(dims, false), None, &luma, is_quick)
                 });
@@ -1616,28 +1612,33 @@ impl<'a> Analysis<'a> {
         best
     }
 
-    /// Codes a block with inter prediction. `luma` is the residual if it is known. There is no
-    /// chroma if luma alone costs as much as `limit`.
+    /// Codes a block with inter prediction. `luma` is the sum of transformed differences, and the
+    /// prediction if it is known. There is no chroma if luma alone costs as much as `limit`.
     fn with_vectors(
         &self,
         inter: &Inter,
         (at, size): Area,
         vectors: &Vectors,
-        luma: Option<Vec<f32>>,
+        (satd, luma): (f32, Option<Vec<u16>>),
         limit: f32,
         is_quick: bool,
     ) -> Trial {
         let dims = (size.width(), size.height());
-        let residual =
-            |plane: usize| inter.residual(self.source, self.bit_depth, (at, dims), vectors, plane);
-        let luma = luma.unwrap_or_else(|| residual(0));
-        let satd = satd(&luma, dims.0);
+        let residual = |plane: usize, known: Option<Vec<u16>>| {
+            let ss = usize::from(plane > 0);
+            let (at, dims) = ((at.0 >> ss, at.1 >> ss), (dims.0 >> ss, dims.1 >> ss));
+            let samples = known
+                .unwrap_or_else(|| inter.prediction(plane, self.bit_depth, (at, dims), vectors));
+            residual_of(&self.source[plane], at, &samples, dims.0)
+        };
+        let luma = residual(0, luma);
         let (mut cost, levels) = self.quant.code_luma(tx_of(dims, false), None, &luma, is_quick);
         let mut levels = [levels, None, None];
         let is_whole = cost < limit;
         if is_whole {
             for plane in 1..3 {
-                let (more, of_plane) = self.quant.code(plane, tx_of(dims, true), &residual(plane));
+                let (more, of_plane) =
+                    self.quant.code(plane, tx_of(dims, true), &residual(plane, None));
                 cost += more;
                 levels[plane] = of_plane;
             }

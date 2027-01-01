@@ -10,13 +10,13 @@ layout(local_size_x = 64) in;
 layout(constant_id = 0) const uint STEP = 0;
 
 const uint VECTORS = 0, PAIRS = 1, WARPS = 2, COSTS = 3, COSTS_CHROMA = 4,
-           FIRST_INTRA = 5, INTRA = 6, INTRA_CHROMA = 7;
-const uint KINDS = 6, MODES = 13;
+           FIRST_INTRA = 5, INTRA = 6, INTRA_CHROMA = 7, MORE_COSTS = 8;
+const uint KINDS = 6, FIRST_KINDS = 3, MODES = 13;
 const uint INTRA_LIST = 1u << 0 | 1u << 1 | 1u << 2 | 1u << 9 | 1u << 12; // DC, V, H, SMOOTH, PAETH
 const uint INTRA_LIST_CHROMA = 1u << 0 | 1u << 9; // DC, SMOOTH
 
-// Other intra modes of inter frames are tried if DC costs up to this times what is worth it.
-const float DC_MOST = 1.5;
+// Pairs and warps are not tried in an area if DC costs less than this times simple motion.
+const float DC_WINS = 1.2;
 
 // By how much a reference can cost more than the best one in an area, to be tried in its parts
 const float WORST = 2.0;
@@ -43,6 +43,13 @@ bool is_worse(uint superblock, uint index, uint reference, out int mv) {
     return own > WORST * least;
 }
 
+// Whether some motion may be better than intra modes
+bool is_moving(uint at) {
+    float least = 1e30;
+    for (uint i = 0; i < FIRST_KINDS; i++) least = min(least, costs[at * KINDS + i]);
+    return least < UNKNOWN && intra_costs[at * MODES].x + lambda * intra_bits >= DC_WINS * least;
+}
+
 void main() {
     uint id = gl_GlobalInvocationID.x;
     if (id >= superblock_count * areas_in_step) return;
@@ -60,12 +67,12 @@ void main() {
             }
         }
     } else if (STEP == PAIRS) {
-        if (pair_of(superblock, index).x >= 0) wanted = 1;
+        if (is_moving(at) && pair_of(superblock, index).x >= 0) wanted = 1;
         else pairs[at].references = -1;
     } else if (STEP == WARPS) {
         int reference = best_references(superblock, index)[0];
         warps[2 * at + 1].reference = -1;
-        if (reference >= 0
+        if (reference >= 0 && is_moving(at)
             && weights[0] * found[found_at(superblock, index, reference)].error >= lambda * LEAST_BITS) {
             wanted = 1;
         } else {
@@ -73,14 +80,17 @@ void main() {
         }
     } else if (STEP == COSTS) {
         int best[2] = best_references(superblock, index);
-        bool has_kind[KINDS] = {
+        bool has_kind[FIRST_KINDS] = {
             best[0] >= 0, best[1] >= 0,
-            has_tip == 1 && found[found_at(superblock, index, reference_count - 1)].cost < UNKNOWN,
-            pairs[at].references >= 0, warps[2 * at].reference >= 0, warps[2 * at + 1].reference >= 0};
+            has_tip == 1 && found[found_at(superblock, index, reference_count - 1)].cost < UNKNOWN};
         for (uint i = 0; i < KINDS; i++) {
-            if (has_kind[i]) wanted |= 1u << i;
+            if (i < FIRST_KINDS && has_kind[i]) wanted |= 1u << i;
             else costs[at * KINDS + i] = 1e30;
         }
+    } else if (STEP == MORE_COSTS) {
+        if (pairs[at].references >= 0) wanted |= 1u << 3;
+        if (warps[2 * at].reference >= 0) wanted |= 1u << 4;
+        if (warps[2 * at + 1].reference >= 0) wanted |= 1u << 5;
     } else if (STEP == COSTS_CHROMA) {
         float least = 1e30;
         for (uint i = 0; i < KINDS; i++) least = min(least, costs[at * KINDS + i]);
@@ -104,7 +114,7 @@ void main() {
                 else intra_costs[at * MODES + i] = vec2(1e30);
             } else if (STEP == INTRA) {
                 if (reference_count == 0) wanted |= 1u << i;
-                else if (i > 0 && (INTRA_LIST >> i & 1) == 1 && intra_costs[at * MODES].x <= DC_MOST * most) {
+                else if (i > 0 && (INTRA_LIST >> i & 1) == 1 && intra_costs[at * MODES].x <= most) {
                     wanted |= 1u << i;
                 }
             } else if ((reference_count == 0 || (INTRA_LIST_CHROMA >> i & 1) == 1)

@@ -286,9 +286,12 @@ pub fn predict(plane: &mut Plane, site: &Site, prediction: &Prediction) {
     let stride = plane.stride;
     let rows = plane.block_mut(site.x, site.y).chunks_mut(stride);
     for (dst, src) in rows.zip(predicted.data.chunks_exact(site.w)) {
-        for (d, s) in dst.iter_mut().zip(src) {
-            *d = *s as u16;
+        let (dst, rest) = dst[..site.w].as_chunks_mut::<8>();
+        let (src, last) = src.as_chunks::<8>();
+        for (dst, src) in dst.iter_mut().zip(src) {
+            *dst = src.map(|v| v as u16);
         }
+        rest.iter_mut().zip(last).for_each(|(d, &s)| *d = s as u16);
     }
 }
 
@@ -580,6 +583,35 @@ fn ibp_weights(angle: i32) -> &'static [[i32; 16]; 16] {
     })
 }
 
+/// Writes the sums of `N` samples next to each other with their weights.
+#[inline(always)]
+fn filter_line<const N: usize>(
+    source: &[i32],
+    weights: &[i32; N],
+    shift: u32,
+    max: i32,
+    out: &mut [i32],
+) {
+    const LANES: usize = 8;
+    let sum = |rows: [i32; N]| {
+        let sum = rows.iter().zip(weights).map(|(v, weight)| v * weight).sum();
+        round2(sum, shift).clamp(0, max)
+    };
+    let (chunks, rest) = out.as_chunks_mut::<LANES>();
+    let done = chunks.len() * LANES;
+    for (x, out) in chunks.iter_mut().enumerate() {
+        let source = &source[x * LANES..][..LANES + N - 1];
+        let rows: [&[i32; LANES]; N] =
+            std::array::from_fn(|t| source[t..t + LANES].try_into().expect("is long enough"));
+        for (i, out) in out.iter_mut().enumerate() {
+            *out = sum(rows.map(|row| row[i]));
+        }
+    }
+    for (near, out) in source[done..].windows(N).zip(rest) {
+        *out = sum(std::array::from_fn(|t| near[t]));
+    }
+}
+
 /// The single directional prediction process, section 7.13.2.8.
 fn single_directional(
     site: &Site,
@@ -604,20 +636,6 @@ fn single_directional(
     }
     let (above, left) = (&*above, &*left);
     let max = site.max();
-    // The sample at a position with 6 fractional bits.
-    let interpolate = |edge: &Edge, idx: isize| {
-        let base = idx >> 6;
-        let shift = (idx >> 1) & 0x1f;
-        if luma {
-            let taps = &DR_INTERP_FILTER[shift as usize];
-            let near: &[i32; 4] =
-                edge.0[(base - 1 + Edge::START) as usize..].first_chunk().expect("is long enough");
-            let sum = (0..4).map(|t| taps[t] * near[t]).sum();
-            round2(sum, 7).clamp(0, max)
-        } else {
-            round2(edge[base] * (32 - shift as i32) + edge[base + 1] * shift as i32, 5)
-        }
-    };
     let slope = |angle: i32| DR_INTRA_DERIVATIVE[angle as usize] as isize;
     // The samples of a line parallel to an edge, from a position with 6 fractional bits
     let along = |edge: &Edge, idx: isize, out: &mut [i32]| {
@@ -628,20 +646,14 @@ fn single_directional(
         if inner.is_empty() {
             return;
         }
-        let from = |i: isize| &edge.0[(base + i + Edge::START) as usize..][..inside];
         if luma {
             let taps = &DR_INTERP_FILTER[shift as usize];
-            let [a, b, c, d] = [-1, 0, 1, 2].map(from);
-            for (i, out) in inner.iter_mut().enumerate() {
-                let sum = taps[0] * a[i] + taps[1] * b[i] + taps[2] * c[i] + taps[3] * d[i];
-                *out = round2(sum, 7).clamp(0, max);
-            }
+            let source = &edge.0[(base - 1 + Edge::START) as usize..][..inside + 3];
+            filter_line(source, taps, 7, max, inner);
         } else {
             let shift = shift as i32;
-            let [a, b] = [0, 1].map(from);
-            for (i, out) in inner.iter_mut().enumerate() {
-                *out = round2(a[i] * (32 - shift) + b[i] * shift, 5);
-            }
+            let source = &edge.0[(base + Edge::START) as usize..][..inside + 1];
+            filter_line(source, &[32 - shift, shift], 5, max, inner);
         }
     };
     match angle {
@@ -665,17 +677,37 @@ fn single_directional(
         }
         _ => {
             let (dx, dy) = (slope(180 - angle), slope(angle - 90));
+            // The first sample of each row whose line meets the edge above
+            let start = |i: isize| -(i + 1 + line) * dx;
+            let first = |i: isize| (-(1 + line) - (start(i) >> 6)).clamp(0, w) as usize;
+            // The others come from the left, where the samples of a column have the same fraction.
+            let mut columns = vec![0; site.w * site.h];
+            let mut row = 0;
+            for (j, column) in columns.chunks_exact_mut(site.h).take(first(h - 1)).enumerate() {
+                while first(row) <= j {
+                    row += 1;
+                }
+                let idx = (row << 6) - (j as isize + 1 + line) * dy;
+                let (base, shift) = (idx >> 6, (idx >> 1) & 0x1f);
+                let out = &mut column[row as usize..];
+                if luma {
+                    let taps = &DR_INTERP_FILTER[shift as usize];
+                    let source = &left.0[(base - 1 + Edge::START) as usize..][..out.len() + 3];
+                    filter_line(source, taps, 7, max, out);
+                } else {
+                    let shift = shift as i32;
+                    let source = &left.0[(base + Edge::START) as usize..][..out.len() + 1];
+                    filter_line(source, &[32 - shift, shift], 5, max, out);
+                }
+            }
             let mut data = vec![0; site.w * site.h];
             for (i, row) in data.chunks_exact_mut(site.w).enumerate() {
-                let i = i as isize;
-                let start = -(i + 1 + line) * dx;
-                // The first sample of the row whose line meets the edge above
-                let first = (-(1 + line) - (start >> 6)).clamp(0, w) as usize;
+                let first = first(i as isize);
                 let (from_left, from_above) = row.split_at_mut(first);
-                for (j, out) in from_left.iter_mut().enumerate() {
-                    *out = interpolate(left, (i << 6) - (j as isize + 1 + line) * dy);
+                for (out, column) in from_left.iter_mut().zip(columns.chunks_exact(site.h)) {
+                    *out = column[i];
                 }
-                along(above, start + ((first as isize) << 6), from_above);
+                along(above, start(i as isize) + ((first as isize) << 6), from_above);
             }
             Predicted { w: site.w, data }
         }
@@ -703,10 +735,17 @@ fn edge_filter_strength(size: usize, smooth: bool, angle: i32) -> usize {
 fn filter_edge(edge: &mut Edge, count: usize, strength: usize) {
     const KERNEL: [[i32; 5]; 3] = [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
     let Some(kernel) = strength.checked_sub(1).map(|i| KERNEL[i]) else { return };
-    let source = edge.clone();
-    let last = count as isize - 1;
-    for i in 1..=last {
-        let tap = |j: isize| kernel[j as usize] * source[(i - 2 + j).clamp(0, last) - 1];
-        edge[i - 1] = ((0..5).map(tap).sum::<i32>() + 8) >> 4;
+    let Some(last) = count.checked_sub(1) else { return };
+    // From the corner on, with the first sample and the last one repeated
+    let mut source = [0; 2 + 1 + 64 + 64 + 2];
+    let samples = &mut edge.0[Edge::START as usize - 1..][..count];
+    source[2..][..count].copy_from_slice(samples);
+    source[..2].fill(samples[0]);
+    source[2 + count..][..2].fill(samples[last]);
+    let [a, b, c, d, e] = std::array::from_fn(|j| &source[1 + j..][..last]);
+    for (i, out) in samples[1..].iter_mut().enumerate() {
+        // The kernels are symmetric.
+        let sum = kernel[0] * (a[i] + e[i]) + kernel[1] * (b[i] + d[i]) + kernel[2] * c[i];
+        *out = (sum + 8) >> 4;
     }
 }

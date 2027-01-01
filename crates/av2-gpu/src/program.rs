@@ -22,6 +22,14 @@ pub(crate) struct Program {
 pub(crate) struct Shader {
     pub name: &'static str,
     pub code: &'static [u8],
+    /// Whether subgroups of 32 are faster than larger ones, where a device has both
+    pub is_narrow: bool,
+}
+
+impl Shader {
+    pub fn narrow(self) -> Self {
+        Self { is_narrow: true, ..self }
+    }
 }
 
 macro_rules! shader {
@@ -29,6 +37,7 @@ macro_rules! shader {
         crate::program::Shader {
             name: $name,
             code: include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")),
+            is_narrow: false,
         }
     };
 }
@@ -39,6 +48,9 @@ struct Layout {
     set: vk::DescriptorSetLayout,
     pipeline: vk::PipelineLayout,
 }
+
+/// The size of subgroups for shaders that are faster with small ones
+pub(crate) const NARROW: u32 = 32;
 
 /// Layouts and pipelines, which all programs of a context share.
 #[derive(Default)]
@@ -176,11 +188,16 @@ impl Program {
         let entry = |i| vk::SpecializationMapEntry::default().constant_id(i).offset(i * 4).size(4);
         let entries: Vec<_> = (0..constants.len() as u32).map(entry).collect();
         let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
-        let stage = vk::PipelineShaderStageCreateInfo::default()
+        let mut narrow = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(NARROW);
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
             .name(c"main")
             .specialization_info(&specialization);
+        if shader.is_narrow && self.context.has_narrow_subgroups {
+            stage = stage.push_next(&mut narrow);
+        }
         let info = [vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(layout)

@@ -245,9 +245,16 @@ impl Quantizers {
         let Some(last) = last else { return (f32::INFINITY, None) };
         // Two more columns and rows make sure that there are neighbours.
         let stride = w + 2;
-        let mut levels = [0i32; 34 * 34];
-        // Where there are levels
-        let mut places = [0u16; 32 * 32];
+        // Most blocks are small, and zeros take time.
+        let (mut small, mut large);
+        let (levels, places): (&mut [i32], &mut [u16]) = if w.max(h) <= 16 {
+            small = ([0; 18 * 18], [0; 16 * 16]);
+            (&mut small.0, &mut small.1)
+        } else {
+            large = ([0; 34 * 34], [0; 32 * 32]);
+            (&mut large.0, &mut large.1)
+        };
+        // Where there are levels: the first of these places
         let mut count = 0;
         let logarithms = logarithms();
         let [first, more] = POSITION_BITS[plane.min(1)];

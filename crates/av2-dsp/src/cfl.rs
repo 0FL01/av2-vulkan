@@ -26,6 +26,11 @@ pub enum Alpha {
 }
 
 impl Context {
+    /// Whether [`Self::downsample`] is twice the sum of 2x2 samples.
+    fn averages_four(&self) -> bool {
+        self.ss == (1, 1) && self.filter.is_multiple_of(3)
+    }
+
     /// Sum of the luma samples at a chroma position, with 3 fractional bits.
     /// `at` reads luma at an offset from that position.
     #[inline]
@@ -43,6 +48,18 @@ impl Context {
     }
 }
 
+/// The sums of 2x2 samples, from column `x` on, in row `y` and `next`
+#[inline(always)]
+fn four_samples(
+    luma: &Plane,
+    (x, y): (usize, usize),
+    next: usize,
+) -> impl Iterator<Item = i32> + '_ {
+    let row = |y: usize| luma.data[y * luma.stride + x..][..luma.stride].as_chunks::<2>().0.iter();
+    let sum = |v: &[u16; 2]| i32::from(v[0]) + i32::from(v[1]);
+    row(y).zip(row(next)).map(move |(a, b)| sum(a) + sum(b))
+}
+
 fn offset(position: usize, delta: isize, clamp: bool) -> usize {
     position.saturating_add_signed(if clamp { delta.max(0) } else { delta })
 }
@@ -50,6 +67,9 @@ fn offset(position: usize, delta: isize, clamp: bool) -> usize {
 /// Adds the scaled luma detail to the DC prediction in `chroma`.
 pub fn predict(luma: &Plane, chroma: &mut Plane, site: &Site, context: &Context, alpha: Alpha) {
     let &Site { x, y, w, h, bit_depth, .. } = site;
+    if alpha == Alpha::Explicit(0) {
+        return;
+    }
     let (ss_x, ss_y) = context.ss;
     let (luma_x, luma_y) = (x << ss_x, y << ss_y);
     let (step_w, step_h) = (if w > 32 { 2 } else { 1 }, if h > 32 { 2 } else { 1 });
@@ -100,6 +120,20 @@ pub fn predict(luma: &Plane, chroma: &mut Plane, site: &Site, context: &Context,
         Alpha::Explicit(alpha) => i32::from(alpha) * 32,
         Alpha::Derived => derive_alpha(chroma, site, &above, &left),
     };
+    let max = (1 << bit_depth) - 1;
+    if context.averages_four() && alpha.abs() < 1 << 16 {
+        for i in 0..h {
+            let sums = four_samples(luma, (luma_x, luma_y + 2 * i), luma_y + 2 * i + 1);
+            let start = (y + i) * chroma.stride + x;
+            for (p, sum) in chroma.data[start..][..w].iter_mut().zip(sums) {
+                let scaled = alpha * (2 * sum - average);
+                let magnitude = (scaled.abs() + (1 << 10)) >> 11;
+                let detail = if scaled < 0 { -magnitude } else { magnitude };
+                *p = (i32::from(*p) + detail).clamp(0, max) as u16;
+            }
+        }
+        return;
+    }
     for i in 0..h {
         let row = (y + i) << ss_y;
         for j in 0..w {
@@ -112,7 +146,7 @@ pub fn predict(luma: &Plane, chroma: &mut Plane, site: &Site, context: &Context,
             });
             let detail = round2_signed(i64::from(alpha * (sample - average)), 11) as i32;
             let p = &mut chroma.data[(y + i) * chroma.stride + x + j];
-            *p = (i32::from(*p) + detail).clamp(0, (1 << bit_depth) - 1) as u16;
+            *p = (i32::from(*p) + detail).clamp(0, max) as u16;
         }
     }
 }
@@ -203,6 +237,25 @@ impl Reference {
         };
         let limit = context.superblock_top.saturating_sub(1);
         let chroma_limit = (context.superblock_top >> ss_y).saturating_sub(1);
+        let (rows, columns) =
+            ((height + (1 << ss_y >> 1)) >> ss_y, (width + (1 << ss_x >> 1)) >> ss_x);
+        if context.averages_four() {
+            for i in 0..rows {
+                let (col, row) = (x - left, y + i - above);
+                // Rows of the surroundings have more columns.
+                let is_inside = (above..above + h).contains(&i);
+                let known = if i < above { columns } else { left.min(columns) };
+                let count = if is_inside { (left + w).min(columns) } else { known };
+                let chroma = &chroma.data[row.max(chroma_limit) * chroma.stride + col..][..known];
+                let out = reference.chroma[i * REF_SIZE..][..known].iter_mut();
+                out.zip(chroma).for_each(|(out, &v)| *out = v.into());
+                let lines = [2 * row, 2 * row + 1].map(|row| row.max(limit));
+                let sums = four_samples(luma, (2 * col, lines[0]), lines[1]);
+                let out = reference.luma[i * REF_SIZE..][..count].iter_mut();
+                out.zip(sums).for_each(|(out, sum)| *out = sum >> 2);
+            }
+            return reference;
+        }
         for i in 0..(height + (1 << ss_y >> 1)) >> ss_y {
             for j in 0..(width + (1 << ss_x >> 1)) >> ss_x {
                 let (col, row) = (x + j - left, y + i - above);
@@ -257,6 +310,41 @@ impl MultiSource {
         let params = derive_params(reference, dir, bit_depth);
         let max = (1 << bit_depth) - 1;
         let constant = mul_fixed(params[2], 1 << (bit_depth - 1), MHCCP_BITS);
+        // Products of these with samples have no more than 29 bits, like all in mul_fixed().
+        let most = 1i64 << (29 - bit_depth);
+        if params[..2].iter().all(|v| v.abs() < most) && constant.abs() < 1 << 30 {
+            let [by_first, by_square] = [params[0] as i32, params[1] as i32];
+            let constant = constant as i32;
+            let scaled = |factor: i32, v: i32| {
+                let product = factor * v;
+                let magnitude = (product.abs() + (1 << (MHCCP_BITS - 1))) >> MHCCP_BITS;
+                if product < 0 { -magnitude } else { magnitude }
+            };
+            for i in 0..site.h {
+                let row = |i: usize, j: usize| &reference.luma[i * REF_SIZE + j..][..site.w];
+                let (i, j) = (reference.above + i, reference.left);
+                let center = row(i, j);
+                let mut shifted = [0; 64];
+                let first = match dir {
+                    0 => center,
+                    1 => row(i.saturating_sub(1), j),
+                    _ if j > 0 => row(i, j - 1),
+                    _ => {
+                        shifted[0] = center[0];
+                        shifted[1..site.w].copy_from_slice(&center[..site.w - 1]);
+                        &shifted[..site.w]
+                    }
+                };
+                let start = (site.y + i - reference.above) * chroma.stride + site.x;
+                let out = chroma.data[start..][..site.w].iter_mut();
+                for (out, (&first, &center)) in out.zip(first.iter().zip(center)) {
+                    let square = round2(center * center, bit_depth);
+                    let sum = scaled(by_first, first) + scaled(by_square, square) + constant;
+                    *out = sum.clamp(0, max as i32) as u16;
+                }
+            }
+            return;
+        }
         for i in 0..site.h {
             let start = (site.y + i) * chroma.stride + site.x;
             for (j, out) in chroma.data[start..][..site.w].iter_mut().enumerate() {

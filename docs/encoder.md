@@ -207,8 +207,37 @@ different costs. This only works for 3 to 5% of the samples at 0.2% more data, b
 differences are small in real pictures. Fewer rounds of the search with large steps save 15 ms, but
 take 1.2% more data in groups of 16, and only tests with at least 17 pictures show that.
 
-`av2enc` encodes several files at the same time if they have commas between them, with one device
-for all. Use that instead of several processes. `AV2_ENC_TRACE=1` prints how long each stage takes.
+One file alone does not keep the device busy, because the CPU and the device wait for each other. So
+`av2enc` encodes several files at the same time if they have commas between them, with one device for
+all. Use that instead of several processes. With one output it gets the streams of all files one after
+another. Each begins with a key frame, so cut a long video every 240 pictures, where it gets a key
+frame anyway, and encode the parts together (they can be pipes). `AV2_ENC_JOBS` are at work at once.
+Five are 21% faster than three on the 780M, whose load goes from 86 to 98%, and eight are no faster
+than five. Each needs about 1 GB. `AV2_ENC_TRACE=1` prints how long each stage takes.
+
+With all changes up to here, the 780M encodes five parts of cartoons and a film at the same time with
+9.6 pictures per second (1316 pictures of 1920x1080 samples, a key frame every 240), at a limit of
+about 30 W for the whole chip.
+
+These changes leave work out where its result hardly ever matters. Together they bring the device
+from 152 to 95 ms for an inter frame of the 780M, for about 1.1% more data:
+
+- Inter frames have no areas for partitions into four parts, and for three parts only in squares of up
+  to 32x32. This is a third of the time of the device, for 0.6% more data. Key frames still try all.
+- The costs of the best simple motion and of DC come first. Pairs and warps are only searched where
+  that motion costs less than 1.2 times DC, and other intra modes only where DC itself is good enough.
+- Three deblocking strengths are as good as six.
+- The plan, cost and trial shaders ask for subgroups of 32, which are faster for them on AMD devices.
+
+Where the device finds intra modes as good as motion, the encoder does not try motion any more: nine of
+ten such areas ended with intra modes anyway. The CPU needs 11% fewer cycles, for 0.2% more data.
+
+Not worth it (1% of data should buy 17% of speed): fewer intra modes or transform types on the CPU,
+fewer ways to divide an area, no search in the second reference, and only one deblocking strength.
+
+The CPU needs 3.4 instead of 4.0 billion cycles for an inter frame since the inverse transform,
+chroma from luma and directional prediction work with whole rows of 32-bit values, and motion
+candidates are compared as samples. The streams are the same.
 
 ## What is missing
 

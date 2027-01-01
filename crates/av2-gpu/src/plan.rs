@@ -163,8 +163,9 @@ pub struct PlanOutput {
 }
 
 /// What the device does for a plan, in this order
-pub const PLAN_PARTS: [&str; 6] = [
+pub const PLAN_PARTS: [&str; 7] = [
     "3b device: vectors",
+    "3b device: simple",
     "3b device: pairs",
     "3b device: warps",
     "3b device: costs",
@@ -239,12 +240,13 @@ impl PlanPass {
             let shaders = [
                 (shader!("plan_motion"), 0),
                 (shader!("plan_motion"), 1),
-                (shader!("plan_warp"), 0),
-                (shader!("plan_cost"), 0),
-                (shader!("plan_cost"), 1),
-                (shader!("plan_intra"), 0),
-                (shader!("plan_intra"), 0),
-                (shader!("plan_intra"), 1),
+                (shader!("plan_warp").narrow(), 0),
+                (shader!("plan_cost").narrow(), 0),
+                (shader!("plan_cost").narrow(), 1),
+                (shader!("plan_intra").narrow(), 0),
+                (shader!("plan_intra").narrow(), 0),
+                (shader!("plan_intra").narrow(), 1),
+                (shader!("plan_cost").narrow(), 0),
             ];
             let mut all = Vec::new();
             for (step, (shader, kind)) in (0..).zip(shaders) {
@@ -318,16 +320,17 @@ impl PlanPass {
             by_level(&mut steps, 0, 0);
         }
         if references > 0 && !input.only_vectors {
-            steps.push((1, 0, areas.len(), 1));
-            by_level(&mut steps, 2, 2);
-            steps.push((3, 0, areas.len(), 3));
-            steps.push((4, 0, areas.len(), 3));
-            // One mode tells whether the others are worth it.
-            steps.push((5, 0, areas.len(), 4));
+            // Simple motion and one intra mode tell whether others are worth it.
+            steps.push((3, 0, areas.len(), 1));
+            steps.push((5, 0, areas.len(), 1));
+            steps.push((1, 0, areas.len(), 2));
+            by_level(&mut steps, 2, 3);
+            steps.push((8, 0, areas.len(), 4));
+            steps.push((4, 0, areas.len(), 4));
         }
         if !input.only_vectors {
-            steps.push((6, 0, areas.len(), 4));
-            steps.push((7, 0, areas.len(), 4));
+            steps.push((6, 0, areas.len(), 5));
+            steps.push((7, 0, areas.len(), 5));
         }
         let (band, in_area) = match references {
             0 => ((SUBMITTED_GROUPS / (areas.len() * INTRA_MODES)).max(1), INTRA_MODES),

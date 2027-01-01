@@ -1,3 +1,4 @@
+use crate::program::NARROW;
 use crate::{Result, program::Pipelines};
 use ash::{ext, vk};
 use std::{
@@ -94,6 +95,8 @@ pub struct Context {
     name: String,
     /// Whether a workgroup can wait for others that started earlier.
     pub(crate) runs_all_workgroups: bool,
+    /// Whether shaders can have subgroups of [`NARROW`] instead of 64
+    pub(crate) has_narrow_subgroups: bool,
     /// Kept between frames
     pub(crate) writers: crate::predict::WriterPool,
     pub(crate) team: crate::team::Team,
@@ -107,6 +110,22 @@ pub struct Context {
     pipelines: Mutex<Pipelines>,
     blocks: Mutex<Blocks>,
     timestamp_bits: u32,
+}
+
+/// Whether compute shaders have subgroups of 64 by default, but can have smaller ones.
+fn has_narrow_subgroups(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
+    let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut v13);
+    unsafe { instance.get_physical_device_features2(physical, &mut features) };
+    let mut sizes = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+    let mut default = vk::PhysicalDeviceSubgroupProperties::default();
+    let mut properties =
+        vk::PhysicalDeviceProperties2::default().push_next(&mut sizes).push_next(&mut default);
+    unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+    v13.subgroup_size_control == vk::TRUE
+        && sizes.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE)
+        && sizes.min_subgroup_size <= NARROW
+        && default.subgroup_size == 64
 }
 
 unsafe extern "system" fn on_message(
@@ -209,10 +228,12 @@ impl Context {
         };
         let mut queues = vec![queue_info(family, &priorities)];
         queues.extend(copy_family.map(|family| queue_info(family, &[1.0])));
-        // Verified in select_device().
+        let has_narrow_subgroups = has_narrow_subgroups(&instance, physical);
+        // Verified in select_device(), but for the last one.
         let mut features = vk::PhysicalDeviceVulkan13Features::default()
             .synchronization2(true)
-            .shader_integer_dot_product(true);
+            .shader_integer_dot_product(true)
+            .subgroup_size_control(has_narrow_subgroups);
         let mut addresses = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
             .vulkan_memory_model(true)
@@ -243,6 +264,7 @@ impl Context {
             limits: properties.limits,
             name: device_name(&properties),
             runs_all_workgroups: runs_all_workgroups(&properties),
+            has_narrow_subgroups,
             writers: Default::default(),
             team: Default::default(),
             _entry: entry,
