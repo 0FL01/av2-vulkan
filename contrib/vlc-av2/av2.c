@@ -2,7 +2,7 @@
  * av2.c: AV2 decoder module for VLC, using the av2-vulkan C library
  *****************************************************************************
  * Modeled on modules/codec/dav1d.c, but decoding through libav2 (the
- * av2-vulkan project: https://github.com/fer-marino/av2-vulkan), using its CPU backend.
+ * av2-vulkan project: https://github.com/fer-marino/av2-vulkan), using Vulkan or the CPU.
  *
  * This program is free software; you can redistribute it and/or modify it
  * under the terms of the GNU Lesser General Public License as published by
@@ -22,15 +22,19 @@
 
 #include "demux.h"
 
+extern bool av2_vlc_device(const Av2Decoder *, char *, size_t);
+
 static int  OpenDecoder(vlc_object_t *);
 static void CloseDecoder(vlc_object_t *);
 
 vlc_module_begin()
     set_shortname("av2")
-    set_description("AV2 software video decoder")
+    set_description("AV2 Vulkan / CPU video decoder")
     set_capability("video decoder", 190)
     set_callbacks(OpenDecoder, CloseDecoder)
     set_subcategory(SUBCAT_INPUT_VCODEC)
+    add_bool("av2-gpu", true, "Use Vulkan compute for AV2 decoding", NULL, false)
+    add_string("av2-device", NULL, "Vulkan device name substring", NULL, true)
     add_submodule()
     set_description("AV2 raw OBU and IVF demuxer")
     set_capability("demux", 250)
@@ -51,6 +55,7 @@ struct decoder_sys_t
     int bpc;
     int layout;
     date_t display;
+    unsigned queued;
 };
 
 static vlc_fourcc_t ChromaOf(const Av2Picture *pic)
@@ -230,6 +235,7 @@ static int Decode(decoder_t *dec, block_t *block)
         out->date = pic.pts != AV2_NOPTS_VALUE ? pic.pts : date_Get(&p_sys->display);
         date_Increment(&p_sys->display, 1);
         decoder_QueueVideo(dec, out);
+        p_sys->queued++;
         av2_picture_unref(&pic);
     }
     return VLCDEC_SUCCESS;
@@ -257,13 +263,38 @@ static int OpenDecoder(vlc_object_t *p_this)
 
     Av2Settings settings;
     av2_default_settings(&settings);
-    settings.use_gpu = 0;
     settings.max_frame_pixels = 8192u * 4320;
     settings.pack_8bit = 1;
-    if (av2_decoder_open(&p_sys->dec, &settings) != AV2_OK)
+    if (var_InheritBool(dec, "av2-gpu"))
     {
-        msg_Err(p_this, "could not open the av2 decoder");
-        return VLC_EGENERIC;
+        char device[256];
+        char *filter = var_InheritString(dec, "av2-device");
+        settings.gpu_name = filter;
+        settings.use_gpu = 2; /* require Vulkan so fallback is explicit */
+        if (av2_decoder_open(&p_sys->dec, &settings) == AV2_OK)
+        {
+            if (av2_vlc_device(p_sys->dec, device, sizeof(device)))
+                msg_Dbg(dec, "AV2 Vulkan compute: %s", device);
+            else
+            {
+                av2_decoder_close(p_sys->dec);
+                p_sys->dec = NULL;
+            }
+        }
+        free(filter);
+        settings.gpu_name = NULL;
+        if (!p_sys->dec)
+            msg_Warn(dec, "AV2 hardware Vulkan unavailable; using CPU");
+    }
+    if (!p_sys->dec)
+    {
+        settings.use_gpu = 0;
+        if (av2_decoder_open(&p_sys->dec, &settings) != AV2_OK)
+        {
+            msg_Err(p_this, "could not open the AV2 decoder");
+            return VLC_EGENERIC;
+        }
+        msg_Dbg(dec, "AV2 CPU decoder");
     }
     p_sys->format_set = false;
     if (dec->fmt_in.video.i_frame_rate && dec->fmt_in.video.i_frame_rate_base)
@@ -290,6 +321,7 @@ static void CloseDecoder(vlc_object_t *p_this)
 {
     decoder_t *dec = (decoder_t *)p_this;
     decoder_sys_t *p_sys = dec->p_sys;
+    msg_Dbg(dec, "AV2 queued %u pictures", p_sys->queued);
     if (p_sys->dec)
         av2_decoder_close(p_sys->dec);
 }

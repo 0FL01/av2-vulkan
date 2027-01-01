@@ -1,8 +1,10 @@
-# AV2 software playback in VLC 3 (Linux)
+# AV2 Vulkan and CPU playback in VLC 3 (Linux)
 
 One external `libav2_plugin.so` contains a demuxer and a video decoder. It
-statically links `av2-ffi` with `--no-default-features --features vlc` (CPU only).
-No VLC source changes, FFmpeg patch, Vulkan driver or separate `libav2.so` needed.
+statically links `av2-ffi` with `--no-default-features --features vlc,gpu`.
+It prefers a hardware Vulkan 1.3 compute device. If the driver or device is
+unavailable at open, or only software Vulkan is found, it uses the CPU decoder.
+No VLC source changes, FFmpeg patch or separate `libav2.so` are needed.
 The x86-64 build uses the repository's x86-64-v3 baseline.
 
 ## Flathub VLC
@@ -41,6 +43,27 @@ vlc /path/to/clip.ivf
 The native module was tested with libVLC 3.0.24. If `CARGO_TARGET_DIR` is set,
 substitute it for `target` in the output paths.
 
+## Decoder selection
+
+```sh
+flatpak run org.videolan.VLC -vvv --av2-fps=23.976 clip.obu
+flatpak run org.videolan.VLC --av2-device=Radeon clip.ivf
+flatpak run org.videolan.VLC --no-av2-gpu clip.obu
+```
+
+Look for `AV2 Vulkan compute:` and the device name, or `AV2 CPU decoder` in
+verbose logs. `--av2-device` filters by a case-insensitive name substring.
+The selection is independent of VLC's video output and hardware codec settings.
+The CPU parses the bitstream; Vulkan compute shaders reconstruct the pictures.
+The plugin reads back packed YUV to ordinary VLC pictures, not a zero-copy GPU
+surface. A device failure during decoding does not switch backends mid-stream.
+
+VLC can start its clock as soon as its decoder FIFO runs dry. The plugin limits
+asynchronous GPU work to eight outstanding OBUs, so pictures reach VLC before
+that happens. The parser acknowledges all OBUs, including those without a
+picture. The same bound applies after seeking. Other GPU clients retain the
+normal asynchronous behavior unless they opt in to `with_output_delay`.
+
 ## Formats and timing
 
 - AV2 v1.0.0 length-prefixed raw OBUs with an initial temporal delimiter or
@@ -62,15 +85,27 @@ substitute it for `target` in the output paths.
 ## Verification
 
 ```sh
-cargo test --release -p av2-ffi --no-default-features --features vlc
+cargo test --release -p av2-ffi --no-default-features --features vlc,gpu
 cargo build --release -p av2-decoder
 contrib/vlc-av2/build.sh
 python3 contrib/vlc-av2/test.py
+python3 contrib/vlc-av2/test.py --cpu
 ```
 
 The Python test uses native `libvlc.so.5` and its `yuv` video output (no Python
 VLC bindings). It compares rendered planes byte for byte with `av2dec`, including
 reordering, high bit depths and IVF, and exercises duration, pause, seeks and
 restart. Run on an unloaded machine: VLC's display clock can repeat or drop
-frames independently of the decoder. The Rust scanner tests use both reference
-corpora and run without VLC.
+frames independently of the decoder. The Rust scanner tests run without VLC.
+
+For an installed Flatpak and a constant-size 8-bit 4:2:0 clip, check paced
+playback and optionally compare every frame SHA-256 with the CPU output:
+
+```sh
+python3 contrib/vlc-av2/realtime.py --fps 23.976 --compare clip.obu
+```
+
+This streams VLC's YUV output through a pipe, with normal late-frame dropping
+and no GUI. It checks hardware selection, time from first to last frame and VLC
+warnings. The CPU reference runs separately, after timing. This measures the
+playback path including GPU readback, not peak decoder or GUI rendering speed.

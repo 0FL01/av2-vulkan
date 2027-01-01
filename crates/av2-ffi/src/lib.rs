@@ -220,6 +220,14 @@ enum Backend {
     },
 }
 
+#[cfg(feature = "gpu")]
+fn gpu_decoder(context: &Arc<Context>, pixels: u64) -> Result<GpuDecoder, String> {
+    let decoder = GpuDecoder::with_max_frame_pixels(context, pixels).map_err(|e| e.to_string())?;
+    // VLC 3 starts the playback clock when its decoder FIFO runs dry, even
+    // if no picture has arrived. Keep a few frames in flight, not a whole GOP.
+    Ok(if cfg!(feature = "vlc") { decoder.with_output_delay(8) } else { decoder })
+}
+
 impl Backend {
     fn decode(
         &mut self,
@@ -245,8 +253,7 @@ impl Backend {
                 let decoder = match slot {
                     Some(decoder) => decoder,
                     None => {
-                        let new = GpuDecoder::with_max_frame_pixels(context, *max_frame_pixels)
-                            .map_err(|e| e.to_string())?;
+                        let new = gpu_decoder(context, *max_frame_pixels)?;
                         slot.insert(Box::new(new))
                     }
                 };
@@ -349,7 +356,7 @@ fn open_backend(
     #[cfg(feature = "gpu")]
     {
         match Context::with_device_filter(_gpu_name) {
-            Ok(context) => match GpuDecoder::with_max_frame_pixels(&context, max_frame_pixels) {
+            Ok(context) => match gpu_decoder(&context, max_frame_pixels) {
                 Ok(decoder) => {
                     let downloader = Downloader::new(&context);
                     return Ok(Backend::Gpu {

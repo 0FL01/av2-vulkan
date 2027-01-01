@@ -83,10 +83,11 @@ of the work as possible; the CPU only keeps what pays there.
   BT.709 / BT.2020 / Identity / full-range, HDR PQ/HLG tone-mapping, BT.2020→BT.709
   gamut mapping). Own build.rs compiles `shaders/*.vert|frag` (add new shaders to its
   `SHADERS` list).
-- `contrib/vlc-av2/` — external VLC 3 CPU decoder and OBU/IVF demuxer, built with real
+- `contrib/vlc-av2/` — external VLC 3 Vulkan/CPU decoder and OBU/IVF demuxer, built with real
   VLC headers. `demux.c` and `av2-ffi/src/vlc.rs` share a private `Unit` ABI (feature
-  `vlc`). Raw timestamps follow output order, not coded packet order. See the plugin
-  README for native libVLC YUV tests and the Flathub extension build.
+  `vlc`). Raw timestamps follow output order, not coded packet order. Preserve bounded
+  GPU lookahead: VLC starts its clock when the input FIFO empties. See the plugin README
+  for libVLC YUV tests, Flatpak packaging and the paced Vulkan check (`realtime.py`).
   For deployment, install the bundle with `flatpak install --system --noninteractive`
   when authorized; otherwise use `--user` and report the scope. Keep a bundle copy in
   `${XDG_DATA_HOME:-$HOME/.local/share}/av2-vulkan/` outside the checkout. Verify both

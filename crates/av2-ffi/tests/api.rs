@@ -190,6 +190,33 @@ fn cpu_matches_avm() {
     check(0, "inter", 13).unwrap();
 }
 
+/// VLC can stop feeding the decoder while it waits for initial pictures.
+/// No EOS or extra input should be needed to retrieve them after the
+/// configured eight-OBU lookahead, including after a seek.
+#[cfg(all(feature = "vlc", feature = "gpu"))]
+#[test]
+fn vlc_gpu_returns_pictures_before_drain() {
+    let Ok(dec) = open_packed(2) else { return };
+    let mut packet = std::fs::read(Path::new(DATA).join("natural.obu")).unwrap();
+    for _ in 0..8 {
+        packet.extend(av2_bitstream::write_obu(av2_bitstream::ObuType::Padding, &[]));
+    }
+    for pts in [100, 700] {
+        let status = unsafe {
+            av2_send_data_with_pts(dec, packet.as_ptr(), packet.len(), pts, ptr::null_mut())
+        };
+        assert_eq!(status, AV2_OK, "{}", err(dec));
+        let mut pic = empty_picture();
+        assert_eq!(unsafe { av2_get_picture(dec, &mut pic) }, AV2_OK, "{}", err(dec));
+        assert_eq!(pic.pts, pts);
+        unsafe {
+            av2_picture_unref(&mut pic);
+            av2_decoder_flush(dec);
+        }
+    }
+    unsafe { av2_decoder_close(dec) };
+}
+
 #[test]
 fn gpu_matches_avm_when_a_device_exists() {
     // use_gpu = 2 requires a Vulkan 1.3 device; without one, skip.

@@ -306,6 +306,16 @@ impl Workshop {
     }
 }
 
+/// A ready-to-display GPU picture paired with its packet metadata.
+type OutputPicture = (Arc<Picture>, PacketMeta);
+
+struct Input {
+    header: ObuHeader,
+    payload: Vec<u8>,
+    meta: PacketMeta,
+    acknowledge: bool,
+}
+
 /// Decodes a stream to pictures in output order. One thread parses the headers. Some more
 /// decode one frame each, from its symbols to the submission to the device: a frame waits for
 /// its references, but not for others that come earlier in the stream. Another thread
@@ -313,12 +323,11 @@ impl Workshop {
 ///
 /// With `AV2_TRACE` set to a path, writes there at the end when each frame was decoded, and
 /// each slice of refined motion vectors.
-/// A ready-to-display GPU picture paired with its packet metadata.
-type OutputPicture = (Arc<Picture>, PacketMeta);
-
 pub struct Decoder {
     /// `None` at the end of the stream.
-    input: Option<SyncSender<(ObuHeader, Vec<u8>, PacketMeta)>>,
+    input: Option<SyncSender<Input>>,
+    /// Remaining OBU credits for latency-bounded clients.
+    credits: Option<usize>,
     output: Receiver<Result<Vec<OutputPicture>>>,
     threads: Vec<JoinHandle<()>>,
     times: Arc<Mutex<(FrameTimes, Waits)>>,
@@ -359,10 +368,7 @@ impl Decoder {
             .map(|_| TransformPass::for_residuals(context));
         let uploads = uploads.collect::<Result<_>>()?;
         let mut grain_pass = GrainPass::new(context, in_flight)?;
-        let (input, obus) = sync_channel::<(ObuHeader, Vec<u8>, PacketMeta)>(crate::env_usize(
-            "AV2_QUEUE",
-            QUEUE_LENGTH,
-        ));
+        let (input, obus) = sync_channel::<Input>(crate::env_usize("AV2_QUEUE", QUEUE_LENGTH));
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         // Many of them wait for the symbols or motion vectors of earlier frames.
         let frame_threads =
@@ -406,9 +412,11 @@ impl Decoder {
                     })?;
                 Ok((decoded, shown))
             };
-            for (header, payload, meta) in obus {
+            for Input { header, payload, meta, acknowledge } in obus {
                 let part = read(Some(&Obu { header, payload: &payload }), meta);
-                if matches!(&part, Ok((decoded, shown)) if decoded.is_empty() && shown.is_empty()) {
+                if !acknowledge
+                    && matches!(&part, Ok((decoded, shown)) if decoded.is_empty() && shown.is_empty())
+                {
                     continue;
                 }
                 if parts.send(part).is_err() {
@@ -451,7 +459,17 @@ impl Decoder {
             let decode = move || workshop.run(&savers, i >= frame_threads);
             threads.push(spawn("av2 frames", Box::new(decode))?);
         }
-        Ok(Self { input: Some(input), output, threads, times })
+        Ok(Self { input: Some(input), credits: None, output, threads, times })
+    }
+
+    /// Bound the number of submitted OBUs that may still be awaiting output.
+    /// Players with a finite input FIFO must not run out of packets before
+    /// receiving pictures. Count acknowledgements, not pictures: a header,
+    /// partial tile group or hidden frame can legitimately show nothing.
+    /// Call before submitting any input. Zero requests synchronous decoding.
+    pub fn with_output_delay(mut self, obus: usize) -> Self {
+        self.credits = Some(obus);
+        self
     }
 
     /// Takes one OBU. Returns the pictures that became ready to show, which can belong
@@ -471,14 +489,31 @@ impl Decoder {
         meta: PacketMeta,
     ) -> Result<Vec<(Arc<Picture>, PacketMeta)>> {
         let input = self.input.as_ref().expect("finish() was not called");
-        if input.send((obu.header, obu.payload.to_vec(), meta)).is_err() {
+        let request = Input {
+            header: obu.header,
+            payload: obu.payload.to_vec(),
+            meta,
+            acknowledge: self.credits.is_some(),
+        };
+        if input.send(request).is_err() {
             for pictures in self.output.try_iter() {
                 pictures?;
             }
             return Err(Error::Stopped);
         }
         let mut shown = Vec::new();
+        if let Some(credits) = &mut self.credits {
+            if *credits == 0 {
+                // This reply replaces one outstanding OBU with the new one.
+                shown = self.output.recv().map_err(|_| Error::Stopped)??;
+            } else {
+                *credits -= 1;
+            }
+        }
         for pictures in self.output.try_iter() {
+            if let Some(credits) = &mut self.credits {
+                *credits += 1;
+            }
             shown.extend(pictures?);
         }
         Ok(shown)

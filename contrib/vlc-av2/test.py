@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the installed VLC 3 core and its real YUV output, without a GUI."""
+import argparse
 import ctypes as c
 import os
 from pathlib import Path
@@ -46,10 +47,12 @@ def wait_for(check):
         time.sleep(.02)
 
 
-def run(path, dest, chroma, controls=False):
+def run(path, dest, chroma, cpu, controls=False):
     opts = ['--no-audio', '--no-osd', '--no-video-title-show', '--no-drop-late-frames',
             '--no-plugins-cache', '--no-skip-frames', '--vout=yuv', '--yuv-chroma=' + chroma,
             '--yuv-file=' + str(dest), '--quiet']
+    if cpu:
+        opts.append('--no-av2-gpu')
     if not controls:
         opts.append('--av2-fps=30')
     instance = new(len(opts), (c.c_char_p * len(opts))(*(s.encode() for s in opts)))
@@ -81,14 +84,14 @@ def run(path, dest, chroma, controls=False):
         release(instance)
 
 
-def compare(path, chroma, tmp):
+def compare(path, chroma, tmp, cpu):
     ref = tmp / 'av2dec.yuv'
     result = subprocess.run([ROOT / 'target/release/av2dec', path, ref, '--info'],
                             stderr=subprocess.PIPE, text=True, check=True)
     count = int(re.search(r'av2dec: (\d+) frames', result.stderr)[1])
     dest = tmp / 'vlc.yuv'
     dest.unlink(missing_ok=True)
-    run(path, dest, chroma)
+    run(path, dest, chroma, cpu)
     header, data = dest.read_bytes().split(b'\n', 1)
     assert header.startswith(chroma.encode()), header
     raw = ref.read_bytes()
@@ -108,12 +111,12 @@ def compare(path, chroma, tmp):
     print(path.name, chroma, count, 'frames bit-exact', flush=True)
 
 
-def main(tmp):
+def main(tmp, cpu):
     for name, chroma in [('inter/fade', 'I420'), ('inter/pyramid', 'I420'),
                          ('inter/tip_frames', 'I420'), ('inter/odd_size', 'I420'),
                          ('10bit', 'I0AL'), ('422_10bit', 'I2AL'),
                          ('444', 'I444'), ('monochrome', 'GREY')]:
-        compare(DATA / (name + '.obu'), chroma, tmp)
+        compare(DATA / (name + '.obu'), chroma, tmp, cpu)
     # Same 10->12 bit sequence-header edit as av2-ffi/tests/api.rs.
     b = (DATA / '10bit.obu').read_bytes()
     assert b[:6] == bytes.fromhex('01080d04820d')
@@ -121,18 +124,21 @@ def main(tmp):
     bits = bits[:13] + '011' + bits[14:-2]
     twelve = tmp / '12bit.obu'
     twelve.write_bytes(b[:4] + int(bits, 2).to_bytes(12, 'big') + b[16:])
-    compare(twelve, 'I0CL', tmp)
+    compare(twelve, 'I0CL', tmp, cpu)
     key = (DATA / 'natural.obu').read_bytes()
     ivf = tmp / 'sample.ivf'
     header = struct.pack('<4sHH4sHHIIII', b'DKIF', 0, 32, b'AV02', 208, 160, 25, 1, 6, 0)
     ivf.write_bytes(header + b''.join(struct.pack('<IQ', len(key), 30+i) + key for i in range(6)))
-    compare(ivf, 'I420', tmp)
+    compare(ivf, 'I420', tmp, cpu)
     long = tmp / 'seek.obu'
     long.write_bytes((DATA / 'inter/fade.obu').read_bytes() * 25)
-    run(long, tmp / 'seek.yuv', 'I420', True)
+    run(long, tmp / 'seek.yuv', 'I420', cpu, controls=True)
     print('duration, pause, forward/back seek, restart OK')
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--cpu', action='store_true', help='force the CPU decoder')
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as work:
-        main(Path(work))
+        main(Path(work), args.cpu)

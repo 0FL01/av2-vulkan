@@ -39,7 +39,7 @@ scaled references, and all prediction tools for inter blocks.
 - `crates/av2-convert`: `av2conv`, which converts video files to AV2 in Matroska.
 - `docker`: an image with `av2conv`, and the patch for its FFmpeg.
 - `scripts/av2`: converts files and directories with that image.
-- [`contrib/vlc-av2`](contrib/vlc-av2/README.md): external VLC 3 CPU playback plugin for raw OBU and IVF (native Linux and Flatpak).
+- [`contrib/vlc-av2`](contrib/vlc-av2/README.md): external VLC 3 Vulkan/CPU playback plugin for raw OBU and IVF (native Linux and Flatpak).
 - `contrib/ffmpeg-av2`: FFmpeg `FFCodec` decoder (`libav2dec.c`, zero-copy
   `AVBufferRef` + packed 8-bit) and encoder (`libav2enc.c`) wrappers, plus a
   TU-framed `av2obu` demuxer/muxer patch for FFmpeg 7.1.
@@ -151,8 +151,8 @@ docs/encoder.md.
   Left/Home to seek to the previous keyframe/start, `R` to restart, `S` to save the
   current frame as PPM, `F`/`F11` to toggle fullscreen, and Q/Esc to quit.
 - [VLC 3](contrib/vlc-av2/README.md): `contrib/vlc-av2/bundle.sh` builds a Flathub VLC
-  extension; `contrib/vlc-av2/build.sh` builds a standalone native plugin. Both use the CPU.
-  The FFmpeg decoder in `contrib/ffmpeg-av2/` can also use Vulkan. `tools/check-contrib.sh`
+  extension; `contrib/vlc-av2/build.sh` builds a standalone native plugin. Both prefer Vulkan
+  with CPU fallback (`--no-av2-gpu` forces software decoding). `tools/check-contrib.sh`
   builds the VLC module when the VLC 3 SDK is available, syntax-checks the FFmpeg wrappers
   and runs a C linkage smoke test against an existing `libav2` build.
 

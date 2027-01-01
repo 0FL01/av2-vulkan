@@ -93,6 +93,7 @@ pub struct Context {
     memory: vk::PhysicalDeviceMemoryProperties,
     pub(crate) limits: vk::PhysicalDeviceLimits,
     name: String,
+    software: bool,
     /// Whether a workgroup can wait for others that started earlier.
     pub(crate) runs_all_workgroups: bool,
     /// Whether shaders can have subgroups of [`NARROW`] instead of 64
@@ -263,6 +264,7 @@ impl Context {
             memory: unsafe { instance.get_physical_device_memory_properties(physical) },
             limits: properties.limits,
             name: device_name(&properties),
+            software: properties.device_type == vk::PhysicalDeviceType::CPU,
             runs_all_workgroups: runs_all_workgroups(&properties),
             has_narrow_subgroups,
             writers: Default::default(),
@@ -303,6 +305,11 @@ impl Context {
 
     pub fn device_name(&self) -> &str {
         &self.name
+    }
+
+    /// True for CPU Vulkan implementations such as lavapipe.
+    pub fn is_software(&self) -> bool {
+        self.software
     }
 
     pub fn entry(&self) -> &ash::Entry {

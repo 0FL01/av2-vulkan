@@ -87,6 +87,31 @@ unsafe extern "C" fn av2_vlc_scan(
     }
 }
 
+// Private to the plugin: report the actual device and reject software Vulkan
+// (e.g. lavapipe) so VLC can reopen with the faster scalar CPU backend.
+#[cfg(feature = "gpu")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn av2_vlc_device(
+    dec: *const super::Av2Decoder,
+    name: *mut u8,
+    size: usize,
+) -> bool {
+    let decoder = unsafe { &*dec };
+    let super::Backend::Gpu { context, .. } = &decoder.backend else {
+        return false;
+    };
+    if context.is_software() || size == 0 {
+        return false;
+    }
+    let device = context.device_name().as_bytes();
+    let len = device.len().min(size - 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(device.as_ptr(), name, len);
+        name.add(len).write(0);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,7 +137,7 @@ mod tests {
     fn reference_units_have_valid_sequences_and_boundaries() {
         let root =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../av2-decoder/tests/data");
-        for dir in [root.clone(), root.join("inter")] {
+        for dir in [root.clone(), root.join("inter"), root.join("others")] {
             for line in std::fs::read_to_string(dir.join("reference.txt")).unwrap().lines() {
                 let name = line.split_whitespace().next().unwrap();
                 let bytes = std::fs::read(dir.join(format!("{name}.obu"))).unwrap();
