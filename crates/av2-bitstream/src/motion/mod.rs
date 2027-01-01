@@ -9,13 +9,13 @@ mod warp;
 
 use crate::{inter_mode::*, motion_mode, ref_frame::*, *};
 use av2_dsp::inter::wedge_mask;
-pub use candidates::{MotionCandidates, Moved, warp_with};
+pub use candidates::{MotionCandidates, Moved, Recent, warp_with};
 pub use field::MotionField;
 use field::{Trajectories, project};
 use stack::{Target, lower_precision};
 use std::{
     ops::Range,
-    sync::{LazyLock, OnceLock},
+    sync::{Arc, LazyLock, OnceLock},
 };
 use warp::Area;
 pub use warp::{Shear, warp_mv_floor};
@@ -51,7 +51,7 @@ pub struct BlockMotion {
 /// while another one adds to it.
 #[derive(Clone, Debug, Default)]
 pub struct FrameMotion {
-    pub field: MotionField,
+    pub field: Arc<MotionField>,
     /// In the order of [`ParsedFrame::blocks`].
     blocks: Vec<OnceLock<BlockMotion>>,
     warps: Vec<OnceLock<[WarpParams; 2]>>,
@@ -249,7 +249,8 @@ impl<'a> MotionDeriver<'a> {
     pub fn new(frame: &'a CodedFrame) -> Self {
         let mut new = Self::for_copies(frame);
         if frame.header.inter.is_some() {
-            (new.motion.field, new.trajectories) = field::start(frame);
+            let (field, trajectories) = field::start(frame);
+            (new.motion.field, new.trajectories) = (Arc::new(field), trajectories);
         }
         new
     }

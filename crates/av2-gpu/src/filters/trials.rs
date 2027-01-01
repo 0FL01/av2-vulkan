@@ -113,14 +113,13 @@ impl FilterTrials {
         Ok(errors)
     }
 
-    /// Writes the frame after the filters of `header` up to the stage `last` to `planes`.
+    /// The frame after the filters of `header` up to the stage `last`.
     pub fn finish(
         &mut self,
         frame: &CodedFrame,
         header: &FrameHeader,
-        planes: &mut [Plane],
         last: Stage,
-    ) -> Result<()> {
+    ) -> Result<Vec<Plane>> {
         let context = self.filters.context.clone();
         let count = self.filters.sample_count();
         let result = &mut self.filters.result;
@@ -131,10 +130,12 @@ impl FilterTrials {
             barrier(&context.device, commands, ANY_ACCESS, HOST_READ);
         })?;
         let result = self.filters.result.as_ref().expect("reserved above");
-        for (plane, layout) in planes.iter_mut().zip(&self.filters.layouts) {
-            result.read(layout.offset, &mut plane.data)?;
-        }
-        Ok(())
+        let plane = |layout: &PlaneLayout| {
+            let data = result.slice_range(layout.offset..layout.offset + layout.len)?.to_vec();
+            let (width, height, stride) = (layout.width, layout.height, layout.stride);
+            Ok(Plane { width, height, stride, data })
+        };
+        self.filters.layouts.iter().map(plane).collect()
     }
 
     /// Filters the frame. `end` records what follows.

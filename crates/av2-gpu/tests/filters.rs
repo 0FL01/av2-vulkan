@@ -147,8 +147,7 @@ fn trials_match_single_filters() {
             assert_eq!(compared(&found), compared(&expected), "{name}: strengths");
             strength_count += 1;
         }
-        let mut planes = input.to_vec();
-        trials.finish(&coded, &stronger, &mut planes, Stage::Cdef).unwrap();
+        let planes = trials.finish(&coded, &stronger, Stage::Cdef).unwrap();
         let wrong = differences(&planes, &run(&deblocked, &stronger, Stage::Cdef));
         assert!(wrong.is_empty(), "{name}: {}", wrong.join(", "));
         count += 1;

@@ -154,10 +154,14 @@ impl ModePass {
         let count = input.blocks.len();
         let buffers = &mut self.buffers;
         let source = buffers.source.reserve(&context, samples, MemoryUse::Upload)?;
-        let around = buffers.around.reserve(&context, samples, MemoryUse::Upload)?;
+        let has_around = !std::ptr::eq(input.source, input.around);
+        let samples_around = if has_around { samples } else { 1 };
+        let around = buffers.around.reserve(&context, samples_around, MemoryUse::Upload)?;
         for (i, layout) in layouts.iter().enumerate() {
             source.host.write(layout.offset, &input.source[i].data);
-            around.host.write(layout.offset, &input.around[i].data);
+            if has_around {
+                around.host.write(layout.offset, &input.around[i].data);
+            }
         }
         // Each needs at least something to bind.
         let (results, decoded_samples) = if decodes { (1, samples) } else { (count, 2) };
@@ -169,7 +173,7 @@ impl ModePass {
         let numbers = buffers.numbers.upload(&context, &[*input.numbers])?;
         program.set_buffers(&[
             source.device,
-            around.device,
+            if has_around { around.device } else { source.device },
             decoded.device,
             blocks.device,
             chosen.device,

@@ -80,6 +80,7 @@ the few ways that are left for each block, quantizes, and writes the symbols.
    or compared. The comparison is between the source and the decoded reference, so
    small changes in a row cannot add up. Smaller areas whose source is nearly that of a reference before
    it was coded (`fixed_cells`) do not search there: what differs is only what coding has changed.
+   This looks at two samples of each row and column of 8x8 blocks, which are kept for each picture.
    The CPU then adds up the best way to divide
    each area, and the analysis codes it that way with the best kind of motion. Only where intra modes
    are good, it tries the ways within 5% of the best (not the whole area if it is not one of them), up
@@ -104,7 +105,8 @@ the few ways that are left for each block, quantizes, and writes the symbols.
    from luma. The CPU gets the best four modes, and with them the costs for up to two ways to
    divide a square, and compares these next to the samples that it has really
    decoded, with the exact costs.
-3. `recon.rs` transforms and quantizes. Of all types of transforms for a block of luma, the two that
+3. `recon.rs` transforms and quantizes. Blocks with intra modes try the DCT and the three other types
+   of transforms that are most likely for the mode, and others all of their types. The two that
    seem best by a simple sum over their coefficients get levels. Each level is the one with the least cost, by a table of
    bits that was measured with streams of this encoder. The squared errors of chroma count more,
    because its quantizer is finer.
@@ -115,6 +117,9 @@ the few ways that are left for each block, quantizes, and writes the symbols.
    these trials run on it. Deblocking has its normal strength.
 6. The next frames refer to the filtered samples. The CPU decoder only follows the headers and the
    motion of the frame.
+
+The host and the device share memory where they can: pictures are written to where the device reads
+them if the host can write there, and results are read where the device wrote them.
 
 Used of AV2: all angles and smooth modes of intra prediction with edge filters and IBP, chroma
 from luma of all kinds, a quantizer of its own for chroma, CDFs from the last frame, up
@@ -355,6 +360,44 @@ after the costs of simple motion (0.4 to 0.7% for 4% of speed), every second ang
 (0.9%), one type of transform (1.0%), a first round with fast DCTs (0.3 to 1.0%, no faster), and no
 trials of CDEF for frames that no other refers to (0.2%, no faster).
 
+### Less work of the host
+
+Then only the CPU got less to do. The stream has the same quality. Both machines encode an episode as
+above in parts of 240 pictures through pipes:
+
+| | Before | After | Data | Luma PSNR |
+|---|---|---|---|---|
+| 780M, `low-power`, 2917 pictures, 5 parts at once | 27.9 | 31.5 pictures per second | -0.1% | -0.01 dB |
+| Ryzen 7 5700X and Radeon RX 6700 XT, 2400 pictures, 12 at once | 46.2 | 57.5 | -0.1% | |
+
+The second machine had 32.4 before "Still areas". It has 53.5 with 5 parts at once, which need 6.5 instead of 13.7 GB.
+The CPU needs a fifth fewer cycles. What did this:
+
+- The state of a superblock (samples, modes, candidates of vectors) is made from the edges of its four neighbors.
+  Before, it was a copy of the state of a neighbor with everything that this had seen.
+- Nothing is predicted or coded twice: a trial keeps its prediction and its levels for the final block.
+- `plan_least.comp` finds the least costs of each area on the device. The host read all costs for that.
+- No copies between the memory of the host and that of the device where one buffer does for both, no buffers
+  that are cleared before they are filled, and no second upload of the same picture.
+- `fixed_cells` compares a part of the samples.
+- Three types of transforms besides the DCT for intra blocks: 3% fewer instructions for the same data.
+
+Not worth it: huge pages, other thresholds of the allocator, fewer threads, bands of other sizes (2% of the
+time of the CPU at most, mostly nothing), AVX-512, link time optimization and profiles for the compiler (the same
+or slower), fewer intra modes on the CPU (two instead of four take 17% fewer instructions, but 0.7% more data), and the
+second trial of motion only where it is close.
+
+Vectors and skipped blocks of the H.264 file as hints: the search for vectors has become so cheap that they have
+nothing to save. With no wide search at all, an inter frame takes 1 of 41 ms less on the 780M. That is the most that perfect
+vectors could bring, and bad ones took 6% more data. Decoding H.264 and the pipe are 3% of the CPU.
+
+The final choice of blocks on the device: what is left for the CPU are mostly small blocks with intra modes, which are a tenth of the
+samples of inter frames, and need the decoded samples of their neighbors. The device can only rank their modes. If it knew
+the best two of the four with all types of transforms (tried with the exact samples on the host), this would take
+0.2% more data, for about 15% less work of the CPU. But the device has no time for that: it is busy for 90% of the
+time on the 780M, and for 77% on the RX 6700 XT, which could not do more than 75 pictures per second now. Both are in balance
+with the CPU, so moving work from one to the other brings little. Only less work for both does.
+
 ## What is missing
 
 - transforms with an identity, and transform partitions
@@ -362,7 +405,8 @@ trials of CDEF for frames that no other refers to (0.2%, no faster).
 - warps that are fitted to neighbors or continue them, and compound types other than averages
 - no gain in the comparison with AVM: brightness of blocks from their neighbors (BAWP), and data
   driven transforms (DDT)
-- on the GPU: the final choice and the quantization of blocks, which depend on those before them
+- on the GPU: the final choice and the quantization of blocks, which depend on those before them (see "Less work of the
+  host" for why)
 - not tried here yet: superblocks of 128x128 samples (with AVM at 320x192 they made one of three
   clips better, one worse, and one the same), and palettes for screen recordings
 - speed: without a GPU, a 320x192 picture takes about a second of CPU time

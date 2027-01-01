@@ -1097,7 +1097,7 @@ impl MemoryUse {
 }
 
 /// A buffer in device memory with another one that the host can use, for data that shaders read or
-/// write often.
+/// write often. If the host can use device memory, there is only one buffer.
 pub(crate) struct Staged<T: Copy> {
     host: Option<Buffer<T>>,
     device: Option<Buffer<T>>,
@@ -1119,8 +1119,12 @@ impl<T: Copy> Staged<T> {
         host_use: MemoryUse,
     ) -> Result<StagedParts<'_, T>> {
         let host = Buffer::reserve(&mut self.host, context, len, host_use)?;
-        let device = Buffer::reserve(&mut self.device, context, len, MemoryUse::Device)?;
-        Ok(StagedParts { host, device: device.raw, len })
+        let device = if host.is_on_device {
+            host.raw
+        } else {
+            Buffer::reserve(&mut self.device, context, len, MemoryUse::Device)?.raw
+        };
+        Ok(StagedParts { host, device, len })
     }
 
     /// Makes a copy of `data` that commands can put into device memory.
@@ -1207,6 +1211,9 @@ impl<T: Copy> StagedParts<'_, T> {
     }
 
     pub fn to_device(&self, context: &Context, commands: Commands) {
+        if self.host.raw == self.device {
+            return;
+        }
         context.copy_buffer(commands, self.host.raw, self.device, self.size());
     }
 }
@@ -1222,6 +1229,8 @@ pub struct Buffer<T: Copy> {
     part: Option<((MemoryKey, u64), (Memory, vk::MemoryPropertyFlags))>,
     pub(crate) memory_use: MemoryUse,
     coherent: bool,
+    /// Whether it is in device memory
+    is_on_device: bool,
     data: *mut T,
     pub(crate) capacity: usize,
 }
@@ -1259,7 +1268,7 @@ impl<T: Copy> Buffer<T> {
             )
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let families = context.families;
-        if families[0] != families[1] && memory_use != MemoryUse::Upload {
+        if families[0] != families[1] {
             info = info.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(&families);
         }
         let raw = unsafe { device.create_buffer(&info, None)? };
@@ -1271,6 +1280,7 @@ impl<T: Copy> Buffer<T> {
             part: None,
             memory_use,
             coherent: true,
+            is_on_device: false,
             data: std::ptr::null_mut(),
             capacity,
         };
@@ -1289,6 +1299,7 @@ impl<T: Copy> Buffer<T> {
         buffer.memory = memory.raw;
         buffer.data = memory.data.cast();
         buffer.coherent = properties.contains(vk::MemoryPropertyFlags::HOST_COHERENT);
+        buffer.is_on_device = properties.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
         unsafe { device.bind_buffer_memory(raw, memory.raw, memory.offset)? };
         Ok(buffer)
     }

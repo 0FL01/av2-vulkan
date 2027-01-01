@@ -18,6 +18,23 @@ impl Plane {
         Self { width, height, stride, data: vec![0; len] }
     }
 
+    /// A plane whose samples `add` appends, for one row after the other.
+    pub fn from_rows(
+        width: usize,
+        height: usize,
+        mut add: impl FnMut(usize, &mut Vec<u16>),
+    ) -> Self {
+        let (stride, len) = Self::storage(width, height);
+        let mut data = Vec::with_capacity(len);
+        for y in 0..height {
+            add(y, &mut data);
+            assert_eq!(data.len(), y * stride + width);
+            data.resize((y + 1) * stride, 0);
+        }
+        data.resize(len, 0);
+        Self { width, height, stride, data }
+    }
+
     /// The stride and the number of samples that a plane of this size stores.
     pub fn storage(width: usize, height: usize) -> (usize, usize) {
         let stride = (width + Self::PADDING).next_multiple_of(64);

@@ -10,7 +10,7 @@ use crate::motion::MV_LIMIT;
 use crate::ref_frame::NONE;
 use crate::tile_data::MV_PRECISION_EIGHTH_PEL;
 use crate::{
-    Block, BlockSize, CodedFrame, DEFAULT_WARP_PARAMS, FrameHeader, InterHeader, ParsedFrame,
+    Block, BlockSize, CodedFrame, DEFAULT_WARP_PARAMS, FrameHeader, Grid, InterHeader, ParsedFrame,
     RefSlots, SequenceHeader, WarpDelta, WarpParams,
 };
 use std::sync::{Arc, OnceLock};
@@ -21,19 +21,14 @@ pub struct MotionCandidates {
     frame: CodedFrame,
     motion: FrameMotion,
     trajectories: Arc<Trajectories<'static>>,
-    /// The first block of the superblock, and the recent warps before it
+    /// The first block of the superblock, and the recent motion before it
     first: usize,
     recent: Recent,
-    /// Those after each superblock
-    after: Vec<Recent>,
 }
-
-/// Width and height of a superblock in units of 4x4 samples
-const SB4: usize = 16;
 
 /// The banks of recent vectors and warps, with their counters
 #[derive(Clone, Default)]
-struct Recent {
+pub struct Recent {
     mv_banks: MvBanks,
     warp_banks: WarpBanks,
     /// Those of warps and vectors, the remaining ones, and those of the unit
@@ -104,8 +99,8 @@ impl MotionCandidates {
     ) -> Self {
         let mut frame = CodedFrame::of_encoder(seq, header, ParsedFrame::new(seq, header));
         frame.refs = refs.clone();
-        let (rows, cols) = (header.mi_rows as usize, header.mi_cols as usize);
-        frame.parsed.block_map[0].reset(rows, cols, u32::MAX);
+        // Each user has its own map of the blocks.
+        frame.parsed.block_map = Default::default();
         let mut motion = FrameMotion::default();
         let trajectories = {
             let deriver = MotionDeriver::new(&frame);
@@ -115,8 +110,35 @@ impl MotionCandidates {
             motion.field = deriver.motion.field;
             Arc::new(deriver.trajectories.finished())
         };
-        let after = vec![Recent::default(); rows.div_ceil(SB4) * cols.div_ceil(SB4)];
-        Self { frame, motion, trajectories, first: 0, recent: Default::default(), after }
+        Self { frame, motion, trajectories, first: 0, recent: Default::default() }
+    }
+
+    /// The same for blocks that are added to it. `unused` is what [`Self::into_map`] returned, if
+    /// there is one.
+    pub fn with_map(&self, unused: Option<Grid<u32>>) -> Self {
+        let header = &self.frame.header;
+        let (rows, cols) = (header.mi_rows as usize, header.mi_cols as usize);
+        let map = unused.filter(|map| (map.rows, map.cols) == (rows, cols));
+        let mut new = self.clone();
+        new.frame.parsed.block_map[0] = map.unwrap_or_else(|| Grid::new(rows, cols, u32::MAX));
+        new
+    }
+
+    /// Forgets all blocks. What is left is memory for others.
+    pub fn into_map(mut self) -> Grid<u32> {
+        self.clear();
+        std::mem::take(&mut self.frame.parsed.block_map[0])
+    }
+
+    /// Forgets all blocks.
+    pub fn clear(&mut self) {
+        let parsed = &mut self.frame.parsed;
+        for block in parsed.blocks.drain(..) {
+            let at = (block.mi_row.into(), block.mi_col.into());
+            parsed.block_map[0].fill(at, (block.size.h4(), block.size.w4()), u32::MAX);
+        }
+        self.motion.blocks.clear();
+        self.motion.warps.clear();
     }
 
     /// The first candidates of a block that refers to one frame, or to two, for each value of
@@ -149,11 +171,12 @@ impl MotionCandidates {
         deriver
     }
 
-    /// Has to come before the first block of each superblock if there are warps.
-    pub fn start_superblock(&mut self, (row, col): (usize, usize)) {
+    /// Has to come before the first block of each superblock. The blocks around it, in the superblocks
+    /// above and on the left, have to be there. `left` is what [`Self::recent`] returned after the
+    /// one on the left, if there is one.
+    pub fn start_superblock(&mut self, (row, col): (usize, usize), left: Option<&Recent>) {
         self.first = self.frame.parsed.blocks.len();
-        let left = col.checked_sub(SB4).map(|col| self.superblock((row, col)));
-        let recent = left.map(|left| self.after[left].clone()).unwrap_or_default();
+        let recent = left.cloned().unwrap_or_default();
         let Some(header) = &self.frame.header.inter else { return };
         let mut deriver = self.deriver(header);
         recent.restore(&mut deriver);
@@ -161,17 +184,10 @@ impl MotionCandidates {
         self.recent = Recent::of(&deriver);
     }
 
-    /// Has to come after the last block of each superblock if there are warps.
-    pub fn finish_superblock(&mut self, at: (usize, usize)) {
-        let Some(header) = &self.frame.header.inter else { return };
-        let deriver = self.with_warps(header);
-        let recent = Recent::of(&deriver);
-        let index = self.superblock(at);
-        self.after[index] = recent;
-    }
-
-    fn superblock(&self, (row, col): (usize, usize)) -> usize {
-        row / SB4 * (self.frame.header.mi_cols as usize).div_ceil(SB4) + col / SB4
+    /// What the next superblock needs after the last block of one.
+    pub fn recent(&self) -> Recent {
+        let Some(header) = &self.frame.header.inter else { return Recent::default() };
+        Recent::of(&self.with_warps(header))
     }
 
     fn with_warps<'d>(&'d self, header: &'d InterHeader) -> BlockDeriver<'d, 'static> {

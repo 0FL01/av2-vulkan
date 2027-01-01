@@ -5,13 +5,13 @@ use crate::motion::{Mv, ReferenceBits, Vectors};
 use crate::recon::Quantizers;
 use crate::stages::stage;
 use crate::trial::{Estimate, Planned, Shape, Trials};
-use crate::{Error, Original, Passes, SUPERBLOCK, lock};
+use crate::{Error, OUTLINE, Original, Passes, SUPERBLOCK, lock};
 use av2_bitstream::ref_frame::TIP;
 use av2_bitstream::{BlockSize, Partition};
 use av2_dsp::plane::Plane;
 use av2_gpu::{
-    INTRA_MODES, NO_MOTION, PLAN_PARTS, PlanArea, PlanGoal, PlanInput, PlanNumbers, PlanOutput,
-    PlanPicture, PlanTip, UNKNOWN,
+    NO_MOTION, PLAN_PARTS, PlanArea, PlanGoal, PlanInput, PlanNumbers, PlanOutput, PlanPicture,
+    PlanTip, UNKNOWN,
 };
 use rayon::prelude::*;
 use std::sync::OnceLock;
@@ -123,8 +123,7 @@ pub fn small_blocks(
     let areas: Vec<PlanArea> = std::iter::once(whole).chain(parts).collect();
     let pictures = [source].into_iter().chain(references.iter().copied());
     let pictures = pictures.map(|picture| PlanPicture { planes: &picture.planes, id: picture.id });
-    let others: Vec<&Plane> = references.iter().map(|reference| &reference[0]).collect();
-    let fixed = fixed_cells(&source[0], &others);
+    let fixed = fixed_cells(source, references, bit_depth);
     let output = lock(&device.prepare).run(&PlanInput {
         pictures: &pictures.collect::<Vec<_>>(),
         decoded: None,
@@ -154,12 +153,6 @@ pub fn small_blocks(
 /// The least of each. This is much faster than one after the other.
 fn least<const N: usize>(a: [f32; N], b: &[f32; N]) -> [f32; N] {
     std::array::from_fn(|i| if b[i] < a[i] { b[i] } else { a[i] })
-}
-
-/// The least cost of an area with intra modes
-fn intra_cost(costs: &[[f32; 2]; INTRA_MODES], lambda: f32) -> f32 {
-    let [luma, chroma] = costs.iter().fold([f32::INFINITY; 2], least);
-    luma + chroma + INTRA_BITS * lambda
 }
 
 /// How many ways to divide a square are tried on the device, by its size: 16, 32 and 64 samples
@@ -214,11 +207,11 @@ pub fn key_superblocks(
     let output = stage("3k key: intra costs", || device.plan().run(&input))?;
     let count = areas.list.len();
     let limits = vec![MOST_LOSS; count];
-    let shape = |costs: &[[[f32; 2]; INTRA_MODES]]| {
-        let costs = costs.iter().map(|costs| intra_cost(costs, lambda)).collect();
-        shape(areas, costs, &limits, lambda, WAYS)
+    let shape = |least: &[[f32; 3]]| {
+        let costs = least.iter().map(|[_, luma, chroma]| luma + chroma + INTRA_BITS * lambda);
+        shape(areas, costs.collect(), &limits, lambda, WAYS)
     };
-    let shapes: Vec<Shape> = output.intra_costs.par_chunks(count).map(shape).collect();
+    let shapes: Vec<Shape> = output.least.par_chunks(count).map(shape).collect();
     let trials = Trials {
         pass: &device.modes,
         source,
@@ -349,38 +342,34 @@ fn one_shape(
     Shape::Parts(*partition, *bits, parts.iter().zip(&division.parts).map(part).collect())
 }
 
-/// The squared error of 8x8 samples of two sources, up to which they are the same
-const FIXED: i32 = 128;
+/// The squared error of the samples in [`Original::outline`] for 8x8 samples of two sources, up to
+/// which they are the same
+const FIXED: u32 = 32;
 
 /// Where nothing moves between the source and those of the references, as in [`PlanInput::fixed`]
-fn fixed_cells(source: &Plane, others: &[&Plane]) -> Vec<u64> {
-    let (columns, rows) = (source.width / SUPERBLOCK, source.height / SUPERBLOCK);
+fn fixed_cells(source: &Original, others: &[&Original], bit_depth: u32) -> Vec<u64> {
+    let (columns, rows) = (source[0].width / SUPERBLOCK, source[0].height / SUPERBLOCK);
     let count = others.len();
     let mut cells = vec![0u64; rows * columns * count];
-    // In this form compilers find the instructions that multiply and add.
-    let squares = |a: &[u16; 8], b: &[u16; 8]| -> i32 {
-        let difference = |i: usize| i32::from(a[i].wrapping_sub(b[i]) as i16);
-        (0..8).map(|i| difference(i) * difference(i)).sum()
+    let error = |a: &[u8; OUTLINE], b: &[u8; OUTLINE]| -> u32 {
+        a.iter().zip(b).map(|(a, b)| u32::from(a.abs_diff(*b)).pow(2)).sum()
     };
-    cells.par_chunks_mut(columns * count).enumerate().for_each(|(row, cells)| {
-        for (reference, other) in others.iter().enumerate() {
-            for y in 0..SUPERBLOCK / 8 {
-                let a: [&[[u16; 8]]; 8] =
-                    std::array::from_fn(|i| source.row(row * SUPERBLOCK + 8 * y + i).as_chunks().0);
-                let b: [&[[u16; 8]]; 8] =
-                    std::array::from_fn(|i| other.row(row * SUPERBLOCK + 8 * y + i).as_chunks().0);
-                for x in 0..columns * 8 {
-                    let error = |lines: std::ops::Range<usize>| -> i32 {
-                        lines.map(|i| squares(&a[i][x], &b[i][x])).sum()
-                    };
-                    // Most of those that differ do so at once.
-                    let first = error(0..2);
-                    let is_fixed = first <= FIXED && first + error(2..8) <= FIXED;
-                    cells[x / 8 * count + reference] |= u64::from(is_fixed) << (8 * y + x % 8);
+    // Cells of 8x8 samples
+    let row_size = 8 * columns;
+    for (reference, other) in others.iter().enumerate() {
+        let (a, b) = (source.outline(bit_depth), other.outline(bit_depth));
+        let pairs = a.chunks_exact(row_size).zip(b.chunks_exact(row_size)).enumerate();
+        for (y, (a, b)) in pairs {
+            let cells = cells[y / 8 * columns * count..].iter_mut().skip(reference).step_by(count);
+            let of_superblocks = a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0);
+            for (cells, (a, b)) in cells.zip(of_superblocks) {
+                for x in 0..8 {
+                    let is_fixed = error(&a[x], &b[x]) <= FIXED;
+                    *cells |= u64::from(is_fixed) << (8 * (y % 8) + x);
                 }
             }
         }
-    });
+    }
     cells
 }
 
@@ -389,7 +378,7 @@ fn fixed_cells(source: &Plane, others: &[&Plane]) -> Vec<u64> {
 pub fn superblocks(
     device: &Passes,
     inter: &Inter,
-    source: &[Plane; 3],
+    source: &Original,
     bit_depth: u32,
     quant: &Quantizers,
 ) -> Result<(Vec<Known>, Option<f32>), Error> {
@@ -397,7 +386,7 @@ pub fn superblocks(
     let (columns, rows) = (source[0].width / SUPERBLOCK, source[0].height / SUPERBLOCK);
     let references =
         inter.sources.iter().map(|source| PlanPicture { planes: source.planes, id: source.id });
-    let own = PlanPicture { planes: source, id: 0 };
+    let own = PlanPicture { planes: &source.planes, id: 0 };
     let pictures: Vec<PlanPicture> = [own].into_iter().chain(references).collect();
     let tip_vectors: Vec<[Mv; 2]> = if inter.has_tip {
         let (columns, rows) = (source[0].width / 8, source[0].height / 8);
@@ -424,8 +413,8 @@ pub fn superblocks(
     numbers.divided_bits = DIVIDED_BITS;
     numbers.still_bits = STILL_BITS;
     numbers.closest = inter.closest.map(|reference| reference as i32);
-    let others: Vec<&Plane> = inter.sources.iter().map(|other| &other.source[0]).collect();
-    let fixed = stage("3 fixed", || fixed_cells(&source[0], &others));
+    let others: Vec<&Original> = inter.sources.iter().map(|other| other.source).collect();
+    let fixed = stage("3 fixed", || fixed_cells(source, &others, bit_depth));
     let output = stage("3a plan inter: device", || {
         device.plan().run(&PlanInput {
             pictures: &pictures,
@@ -453,9 +442,8 @@ pub fn superblocks(
             false => Vectors { refs: [TIP, -1], mvs: [zero; 2], warp: None },
         })
     };
-    let estimate = |(motion, intra): (&[f32; 6], &[[f32; 2]; INTRA_MODES])| {
-        let (motion, intra_cost) = (least_motion(motion), intra_cost(intra, lambda));
-        let chroma = intra.iter().map(|costs| costs[1]).fold(f32::INFINITY, f32::min);
+    let estimate = |&[motion, luma, chroma]: &[f32; 3]| {
+        let intra_cost = luma + chroma + INTRA_BITS * lambda;
         let is_worth_it = intra_cost <= motion * (1.0 + INTRA_MARGIN);
         let motion = if motion < UNKNOWN { motion + lambda } else { NO_MOTION };
         (intra_cost, Estimate { motion, chroma: is_worth_it.then_some(chroma) })
@@ -466,9 +454,8 @@ pub fn superblocks(
             return Shape::Block(0);
         }
         let range = i * count..(i + 1) * count;
-        let costs = output.costs[range.clone()].iter().zip(&output.intra_costs[range]);
-        let intra = estimates.iter_mut().zip(costs).map(|(out, costs)| {
-            let (intra, estimate) = estimate(costs);
+        let intra = estimates.iter_mut().zip(&output.least[range]).map(|(out, least)| {
+            let (intra, estimate) = estimate(least);
             *out = estimate;
             intra
         });

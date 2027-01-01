@@ -48,6 +48,7 @@ const ORIGIN_SHADER: usize = SEARCH_SHADER + 3;
 /// The first of four
 const DENOISE_SHADER: usize = ORIGIN_SHADER + 1;
 const STILL_SHADER: usize = DENOISE_SHADER + 4;
+const LEAST_SHADER: usize = STILL_SHADER + 1;
 
 /// As in shaders/plan.glsl: there is no list of the superblocks that are not still.
 const ALL: u32 = u32::MAX;
@@ -215,8 +216,8 @@ pub struct PlanOutput {
     pub warps: Results<[Warp; 2]>,
     /// The source without noise that the references do not share
     pub filtered: Option<[Plane; 3]>,
-    /// Of luma and of chroma
-    pub intra_costs: Results<[[f32; 2]; INTRA_MODES]>,
+    /// What the best motion, and luma and chroma with the best intra mode cost
+    pub least: Results<[f32; 3]>,
     /// How long the device took for each of [`PLAN_PARTS`], if it can tell
     pub times: Option<[Duration; PLAN_PARTS.len()]>,
     /// How long the host took to prepare the buffers
@@ -246,20 +247,22 @@ pub const PLAN_PARTS: [&str; 8] = [
 fn write_with_border(plane: &Plane, is_narrow: bool, buffer: &mut Buffer<u8>, start: usize) {
     let stride = plane.width + 2 * BORDER;
     let line_size = if is_narrow { stride } else { 2 * stride };
-    let mut line = vec![0; stride];
     let mut bytes = vec![0; line_size];
     for y in 0..plane.height + 2 * BORDER {
         // The rows above the first one and below the last one repeat it.
         if !(1..=BORDER).contains(&y) && y < plane.height + BORDER {
             let row = plane.row(y.saturating_sub(BORDER));
-            line[..BORDER].fill(row[0]);
-            line[BORDER..][..plane.width].copy_from_slice(&row[..plane.width]);
-            line[BORDER + plane.width..].fill(row[plane.width - 1]);
             if is_narrow {
-                bytes.iter_mut().zip(&line).for_each(|(byte, &sample)| *byte = sample as u8);
+                let (left, rest) = bytes.split_at_mut(BORDER);
+                let (own, right) = rest.split_at_mut(plane.width);
+                left.fill(row[0] as u8);
+                own.iter_mut().zip(row).for_each(|(byte, &sample)| *byte = sample as u8);
+                right.fill(row[plane.width - 1] as u8);
             } else {
-                let pairs = bytes.chunks_exact_mut(2).zip(&line);
-                pairs.for_each(|(pair, sample)| pair.copy_from_slice(&sample.to_ne_bytes()));
+                let samples = std::iter::repeat_n(&row[0], BORDER).chain(row);
+                let samples = samples.chain(std::iter::repeat(&row[plane.width - 1]));
+                let pairs = bytes.as_chunks_mut().0.iter_mut().zip(samples);
+                pairs.for_each(|(pair, sample)| *pair = sample.to_ne_bytes());
             }
         }
         buffer.write(start + y * line_size, &bytes);
@@ -316,19 +319,15 @@ impl Slots {
 fn planes_of(bytes: &[u8], sizes: [(usize, usize); 3], sample_size: usize) -> [Plane; 3] {
     let mut rest = bytes;
     sizes.map(|(width, height)| {
-        let mut plane = Plane::new(width, height);
-        for y in 0..height {
+        Plane::from_rows(width, height, |_, out| {
             let (row, others) = rest.split_at(width * sample_size);
-            let out = &mut plane.block_mut(0, y)[..width];
             if sample_size == 1 {
-                out.iter_mut().zip(row).for_each(|(out, &byte)| *out = byte.into());
+                out.extend(row.iter().map(|&byte| u16::from(byte)));
             } else {
-                let pairs = row.as_chunks::<2>().0;
-                out.iter_mut().zip(pairs).for_each(|(out, pair)| *out = u16::from_ne_bytes(*pair));
+                out.extend(row.as_chunks().0.iter().map(|pair| u16::from_ne_bytes(*pair)));
             }
             rest = others;
-        }
-        plane
+        })
     })
 }
 
@@ -344,7 +343,9 @@ struct Buffers {
     found: Readback<Found>,
     pairs: Readback<Pair>,
     costs: Readback<[f32; KINDS]>,
-    intra_costs: Readback<[[f32; 2]; INTRA_MODES]>,
+    /// Of luma and of chroma, for each mode
+    intra_costs: Option<Buffer<[[f32; 2]; INTRA_MODES]>>,
+    least: Readback<[f32; 3]>,
     warps: Readback<[Warp; 2]>,
     items: Option<Buffer<u32>>,
     groups: Staged<[u32; 4]>,
@@ -411,8 +412,9 @@ impl PlanPass {
             all.push((shader!("plan_origin"), vec![0, depth, 16]));
             all.extend((0..4).map(|stage| (shader!("plan_denoise"), vec![stage, depth, 64])));
             all.push((shader!("plan_still"), vec![0, depth, 64]));
+            all.push((shader!("plan_least"), vec![0, depth, 64]));
             let shaders: Vec<_> = all.iter().map(|(shader, v)| (*shader, &v[..])).collect();
-            self.program = Some((depth, Program::new(&context, 18, 48, &shaders)?));
+            self.program = Some((depth, Program::new(&context, 19, 48, &shaders)?));
         }
         let program = &self.program.as_ref().expect("just made").1;
         let is_frame = input.goal == PlanGoal::Frame;
@@ -514,7 +516,9 @@ impl PlanPass {
         let mut found = buffers.found.reserve(&context, count * references)?;
         let mut pairs = buffers.pairs.reserve(&context, count)?;
         let mut costs = buffers.costs.reserve(&context, count)?;
-        let mut modes = buffers.intra_costs.reserve(&context, count)?;
+        let modes = &mut buffers.intra_costs;
+        let modes = Buffer::reserve(modes, &context, count, MemoryUse::Device)?.raw;
+        let mut least = buffers.least.reserve(&context, count)?;
         let mut warps = buffers.warps.reserve(&context, count)?;
         let luma = source.width * source.height;
         let has_filtered = input.goal == PlanGoal::Denoise && references > 0;
@@ -584,7 +588,7 @@ impl PlanPass {
             pairs.device,
             costs.device,
             warps.device,
-            modes.device,
+            modes,
             items.raw,
             groups.device,
             tip_vectors.device,
@@ -593,6 +597,7 @@ impl PlanPass {
             filtered.device,
             still.device,
             fixed.device,
+            least.device,
         ]);
 
         let prepared = began.elapsed();
@@ -622,7 +627,9 @@ impl PlanPass {
         };
         let prepare = |commands: Commands, is_first: bool| {
             if is_first {
-                context.copy_regions(commands, samples.host.raw, samples.device, &regions);
+                if samples.host.raw != samples.device {
+                    context.copy_regions(commands, samples.host.raw, samples.device, &regions);
+                }
                 tip_vectors.to_device(&context, commands);
                 layouts.to_device(&context, commands);
                 area_buffer.to_device(&context, commands);
@@ -712,7 +719,13 @@ impl PlanPass {
                 warps.to_host(&context, commands);
             }
             if is_frame {
-                modes.to_host(&context, commands);
+                program.bind(commands, LEAST_SHADER);
+                program.push(commands, 7, &[0, superblocks as i32]);
+                let groups = count.div_ceil(64);
+                let columns = LIST_COLUMNS as usize;
+                program.dispatch(commands, (groups.min(columns), groups.div_ceil(columns)));
+                barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
+                least.to_host(&context, commands);
             }
             if has_still {
                 still.to_host(&context, commands);
@@ -769,7 +782,7 @@ impl PlanPass {
         let has_costs = is_frame || input.goal == PlanGoal::Origins;
         costs.finish(if references > 0 && has_costs { count } else { 0 })?;
         filtered.finish(if has_filtered { frame_size } else { 0 })?;
-        modes.finish(if is_frame { count } else { 0 })?;
+        least.finish(if is_frame { count } else { 0 })?;
         warps.finish(results)?;
         still.finish(if has_still { 1 + superblocks } else { 0 })?;
         let mut output = PlanOutput {
@@ -777,7 +790,7 @@ impl PlanPass {
             found,
             pairs,
             costs,
-            intra_costs: modes,
+            least,
             warps,
             filtered: has_filtered.then(|| planes_of(&filtered, sizes, sample_size)),
             times: None,

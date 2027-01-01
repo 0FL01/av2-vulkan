@@ -73,12 +73,7 @@ pub fn choose(
     strength.uv_sec = secondary[chroma].uv_sec;
 
     let filtered = match &mut device {
-        Some(device) => {
-            let new = |plane: &Plane| Plane::new(plane.width, plane.height);
-            let mut filtered: Vec<Plane> = planes.iter().map(new).collect();
-            device.finish(frame, &with_cdef(strength), &mut filtered, Stage::Cdef)?;
-            filtered
-        }
+        Some(device) => device.finish(frame, &with_cdef(strength), Stage::Cdef)?,
         None => run(&deblocked, &with_cdef(strength)),
     };
     let filtered = <[Plane; 3]>::try_from(filtered).expect("there are three planes");

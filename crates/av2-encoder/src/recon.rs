@@ -143,9 +143,19 @@ impl Quantizers {
         let lost = residual.lost;
         // What is worth a try, with about what it costs
         let mut trials: Vec<(f32, Trial)> = Vec::with_capacity(16);
+        // The types of a mode are ordered by how likely they are for it.
+        let others = match intra {
+            _ if is_quick => 0,
+            Some(_) => MOST_INTRA_TYPES,
+            None => usize::MAX,
+        };
+        let mut tried = 0;
         for (tx_type, symbols) in transform_types(size, intra) {
-            if is_quick && tx_type != DCT {
-                continue;
+            if tx_type != DCT {
+                tried += 1;
+                if tried > others {
+                    continue;
+                }
             }
             let kind = TxKind::from_tx_type(tx_type.into(), size, false);
             let Some(TxKind::Lossy { row, col }) = kind.filter(|_| tx_type <= LAST_TX_TYPE) else {
@@ -407,6 +417,10 @@ impl Quantizers {
 
 /// How many types of transforms get levels, of those that seem best
 const MOST_TRIALS: usize = 2;
+
+/// How many types of transforms besides the DCT are tried for a block with intra prediction. Nearly
+/// all blocks choose one of them, as the types of each mode are ordered by how likely they are.
+const MOST_INTRA_TYPES: usize = 3;
 
 /// About how many bits a level of 1 takes, and each more, for [`Quantizers::about`]
 const ABOUT_BITS: [f32; 2] = [4.0, 1.5];

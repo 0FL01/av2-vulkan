@@ -42,7 +42,7 @@ use motion::{Reference, Search};
 use schedule::Schedule;
 use stages::stage;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 /// Width and height of a superblock in luma samples
 const SUPERBLOCK: usize = 64;
@@ -63,15 +63,12 @@ impl Picture {
             let ss = usize::from(i > 0);
             let source = &self.planes[i];
             let (w, h) = (self.width.div_ceil(1 << ss), self.height.div_ceil(1 << ss));
-            let mut plane = Plane::new(coded(self.width) >> ss, coded(self.height) >> ss);
-            for y in 0..plane.height {
+            let width = coded(self.width) >> ss;
+            Plane::from_rows(width, coded(self.height) >> ss, |y, samples| {
                 let row = &source.row(y.min(h - 1))[..w];
-                let width = plane.width;
-                let target = &mut plane.block_mut(0, y)[..width];
-                target[..w].copy_from_slice(row);
-                target[w..].fill(row[w - 1]);
-            }
-            plane
+                samples.extend_from_slice(row);
+                samples.extend(std::iter::repeat_n(row[w - 1], width - w));
+            })
         })
     }
 }
@@ -165,11 +162,36 @@ struct Slot {
 struct Original {
     id: u64,
     planes: [Plane; 3],
+    /// See [`Original::outline`]
+    outline: OnceLock<Vec<[u8; OUTLINE]>>,
 }
+
+/// How many samples of 8x8 are enough to see whether anything moves
+const OUTLINE: usize = 16;
 
 impl Original {
     fn new(planes: [Plane; 3]) -> Self {
-        Self { id: next_id(), planes }
+        Self { id: next_id(), planes, outline: OnceLock::new() }
+    }
+
+    /// Two samples of each row and column of each 8x8 samples of luma, row by row. To compare these
+    /// takes an eighth of the memory that whole pictures need, which is slow.
+    fn outline(&self, bit_depth: u32) -> &[[u8; OUTLINE]] {
+        self.outline.get_or_init(|| {
+            let plane = &self.planes[0];
+            let mut cells = vec![[0; OUTLINE]; plane.width / 8 * (plane.height / 8)];
+            for (y, cells) in cells.chunks_exact_mut(plane.width / 8).enumerate() {
+                for i in 0..8 {
+                    let first = 3 * i % 4;
+                    let row = plane.row(8 * y + i).as_chunks::<8>().0;
+                    for (cell, samples) in cells.iter_mut().zip(row) {
+                        cell[2 * i] = (samples[first] >> (bit_depth - 8)) as u8;
+                        cell[2 * i + 1] = (samples[first + 4] >> (bit_depth - 8)) as u8;
+                    }
+                }
+            }
+            cells
+        })
     }
 }
 
