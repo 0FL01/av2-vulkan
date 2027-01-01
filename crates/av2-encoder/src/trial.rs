@@ -4,9 +4,8 @@
 use crate::SUPERBLOCK;
 use crate::analysis::{self, Area, Chroma, mode_and_angle, site};
 use av2_bitstream::{BlockSize, Cfl, Partition};
-use av2_dsp::{intra::Site, intra::mode, plane::Plane};
+use av2_dsp::{intra::Site, plane::Plane};
 use av2_gpu::{NO_PLACE, TrialBlock, TrialNode, TrialOutput, TrialStep, TrialWay};
-use rayon::prelude::*;
 
 /// How many of the ways to divide a square that a device tried are compared exactly, and how much
 /// they may cost compared to the best by its estimate
@@ -16,7 +15,8 @@ const MOST_LOSS: f32 = 1.05;
 /// How an area may be divided
 #[derive(Clone, Debug)]
 pub enum Shape {
-    Block,
+    /// With the only luma mode (IntraJointMode) that is tried, if not all are
+    Block(Option<u8>),
     /// With the bits that this takes
     Parts(Partition, f32, Vec<Shape>),
     /// A square of 16, 32 or 64 samples for which the best of some ways is to be found
@@ -41,13 +41,19 @@ enum Numbered {
     Best(Area, usize, Vec<Numbered>),
 }
 
-/// The blocks and nodes of a superblock with the steps in which they are done, which count from its
-/// start
+/// The blocks and nodes of a superblock with the steps in which they are done
 #[derive(Default)]
 struct Order {
     blocks: Vec<(usize, TrialBlock)>,
     nodes: Vec<(usize, TrialNode, Vec<Tried>)>,
+    /// How many are taken. Each square of 16 samples takes one.
     places: usize,
+}
+
+/// In which step each 4x4 unit of a picture can be used by others
+struct Ready {
+    columns: usize,
+    steps: Vec<usize>,
 }
 
 /// A way to divide a square, and the blocks and nodes in it
@@ -62,12 +68,15 @@ enum Item {
 /// What is known when a part of a superblock begins
 #[derive(Clone)]
 struct Moment {
-    /// The step in which the next block can be done
-    step: usize,
-    /// Which 4x4 units of the superblock are coded: a bit for each column
-    coded: [u16; 16],
+    /// The step in which each 4x4 unit of the superblock can be used, or 0 before it is coded
+    ready: [[usize; 16]; 16],
+    /// The first step after all blocks and nodes so far
+    end: usize,
     /// See [`TrialBlock::places`]
     places: [u32; 3],
+    /// Whether the square of 16 samples begins 8 samples after a multiple of 16: a bit for each of x
+    /// and y
+    shift: u32,
 }
 
 /// The blocks and nodes of a way so far, and the bits for its divisions
@@ -77,45 +86,77 @@ struct Path {
     bits: f32,
 }
 
+impl Moment {
+    /// Marks an area as coded.
+    fn fill(&mut self, ((x, y), size): Area, step: usize) {
+        for row in &mut self.ready[y / 4 % 16..][..size.height() / 4] {
+            row[x / 4 % 16..][..size.width() / 4].fill(step);
+        }
+        self.end = self.end.max(step);
+    }
+
+    /// The first step in which everything around an area can be used: `right` and `below` are how
+    /// many samples are used beyond the corners.
+    fn after(&self, before: &Ready, ((x, y), size): Area, right: usize, below: usize) -> usize {
+        let of_superblock = |v: usize| v / 16;
+        let (x4, y4) = (x / 4, y / 4);
+        let (left, top) = (x4.saturating_sub(1), y4.saturating_sub(1));
+        let (end_x, end_y) = ((x + size.width() + right) / 4, (y + size.height() + below) / 4);
+        let at = |(x, y): (usize, usize)| {
+            if of_superblock(x) == of_superblock(x4) && of_superblock(y) == of_superblock(y4) {
+                self.ready[y % 16][x % 16]
+            } else {
+                before.steps[y * before.columns + x]
+            }
+        };
+        let above = (left..end_x).filter(|_| y4 > 0).map(|x| (x, top));
+        let beside = (top..end_y).filter(|_| x4 > 0).map(|y| (left, y));
+        above.chain(beside).map(at).max().unwrap_or(0)
+    }
+}
+
 impl Order {
-    /// Adds an area of a superblock. `used` is how many places are taken.
+    /// Adds an area of a superblock. `before` has the superblocks before it.
     fn add(
         &mut self,
         planes: &[Plane; 3],
+        before: &Ready,
         shape: &Shape,
         ((x, y), size): Area,
         now: &mut Moment,
-        used: usize,
         path: &mut Path,
     ) -> Numbered {
         let (w, h) = (size.width(), size.height());
         match shape {
-            Shape::Block => {
-                let coded = now.coded;
+            Shape::Block(mode) => {
+                let ready = &now.ready;
                 let is_coded = |ss: usize| {
-                    move |(x4, y4): (usize, usize)| {
-                        coded[(y4 << ss) % 16] >> ((x4 << ss) % 16) & 1 == 1
-                    }
+                    move |(x4, y4): (usize, usize)| ready[(y4 << ss) % 16][(x4 << ss) % 16] > 0
                 };
-                let beyond = [0, 1].map(|ss| {
+                let sites = [0, 1].map(|ss| {
                     let (at, size) = ((x >> ss, y >> ss), (w >> ss, h >> ss));
-                    let Site { above_right, below_left, .. } =
-                        site(&planes[ss], ss > 0, at, size, 8, is_coded(ss));
-                    (above_right | below_left << 16) as u32
+                    site(&planes[ss], ss > 0, at, size, 8, is_coded(ss))
                 });
+                let most = |of: fn(&Site) -> usize| of(&sites[0]).max(2 * of(&sites[1]));
+                let (right, below) = (most(|site| site.above_right), most(|site| site.below_left));
+                let step = now.after(before, ((x, y), size), right, below);
+                let beyond = sites.map(|site| (site.above_right | site.below_left << 16) as u32);
                 let number = self.blocks.len();
+                // With one mode, chroma is always predicted from luma.
+                let (modes, chroma) = match mode {
+                    Some(mode) => (1 << mode, 2),
+                    None => ((1u64 << 61) - 1, 3),
+                };
                 let block = TrialBlock {
                     position: (x | y << 16) as u32,
-                    size: w.ilog2() | h.ilog2() << 8,
+                    size: w.ilog2() | h.ilog2() << 8 | chroma << 16 | now.shift << 18,
                     beyond,
                     places: now.places,
+                    modes: [modes as u32, (modes >> 32) as u32],
                 };
-                self.blocks.push((now.step, block));
-                now.step += 1;
-                let columns = ((1u32 << (w / 4)) - 1) << (x / 4 % 16);
-                for row in &mut now.coded[y / 4 % 16..][..h / 4] {
-                    *row |= columns as u16;
-                }
+                self.blocks.push((step, block));
+                // Chroma follows one step later, also that of the blocks that use this one.
+                now.fill(((x, y), size), step + 1);
                 path.items.push(Item::Block(number));
                 Numbered::Block(((x, y), size), number)
             }
@@ -124,7 +165,7 @@ impl Order {
                 let areas = analysis::parts(size, *partition).expect("can be divided");
                 let part = |(shape, (offset, size)): (&Shape, ((usize, usize), BlockSize))| {
                     let area = ((x + offset.0, y + offset.1), size);
-                    self.add(planes, shape, area, now, used, path)
+                    self.add(planes, before, shape, area, now, path)
                 };
                 Numbered::Parts(
                     size,
@@ -134,26 +175,24 @@ impl Order {
                 )
             }
             Shape::Best(ways) if ways.len() == 1 => {
-                self.add(planes, &ways[0], ((x, y), size), now, used, path)
+                self.add(planes, before, &ways[0], ((x, y), size), now, path)
             }
             Shape::Best(ways) => {
-                let mut used = used;
-                let mut end = now.step;
+                let mut end = 0;
                 let mut tried = Vec::new();
                 let mut numbered = Vec::new();
                 for shape in ways {
                     let mut own = now.clone();
-                    own.places[w.ilog2() as usize - 4] = used as u32;
+                    own.end = 0;
+                    let first = self.places;
+                    own.places[w.ilog2() as usize - 4] = first as u32;
+                    if w == 16 {
+                        own.shift = (x / 8 % 2 + y / 8 % 2 * 2) as u32;
+                    }
+                    self.places += w * h / 256;
                     let mut path = Path::default();
-                    let first = used;
-                    used += 1;
-                    let before = self.places;
-                    self.places = used;
-                    let ways = self.add(planes, shape, ((x, y), size), &mut own, used, &mut path);
-                    // The next way is tried at the same time, so it needs other places.
-                    used = self.places;
-                    self.places = before.max(used);
-                    end = end.max(own.step);
+                    let ways = self.add(planes, before, shape, ((x, y), size), &mut own, &mut path);
+                    end = end.max(own.end);
                     let way = TrialWay {
                         place: first as u32,
                         first_item: 0,
@@ -163,11 +202,8 @@ impl Order {
                     tried.push((way, path.items));
                     numbered.push(ways);
                 }
-                for row in &mut now.coded[y / 4 % 16..][..h / 4] {
-                    *row |= (((1u32 << (w / 4)) - 1) << (x / 4 % 16)) as u16;
-                }
-                // The chroma of the last blocks takes one more step.
-                now.step = end + 1;
+                // The chroma of the last blocks is done in the step `end`.
+                now.fill(((x, y), size), end + 1);
                 let number = self.nodes.len();
                 let node = TrialNode {
                     position: (x | y << 16) as u32,
@@ -190,6 +226,7 @@ pub struct Schedule {
     pub nodes: Vec<TrialNode>,
     pub ways: Vec<TrialWay>,
     pub items: Vec<u32>,
+    pub pairs: Vec<u32>,
     pub steps: Vec<TrialStep>,
     pub places: usize,
     shapes: Vec<Numbered>,
@@ -228,29 +265,26 @@ impl Schedule {
     pub fn new(planes: &[Plane; 3], shapes: &[Shape]) -> Self {
         let columns = planes[0].width / SUPERBLOCK;
         let position = |i: usize| (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
+        let units = |plane: &Plane| (plane.width / 4, plane.height / 4);
+        let (unit_columns, unit_rows) = units(&planes[0]);
+        let mut ready = Ready { columns: unit_columns, steps: vec![0; unit_columns * unit_rows] };
         let order = |(i, shape): (usize, &Shape)| {
             let mut order = Order::default();
-            let mut now = Moment { step: 0, coded: [0; 16], places: [NO_PLACE; 3] };
+            let mut now = Moment { ready: [[0; 16]; 16], end: 0, places: [NO_PLACE; 3], shift: 0 };
             let area = (position(i), BlockSize::B64X64);
-            let numbered = order.add(planes, shape, area, &mut now, 0, &mut Path::default());
-            // The chroma of the last block takes one more step, unless a node waited for it.
-            let more = usize::from(!matches!(numbered, Numbered::Best(..)));
-            (order, numbered, now.step + more)
+            let numbered = order.add(planes, &ready, shape, area, &mut now, &mut Path::default());
+            let (x, y) = (area.0.0 / 4, area.0.1 / 4);
+            for (row, steps) in now.ready.iter().enumerate() {
+                ready.steps[(y + row) * unit_columns + x..][..16].copy_from_slice(steps);
+            }
+            // The chroma of the last block takes one more step.
+            (order, numbered, now.end + 1)
         };
-        let orders: Vec<_> = shapes.par_iter().enumerate().map(order).collect();
-
-        // A superblock starts when those to the left, above, and above to the right are complete.
-        let mut ends = vec![0; shapes.len()];
-        let mut starts = Vec::with_capacity(shapes.len());
-        for (i, (_, _, len)) in orders.iter().enumerate() {
-            let left = if i % columns > 0 { ends[i - 1] } else { 0 };
-            let above = i.checked_sub(columns).map_or(0, |above| {
-                let right = if i % columns + 1 < columns { ends[above + 1] } else { 0 };
-                right.max(ends[above])
-            });
-            starts.push(left.max(above));
-            ends[i] = left.max(above) + len;
-        }
+        let orders: Vec<_> = shapes.iter().enumerate().map(order).collect();
+        let first_step = |order: &Order| order.blocks.iter().map(|block| block.0).min();
+        let starts: Vec<usize> =
+            orders.iter().map(|(order, ..)| first_step(order).unwrap_or(0)).collect();
+        let ends: Vec<usize> = orders.iter().map(|order| order.2).collect();
         let count = ends.iter().copied().max().unwrap_or(0) + 1;
 
         // Superblocks take over the places of those that are complete.
@@ -271,10 +305,10 @@ impl Schedule {
 
         let mut first = Vec::with_capacity(shapes.len());
         let mut steps = [Vec::new(), Vec::new()];
-        for ((order, ..), start) in orders.iter().zip(&starts) {
+        for (order, ..) in &orders {
             first.push([steps[0].len(), steps[1].len()]);
-            steps[0].extend(order.blocks.iter().map(|(step, _)| start + step));
-            steps[1].extend(order.nodes.iter().map(|(step, ..)| start + step));
+            steps[0].extend(order.blocks.iter().map(|(step, _)| *step));
+            steps[1].extend(order.nodes.iter().map(|(step, ..)| *step));
         }
         let [(block_steps, moved_blocks), (node_steps, moved_nodes)] =
             steps.each_ref().map(|steps| sort(steps, count));
@@ -305,16 +339,34 @@ impl Schedule {
             }
             numbered.push(shape);
         }
-        let step = |i: usize| TrialStep {
-            blocks: block_steps[i]..block_steps[i + 1],
-            nodes: node_steps[i]..node_steps[i + 1],
+        let blocks: Vec<TrialBlock> = blocks.into_iter().flatten().collect();
+        let mut pairs = Vec::new();
+        let step = |i: usize| {
+            let range = block_steps[i]..block_steps[i + 1];
+            let pairs = [0, 1, 2, 3].map(|class| {
+                let first_pair = pairs.len();
+                for (number, block) in blocks[range.clone()].iter().enumerate() {
+                    let words = if class == 3 { [block.size >> 16 & 3, 0] } else { block.modes };
+                    let log2_units = (block.size & 255) + (block.size >> 8 & 255) - 4;
+                    if class < 3 && class != log2_units.saturating_sub(3).min(2) {
+                        continue;
+                    }
+                    let is_tried = |mode: &u32| words[*mode as usize / 32] >> (mode % 32) & 1 == 1;
+                    pairs.extend((0..61).filter(is_tried).map(|mode| (number as u32) << 8 | mode));
+                }
+                first_pair..pairs.len()
+            });
+            let nodes = node_steps[i]..node_steps[i + 1];
+            TrialStep { blocks: range, pairs, nodes }
         };
+        let steps = (0..count).map(step).collect();
         Self {
-            blocks: blocks.into_iter().flatten().collect(),
+            blocks,
+            pairs,
             nodes: nodes.into_iter().flatten().collect(),
             ways,
             items,
-            steps: (0..count).map(step).collect(),
+            steps,
             places: most * free_from.len(),
             shapes: numbered,
             first,
@@ -340,18 +392,8 @@ impl Schedule {
                 let [luma, chroma] = output.chosen[self.moved[0][first[0] + number]];
                 let luma = modes(luma).map(mode_and_angle).collect();
                 // `None` is the mode of luma.
-                let chroma = modes(chroma).map(|chroma| {
-                    Some(match chroma {
-                        0 => Chroma::Mode(mode::DC),
-                        1 => Chroma::Mode(mode::SMOOTH),
-                        2 => Chroma::Mode(mode::PAETH),
-                        3 => Chroma::Mode(mode::V),
-                        4 => Chroma::Mode(mode::H),
-                        5 => return None,
-                        6 => Chroma::FromLuma(Cfl::Derived),
-                        direction => Chroma::FromLuma(Cfl::Multi(direction - 7)),
-                    })
-                });
+                let chroma = modes(chroma)
+                    .map(|chroma| (chroma == 1).then_some(Chroma::FromLuma(Cfl::Derived)));
                 Planned::Block(*area, luma, chroma.collect())
             }
             Numbered::Parts(size, partition, bits, parts) => {

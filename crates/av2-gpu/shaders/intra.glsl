@@ -56,20 +56,35 @@ bool has(uint flag) { return (block.info & flag) != 0u; }
 // Edges, from index -EDGE_START on. Sets 0 and 1 are above and left. Sets 2 and
 // 3 are the nearest line for SECOND, or space for the edge filter.
 const int EDGE_START = 8;
+#ifdef INTRA_SLOTS
+// Several small blocks share a workgroup.
+const int EDGE_SIZE = LANES == 8 ? 40 : LANES == 16 ? 56 : 144;
+const int EDGE_LANES = int(LANES);
+shared int edges[SLOTS * 4 * EDGE_SIZE];
+shared int averages[SLOTS];
+shared int edge_totals[SLOTS];
+#define OWN_SLOT slot()
+#else
 const int EDGE_SIZE = 144;
+const int EDGE_LANES = 64;
 shared int edges[4 * EDGE_SIZE];
+shared int averages[1];
+shared int edge_totals[1];
+#define OWN_SLOT 0
+#endif
+#define average averages[OWN_SLOT]
+// Of references, or the DC prediction of chroma from luma
+#define edge_total edge_totals[OWN_SLOT]
 shared int lumaAbove[64];
 shared int lumaLeft[64];
 shared int sums[9];
-shared int count;  // of references, or the DC prediction of chroma from luma
 shared int small[64];  // DIP
-shared int average;
 shared int alpha;
 shared int params[3];
 
 int sampleAt(int index, int x, int y);
 
-int edgeIndex(int set, int i) { return set * EDGE_SIZE + EDGE_START + i; }
+int edgeIndex(int set, int i) { return (4 * int(OWN_SLOT) + set) * EDGE_SIZE + EDGE_START + i; }
 int edge(int set, int i) { return edges[edgeIndex(set, i)]; }
 
 int round2(int v, int shift) { return (v + (1 << shift >> 1)) >> shift; }
@@ -269,7 +284,7 @@ void addReference(int i, int j) {
     ADD(sums[6], t.x * target);
     ADD(sums[7], t.y * target);
     ADD(sums[8], t.z * target);
-    ADD(count, 1);
+    ADD(edge_total, 1);
 }
 
 void divisionScale(int denominator, out int scale, out int shift) {
@@ -287,12 +302,12 @@ void divisionScale(int denominator, out int scale, out int shift) {
 int normalize_(int v, int shift) { return shift > 0 ? v << shift : v >> -shift; }
 
 void solve() {
-    if (count == 0) {
+    if (edge_total == 0) {
         params[0] = params[1] = 0;
         params[2] = 1 << 16;
         return;
     }
-    int shift = 22 - 2 * bitDepth - (count > 1 ? findMSB(count - 1) + 1 : 0);
+    int shift = 22 - 2 * bitDepth - (edge_total > 1 ? findMSB(edge_total - 1) + 1 : 0);
     const int AT[9] = int[](0, 1, 2, 1, 3, 4, 2, 4, 5);
     int c[3][4];
     for (int i = 0; i < 3; i++) {
@@ -322,23 +337,25 @@ void solve() {
 // Chroma from luma skips samples of long edges.
 int dcStep(int size) { return kind >= CFL_EXPLICIT && size > 32 ? 2 : 1; }
 
-// Adds the samples of the edges to `count`.
+// Adds the samples of the edges to `edge_total`.
 void addEdges(uint id) {
-    int i = int(id), sum = 0;
-    if (haveAbove && i < w && i % dcStep(w) == 0) sum += edge(0, i);
-    if (haveLeft && i < h && i % dcStep(h) == 0) sum += edge(1, i);
-    ADD(count, sum);
+    int sum = 0;
+    for (int i = int(id); i < max(w, h); i += EDGE_LANES) {
+        if (haveAbove && i < w && i % dcStep(w) == 0) sum += edge(0, i);
+        if (haveLeft && i < h && i % dcStep(h) == 0) sum += edge(1, i);
+    }
+    ADD(edge_total, sum);
 }
 
-// The average of the edges from their sum in `count`.
+// The average of the edges from their sum in `edge_total`.
 int dcAverage() {
     int step = dcStep(w), stepLeft = dcStep(h);
     if (haveAbove && haveLeft) {
-        return min(approxDivide(count, w / step + h / stepLeft), maxSample());
+        return min(approxDivide(edge_total, w / step + h / stepLeft), maxSample());
     }
     if (!haveAbove && !haveLeft) return 1 << (bitDepth - 1);
     int log2 = haveAbove ? log2W - (step - 1) : log2H - (stepLeft - 1);
-    return round2(count, log2);
+    return round2(edge_total, log2);
 }
 
 const int IBP_WEIGHTS[5][16] = int[][](
@@ -470,7 +487,7 @@ void filterEdge(uint id, int from, int to, uint setting) {
     const int KERNEL[4][3] = int[][](int[](16, 0, 0), int[](8, 4, 0), int[](6, 5, 0),
         int[](4, 4, 2));
     int count_ = int(setting & 0xffu), strength = int(setting >> 8);
-    for (int i = int(id) - 1; i < EDGE_SIZE - EDGE_START; i += 64) {
+    for (int i = int(id) - 1; i < EDGE_SIZE - EDGE_START; i += EDGE_LANES) {
         int value = edge(from, i);
         int last = count_ - 2;
         if (strength > 0 && i >= 0 && i <= last) {
@@ -500,6 +517,38 @@ void loadBlock() {
     haveLeft = has(HAVE_LEFT);
 }
 
+#ifdef INTRA_SLOTS
+// prepare() for luma. All blocks of a workgroup wait at the same barriers.
+void prepare_luma(uint id) {
+    for (int i = int(id) - 4; i < w + h + 8; i += EDGE_LANES) {
+        if (i < -1) continue;
+        edges[edgeIndex(0, i)] = edgeSample(0, i, 0, 0);
+        edges[edgeIndex(1, i)] = edgeSample(1, i, 0, 0);
+    }
+    if (id == 0) edge_total = 0;
+    barrier();
+    bool is_filtered = kind == DIRECTIONAL && block.edgeFilter != 0u;
+    if (id == 0 && is_filtered && has(CORNER)) {
+        int corner = round2(edge(1, 0) * 5 + edge(0, -1) * 6 + edge(0, 0) * 5, 4);
+        edges[edgeIndex(0, -1)] = corner;
+        edges[edgeIndex(1, -1)] = corner;
+    }
+    if (kind == DC) addEdges(id);
+    barrier();
+    if (id == 0 && kind == DC) average = dcAverage();
+    if (is_filtered) {
+        filterEdge(id, 0, 2, block.edgeFilter & 0xffffu);
+        filterEdge(id, 1, 3, block.edgeFilter >> 16);
+    }
+    barrier();
+    if (is_filtered) {
+        filterEdge(id, 2, 0, 0u);
+        filterEdge(id, 3, 1, 0u);
+    }
+    barrier();
+}
+#endif
+
 // Finds what all samples need. All invocations call this together.
 void prepare(uint id) {
     int line = int(block.direction >> 16 & 15u), lineAbove = int(block.direction >> 20 & 15u);
@@ -507,7 +556,7 @@ void prepare(uint id) {
 
     // Edges
     if (kind < INTER && kind != PALETTE && kind != CFL_MULTI) {
-        for (int i = int(id) - 4; i < w + h + 8; i += 64) {
+        for (int i = int(id) - 4; i < w + h + 8; i += EDGE_LANES) {
             for (int side = 0; side < 2; side++) {
                 if (i < -1 - line) continue;
                 edges[edgeIndex(side, i)] = edgeSample(side, i, line, lineAbove);
@@ -516,7 +565,7 @@ void prepare(uint id) {
         }
     }
     if (id < 9) sums[id] = 0;
-    if (id == 0) count = 0;
+    if (id == 0) edge_total = 0;
     barrier();
 
     // What the samples have in common
@@ -568,7 +617,7 @@ void prepare(uint id) {
             average = n == 0 ? 8 << (bitDepth - 1)
                 : min(approxDivide(sums[0], n), (8 << bitDepth) - 1);
             alpha = kind == CFL_DERIVED ? deriveAlpha() : block.alpha;
-            count = dcAverage();
+            edge_total = dcAverage();
         }
     } else if (kind == CFL_MULTI) {
         // The rows above, then the columns to the left.
@@ -595,5 +644,5 @@ int intraSample(int x, int y) {
             + mulFixed(params[2], t.z, 16);
         return clamp(sum, 0, maxSample());
     }
-    return clamp(count + cflDetail(x, y), 0, maxSample());
+    return clamp(edge_total + cflDetail(x, y), 0, maxSample());
 }

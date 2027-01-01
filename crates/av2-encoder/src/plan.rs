@@ -191,8 +191,10 @@ pub fn key_superblocks(
         let output = stage("3k key: intra costs", || device.plan().run(&input))?;
         let ways = if decoded.is_some() { WAYS } else { [1; 3] };
         let shape = |costs: &[[[f32; 2]; INTRA_MODES]]| {
+            let only = |costs| decoded.is_none().then(|| basic_mode(costs));
+            let modes: Vec<Option<u8>> = costs.iter().map(only).collect();
             let costs = costs.iter().map(|costs| intra_cost(costs, quant.lambda)).collect();
-            shape(areas, costs, quant.lambda, ways)
+            shape(areas, costs, &modes, quant.lambda, ways)
         };
         let shapes: Vec<Shape> =
             output.intra_costs.par_chunks(areas.list.len()).map(shape).collect();
@@ -205,6 +207,7 @@ pub fn key_superblocks(
             nodes: &schedule.nodes,
             ways: &schedule.ways,
             items: &schedule.items,
+            pairs: &schedule.pairs,
             steps: &schedule.steps,
             places: schedule.places,
         };
@@ -220,6 +223,13 @@ pub fn key_superblocks(
     }
 }
 
+/// The best mode of those without an angle, as IntraJointMode
+fn basic_mode(costs: &[[f32; 2]; INTRA_MODES]) -> u8 {
+    const MODES: [usize; 5] = [0, 9, 10, 11, 12];
+    let order = (0..).zip(MODES).min_by(|a, b| costs[a.1][0].total_cmp(&costs[b.1][0]));
+    order.map_or(0, |(joint_mode, _)| joint_mode)
+}
+
 /// A way to divide an area by its estimated cost, with the number of the way for each part
 struct Division {
     cost: f32,
@@ -230,7 +240,13 @@ struct Division {
 
 /// The best ways to divide a superblock by the estimated costs of its areas. Squares of 16, 32 and
 /// 64 samples have as many as `ways` says.
-fn shape(areas: &Areas, costs: Vec<f32>, lambda: f32, ways: [usize; 3]) -> Shape {
+fn shape(
+    areas: &Areas,
+    costs: Vec<f32>,
+    modes: &[Option<u8>],
+    lambda: f32,
+    ways: [usize; 3],
+) -> Shape {
     let ways_of = |i: usize| match areas.list[i].1 {
         BlockSize::B16X16 => Some(ways[0]),
         BlockSize::B32X32 => Some(ways[1]),
@@ -273,11 +289,17 @@ fn shape(areas: &Areas, costs: Vec<f32>, lambda: f32, ways: [usize; 3]) -> Shape
         list.truncate(ways_of(i).unwrap_or(most));
         lists[i] = list;
     }
-    fn best(lists: &[Vec<Division>], is_square: &impl Fn(usize) -> bool, i: usize) -> Shape {
-        Shape::Best((0..lists[i].len()).map(|way| one(lists, is_square, i, way)).collect())
+    fn best(
+        lists: &[Vec<Division>],
+        modes: &[Option<u8>],
+        is_square: &impl Fn(usize) -> bool,
+        i: usize,
+    ) -> Shape {
+        Shape::Best((0..lists[i].len()).map(|way| one(lists, modes, is_square, i, way)).collect())
     }
     fn one(
         lists: &[Vec<Division>],
+        modes: &[Option<u8>],
         is_square: &impl Fn(usize) -> bool,
         i: usize,
         way: usize,
@@ -285,17 +307,17 @@ fn shape(areas: &Areas, costs: Vec<f32>, lambda: f32, ways: [usize; 3]) -> Shape
         let Division { partition, bits, parts, .. } = &lists[i][way];
         let part = |&(part, way): &(usize, usize)| {
             if is_square(part) {
-                best(lists, is_square, part)
+                best(lists, modes, is_square, part)
             } else {
-                one(lists, is_square, part, way)
+                one(lists, modes, is_square, part, way)
             }
         };
         match partition {
-            Partition::None => Shape::Block,
+            Partition::None => Shape::Block(modes[i]),
             partition => Shape::Parts(*partition, *bits, parts.iter().map(part).collect()),
         }
     }
-    best(&lists, &|i| ways_of(i).is_some(), 0)
+    best(&lists, modes, &|i| ways_of(i).is_some(), 0)
 }
 
 /// What a device finds out about each superblock. `tip` is the interpolation of the frame.

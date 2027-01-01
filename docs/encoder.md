@@ -83,11 +83,13 @@ still run on the CPU.
    the work. The streams therefore differ from those without a GPU.
 
    Key frames depend on decoded neighbors more than inter frames do, so the GPU also decodes them
-   (`TrialPass`, planned by `trial.rs`). In each step it takes the blocks that have all their
-   neighbors, compares all 61 luma modes and 10 ways to predict chroma for each, and
-   decodes the block with the best. Squares of 16, 32 and 64 samples can be divided in up to 2, 3
+   (`TrialPass`, planned by `trial.rs`). In each step it takes the blocks whose neighbors are
+   complete, also if the rest of the superblocks around them is not, compares all 61 luma modes for
+   each, and the mode of luma with the prediction from luma for chroma, and
+   decodes the block with the best. Small blocks share workgroups. Squares of 16, 32 and 64 samples can be divided in up to 2, 3
    and 3 ways at the same time, each in memory of its own, and the best one is copied to the
-   picture. A first round with one way for each superblock gives an approximate decoded picture.
+   picture. A first round with one way for each superblock and only one mode for each block gives an
+   approximate decoded picture.
    `PlanPass` then estimates the modes again next to these samples, which decides what ways the
    second round tries. The CPU gets the best four modes and three ways and compares only these, with the
    exact costs. Without that last comparison key frames take 10% more luma data than those of the
@@ -268,6 +270,15 @@ of them makes the encoder faster, and a higher limit does too. Looking at only h
 `importance.rs` is not worth it: 2% fewer cycles of the CPU for 0.4% more data. Neither are fewer rows
 in the wide search, a quarter of the samples in the vector search of large areas, and no intra modes
 in areas above 32x32 (1.4% more data).
+
+Then key frames became cheaper. Where scenes change every two seconds, they took half of the time of
+the device. The trials of a key frame now wait for blocks instead of whole superblocks, which needs fewer
+steps, compare two instead of ten ways to predict chroma, and put up to 8 small blocks into a
+workgroup. The first round looks at 5 instead of 13 modes for its estimates, and tries only one. 20 key
+frames of different scenes take 17.5 instead of 30.3 s with the 780M, for 0.5% more data of theirs, and
+240 pictures with four cuts 30.7 instead of 36.2 s for 0.2% more. Fewer angles (every second one, and then
+those next to the best) save 8% of the time of a key frame for 0.9% of its data, which is not worth it.
+Neither are sums of transformed differences instead of costs: the prediction takes most of the time.
 
 ## What is missing
 
