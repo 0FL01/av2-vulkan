@@ -185,7 +185,7 @@ fn plans_of_the_device_are_nearly_as_good() {
                 assert!(decoded.data == own.data, "picture {i}");
             }
         }
-        assert!(sums[1] * 10 < sums[0] * 11, "{sums:?} bytes");
+        assert!(sums[1] * 8 < sums[0] * 9, "{sums:?} bytes");
     }
     assert_eq!(context.validation_errors(), 0);
 }

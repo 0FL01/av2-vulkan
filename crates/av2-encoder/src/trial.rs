@@ -8,8 +8,9 @@ use av2_gpu::{ModeBlock, ModeChoice, ModeInput, ModePass, NEAR_MOTION, NO_MOTION
 use std::sync::Mutex;
 
 /// How many of the ways to divide a square are compared exactly, and how much they may cost compared
-/// to the best by the estimates of the device
-const MOST_WAYS: usize = 3;
+/// to the best by the estimates of the device. Of a whole superblock only the best is coded, because
+/// each other way takes the time of a superblock.
+const MOST_WAYS: usize = 2;
 const MOST_LOSS: f32 = 1.05;
 
 /// Motion is compared exactly with intra modes if it costs less than this times their estimate.
@@ -78,17 +79,6 @@ fn in_picture(superblock: usize, columns: usize, ((x, y), size): Area) -> Area {
 fn modes(word: u32) -> impl Iterator<Item = u8> {
     let modes = word.to_le_bytes();
     (0..4).filter(move |&i| i == 0 || modes[i] != modes[0]).map(move |i| modes[i])
-}
-
-impl Planned {
-    /// Whether it has ways that are left to compare
-    pub fn has_choice(&self) -> bool {
-        match self {
-            Self::Block(..) => false,
-            Self::Parts(_, _, _, parts) => parts.iter().any(Self::has_choice),
-            Self::Best(..) => true,
-        }
-    }
 }
 
 impl Trials<'_> {
@@ -202,9 +192,10 @@ impl Trials<'_> {
                 let luma = modes(choice.luma).map(mode_and_angle).collect();
                 // `None` is the mode of luma.
                 let from_luma = Some(Chroma::FromLuma(Cfl::Derived));
-                let chroma = if choice.chroma == 1 { [from_luma, None] } else { [None, from_luma] };
+                let chroma =
+                    if choice.chroma == 1 { vec![from_luma, None] } else { vec![None, from_luma] };
                 let tries_motion = has_motion && motion < NEAR_INTRA * intra;
-                let planned = Planned::Block(area, luma, chroma.to_vec(), tries_motion);
+                let planned = Planned::Block(area, luma, chroma, tries_motion);
                 (intra.min(motion), planned)
             }
             Shape::Parts(partition, bits, parts) => {
@@ -225,7 +216,8 @@ impl Trials<'_> {
                 ways.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let best = ways[0].0;
                 ways.retain(|way| way.0 <= MOST_LOSS * best);
-                ways.truncate(MOST_WAYS);
+                let most = if size.width() == SUPERBLOCK { 1 } else { MOST_WAYS };
+                ways.truncate(most);
                 if ways.len() == 1 {
                     return ways.remove(0);
                 }

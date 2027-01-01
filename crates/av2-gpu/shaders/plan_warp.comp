@@ -66,8 +66,9 @@ float measure(Model m, bool is_wanted, bool is_last) {
     ivec2 units = is_wanted ? size / 4 : ivec2(0);
     PlaneLayout source = layouts[0], picture = layouts[3 * (reference + 1)];
     vec2 center = 0.5 * vec2(size);
+    int row_bits = findMSB(units.x);
     for (int i = lane(); i < units.x * units.y; i += int(LANES)) {
-        ivec2 offset = 4 * ivec2(i % units.x, i / units.x);
+        ivec2 offset = 4 * ivec2(i & units.x - 1, i >> row_bits);
         // Each unit moves as its middle does.
         vec2 d = vec2(offset + 2) - center;
         vec2 from = vec2(at + offset) + m.moved + vec2(dot(m.model.xy, d), dot(m.model.zw, d));

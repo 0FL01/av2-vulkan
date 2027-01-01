@@ -157,6 +157,8 @@ struct Slot {
     id: u64,
     picture: Arc<Frame>,
     reference: Reference,
+    /// What it was coded from
+    source: Arc<Original>,
 }
 
 /// A picture that is not coded, with whole superblocks
@@ -187,7 +189,7 @@ fn next_id() -> u64 {
 
 /// What is known about a picture before it is coded
 struct Task<'a> {
-    source: &'a [Plane; 3],
+    source: &'a Arc<Original>,
     q_index: i32,
     /// Pictures since the last key frame, or 0 for a key frame
     order_hint: i32,
@@ -257,6 +259,7 @@ struct Coded {
     /// Decoded samples without filters, and with them
     planes: [Plane; 3],
     filtered: [Plane; 3],
+    source: Arc<Original>,
 }
 
 /// What coding a frame needs to know about those before it
@@ -579,6 +582,7 @@ impl Past {
                     search,
                     planes: &slot.picture.planes,
                     id: slot.id,
+                    source: &slot.source,
                     distance,
                 });
                 let sources: Vec<_> = sources.collect();
@@ -659,7 +663,7 @@ impl Past {
             (data, planes) = (tip, tip_planes);
             filtered = planes.clone();
         }
-        Ok(Coded { data, planes, filtered })
+        Ok(Coded { data, planes, filtered, source: source.clone() })
     }
 
     /// A luma plane that blocks move from. With a device few vectors are left to compare here.
@@ -679,7 +683,7 @@ impl Past {
         place: &Place,
         coded: Coded,
     ) -> Result<Encoded> {
-        let Coded { data, planes, mut filtered } = coded;
+        let Coded { data, planes, mut filtered, source } = coded;
         let is_key = order_hint == 0;
         let slot = if is_key { 0 } else { place.slot };
         let mut shown = Vec::new();
@@ -700,7 +704,7 @@ impl Past {
         if is_reference {
             let reference = self.motion_reference(&picture.planes[0]);
             self.slots[slot] =
-                Some(Arc::new(Slot { id: next_id(), picture: picture.clone(), reference }));
+                Some(Arc::new(Slot { id: next_id(), picture: picture.clone(), reference, source }));
         }
         Ok(Encoded { data, is_key, order_hint, planes, picture })
     }

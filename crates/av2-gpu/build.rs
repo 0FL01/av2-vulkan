@@ -4,11 +4,12 @@
 //! the checked-in SPIR-V, i.e. when the SPIR-V is stale.
 use std::{env, fs, path::Path, process::Command};
 
-const SHADERS: [&str; 25] = [
+const SHADERS: [&str; 26] = [
     "inverse_transform",
     "forward_transform",
     "plan_select",
     "plan_tip",
+    "plan_still",
     "plan_small",
     "plan_search",
     "plan_origin",

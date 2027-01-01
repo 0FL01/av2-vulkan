@@ -88,9 +88,10 @@ float plane_cost(uint plane, uint mode, ivec2 at, ivec2 size, ivec2 inner) {
     vec2 slope = vec2(0.0);
     if (mode >= 3 && mode < SMOOTH) slope = vec2(cos(angle) / sin(angle), sin(angle) / cos(angle));
     ivec2 units = size / 4;
+    int row_bits = findMSB(units.x);
     own_energy = 0.0;
     for (int i = lane(); i < units.x * units.y; i += int(LANES)) {
-        ivec2 offset = 4 * ivec2(i % units.x, i / units.x);
+        ivec2 offset = 4 * ivec2(i & units.x - 1, i >> row_bits);
         vec4 residual[4];
         for (int y = 0; y < 4; y++) {
             vec4 row;

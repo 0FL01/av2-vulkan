@@ -47,6 +47,10 @@ const SEARCH_SHADER: usize = SMALL_SHADER + 1;
 const ORIGIN_SHADER: usize = SEARCH_SHADER + 3;
 /// The first of four
 const DENOISE_SHADER: usize = ORIGIN_SHADER + 1;
+const STILL_SHADER: usize = DENOISE_SHADER + 4;
+
+/// As in shaders/plan.glsl: there is no list of the superblocks that are not still.
+const ALL: u32 = u32::MAX;
 
 /// As in shaders/plan_denoise.comp: how many counters there are for a plane, and which columns and rows
 /// are counted
@@ -140,6 +144,10 @@ pub struct PlanNumbers {
     pub intra_most: f32,
     /// The fewest bits that it takes to divide an area
     pub divided_bits: f32,
+    /// Superblocks are still if their error without movement is worth fewer bits than this.
+    pub still_bits: f32,
+    /// The references of the interpolation
+    pub closest: [i32; 2],
 }
 
 /// A picture for [`PlanPass`]
@@ -190,10 +198,15 @@ pub struct PlanInput<'a> {
     /// Vectors are multiples of this, in units of 1/8 sample.
     pub step: i32,
     pub goal: PlanGoal,
+    /// For each superblock and reference without the interpolation, where nothing moves: a bit for each
+    /// 8x8 samples, row by row
+    pub fixed: Option<&'a [u64]>,
 }
 
-/// The results for each superblock and area
+/// The results for each superblock and area. Superblocks that are still have only
+/// [`PlanOutput::still`].
 pub struct PlanOutput {
+    still: Results<[u32; 2]>,
     /// For each reference
     pub found: Results<Found>,
     pub pairs: Results<Pair>,
@@ -208,6 +221,13 @@ pub struct PlanOutput {
     pub times: Option<[Duration; PLAN_PARTS.len()]>,
     /// How long the host took to prepare the buffers
     pub host_time: Duration,
+}
+
+impl PlanOutput {
+    /// The reference that is enough for a superblock without movement, if it is still
+    pub fn still(&self, superblock: usize) -> Option<usize> {
+        Some(self.still.get(1 + superblock)?[1].checked_sub(1)? as usize)
+    }
 }
 
 /// What the device does for a plan, in this order
@@ -331,6 +351,8 @@ struct Buffers {
     moved: Option<Buffer<u8>>,
     counts: Option<Buffer<u32>>,
     filtered: Readback<u8>,
+    still: Readback<[u32; 2]>,
+    fixed: Staged<u64>,
 }
 
 pub struct PlanPass {
@@ -388,8 +410,9 @@ impl PlanPass {
             all.extend((0..3).map(|stage| (shader!("plan_search"), vec![stage, depth, 64])));
             all.push((shader!("plan_origin"), vec![0, depth, 16]));
             all.extend((0..4).map(|stage| (shader!("plan_denoise"), vec![stage, depth, 64])));
+            all.push((shader!("plan_still"), vec![0, depth, 64]));
             let shaders: Vec<_> = all.iter().map(|(shader, v)| (*shader, &v[..])).collect();
-            self.program = Some((depth, Program::new(&context, 16, 48, &shaders)?));
+            self.program = Some((depth, Program::new(&context, 18, 48, &shaders)?));
         }
         let program = &self.program.as_ref().expect("just made").1;
         let is_frame = input.goal == PlanGoal::Frame;
@@ -502,6 +525,9 @@ impl PlanPass {
         let counters = others * 3 * (BINS + 1);
         let counts = Buffer::reserve(&mut buffers.counts, &context, counters, device)?.raw;
         let mut filtered = buffers.filtered.reserve(&context, frame_size)?;
+        let has_still = is_frame && references > 0 && input.numbers.still_bits > 0.0;
+        let fixed = buffers.fixed.upload(&context, input.fixed.unwrap_or(&[0]))?;
+        let mut still = buffers.still.reserve(&context, 1 + superblocks)?;
         // The areas with the same number of areas around them do not need each other.
         let mut depths = Vec::with_capacity(areas.len());
         for (i, area) in input.areas.iter().enumerate() {
@@ -565,6 +591,8 @@ impl PlanPass {
             moved,
             counts,
             filtered.device,
+            still.device,
+            fixed.device,
         ]);
 
         let prepared = began.elapsed();
@@ -600,6 +628,7 @@ impl PlanPass {
                 area_buffer.to_device(&context, commands);
                 numbers.to_device(&context, commands);
                 groups.to_device(&context, commands);
+                fixed.to_device(&context, commands);
             }
             let push = [
                 0,
@@ -619,6 +648,20 @@ impl PlanPass {
                     let groups = |size: usize| (size + 2 * BORDER).div_ceil(32);
                     program.dispatch(commands, (groups(width), groups(height)));
                 }
+                barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
+            }
+            if is_first {
+                let first = if has_still { 0 } else { ALL };
+                let fill = |at, value| unsafe {
+                    context.device.cmd_fill_buffer(commands.raw, still.device, at, 4, value)
+                };
+                fill(0, first);
+                fill(4, input.fixed.is_some().into());
+                barrier(&context.device, commands, ANY_ACCESS, ANY_ACCESS);
+            }
+            if is_first && has_still {
+                program.bind(commands, STILL_SHADER);
+                program.dispatch(commands, (superblocks, 1));
                 barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
             }
             if is_first && references > 0 {
@@ -670,6 +713,9 @@ impl PlanPass {
             }
             if is_frame {
                 modes.to_host(&context, commands);
+            }
+            if has_still {
+                still.to_host(&context, commands);
             }
         };
         let wait = |commands| barrier(&context.device, commands, SHADER_WRITE, SHADER_ACCESS);
@@ -725,7 +771,9 @@ impl PlanPass {
         filtered.finish(if has_filtered { frame_size } else { 0 })?;
         modes.finish(if is_frame { count } else { 0 })?;
         warps.finish(results)?;
+        still.finish(if has_still { 1 + superblocks } else { 0 })?;
         let mut output = PlanOutput {
+            still,
             found,
             pairs,
             costs,

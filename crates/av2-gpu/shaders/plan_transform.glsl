@@ -168,7 +168,8 @@ bool has_coefficients;
 void store_unit(ivec2 size, ivec2 offset, vec4 residual[4]) {
     ivec2 coded = min(size, ivec2(32)), averaged = size / coded;
     float scale = averaged == ivec2(1) ? 1.0 : averaged == ivec2(2) ? 0.5 : HALF_ROOT;
-    ivec2 to = offset / averaged;
+    ivec2 to = offset >> averaged - 1;
+    int row_bits = findMSB(coded.x);
     int base = slot() * int(LANES) * 16;
     vec4 before = vec4(0.0);
     [[unroll]] for (int y = 0; y < 4; y++) {
@@ -183,7 +184,7 @@ void store_unit(ivec2 size, ivec2 offset, vec4 residual[4]) {
             row += before;
         }
         row *= scale;
-        int first_value = base + (to.y + y / averaged.y) * coded.x + to.x;
+        int first_value = base + (to.y + (y >> averaged.y - 1) << row_bits) + to.x;
         values[first_value] = row.x;
         values[first_value + 1] = row.y;
         if (averaged.x == 1) {
@@ -202,7 +203,7 @@ void forward_transform(ivec2 coded) {
         int lines = pass == 0 ? coded.y : coded.x, count = pass == 0 ? coded.x : coded.y;
         int step = pass == 0 ? 1 : coded.x;
         for (int line = lane(); line < lines; line += int(LANES)) {
-            int first_value = base + line * (pass == 0 ? coded.x : 1);
+            int first_value = base + (pass == 0 ? line * coded.x : line);
             vec4 v[8];
             [[unroll]] for (int i = 0; i < 8; i++) {
                 if (4 * i < count) {
@@ -236,23 +237,37 @@ const vec4 LEVEL_BITS[16] = {
     vec4(3.0, 3.4, 3.6, 0.4), vec4(3.5, 4.0, 4.0, 0.3)
 };
 
-// Two guesses at the level of each coefficient, in 16 bits each
-shared uint levels[1024];
+// Guesses at the level of each coefficient, and the best ones next to these: bytes for four in a row.
+// Larger ones count as 255.
+shared uint levels[256], chosen_levels[256];
 // The costs of the coefficients on each diagonal, in units of 1/16 bit
 const uint DIAGONALS = LANES == 64 ? 64 : 40;
 shared int diagonal_costs[SLOTS * DIAGONALS];
 
-int level_at(ivec2 coded, ivec2 at, int guess) {
-    if (at.x >= coded.x || at.y >= coded.y) return 0;
-    return int(levels[slot() * int(LANES) * 16 + at.y * coded.x + at.x] >> (16 * guess) & 0xffff);
+uint packed(vec4 v) { return packUnorm4x8(v / 255.0); }
+
+// Four guesses in a row from `at` on. There are none outside of the block.
+ivec4 levels_at(ivec2 coded, int row_bits, ivec2 at) {
+    if (at.x >= coded.x || at.y >= coded.y) return ivec4(0);
+    uint four = levels[slot() * int(LANES) * 4 + ((at.y << row_bits) + at.x >> 2)];
+    return ivec4(four & 255, four >> 8 & 255, four >> 16 & 255, four >> 24);
 }
 
-vec4 level_costs(ivec2 coded, ivec2 at, int guess) {
-    int near_sum = 2 * (level_at(coded, at + ivec2(1, 0), guess) + level_at(coded, at + ivec2(0, 1), guess))
-        + level_at(coded, at + 1, guess) + level_at(coded, at + ivec2(2, 0), guess)
-        + level_at(coded, at + ivec2(0, 2), guess);
-    int kind_ = near_sum <= 2 ? near_sum : min(findMSB(near_sum - 1) + 2, 7);
-    return LEVEL_BITS[(at.x + at.y < 4 ? 0 : 8) + kind_];
+// The bits of levels for four coefficients in a row
+vec4[4] level_costs(ivec2 coded, int row_bits, ivec2 at) {
+    ivec4 own = levels_at(coded, row_bits, at);
+    ivec4 after = levels_at(coded, row_bits, at + ivec2(4, 0));
+    ivec4 below = levels_at(coded, row_bits, at + ivec2(0, 1));
+    ivec4 corner = levels_at(coded, row_bits, at + ivec2(4, 1));
+    ivec4 near_sums = 2 * (ivec4(own.yzw, after.x) + below) + ivec4(below.yzw, corner.x)
+        + ivec4(own.zw, after.xy) + levels_at(coded, row_bits, at + ivec2(0, 2));
+    ivec4 kinds_ = min(findMSB(near_sums - 1) + 2, 7);
+    vec4 result[4];
+    [[unroll]] for (int k = 0; k < 4; k++) {
+        int kind_ = near_sums[k] <= 2 ? near_sums[k] : kinds_[k];
+        result[k] = LEVEL_BITS[(at.x + k + at.y < 4 ? 0 : 8) + kind_];
+    }
+    return result;
 }
 
 float level_bits(vec4 costs, float level) {
@@ -290,12 +305,19 @@ float coded_cost(uint plane, ivec2 size) {
     forward_transform(coded);
 
     // Levels by rounding
-    int count = coded.x * coded.y, own_last = -1;
+    int count = coded.x * coded.y, own_last = -1, row_bits = findMSB(coded.x);
+    vec2 inverses = 1.0 / quantizers;
     for (int i = id; i < DIAGONALS; i += int(LANES)) diagonal_costs[first_diagonal + i] = 0;
-    for (int i = id; i < count; i += int(LANES)) {
-        float scaled = abs(values[base + i]) / (i == 0 ? quantizers.x : quantizers.y);
-        levels[base + i] = uint(scaled + 0.4);
-        if (scaled >= 0.5) own_last = max(own_last, i % coded.x + i / coded.x);
+    // Four in a row at once, so that invocations wait less for the shared variables
+    for (int i = 4 * id; i < count; i += 4 * int(LANES)) {
+        int from = base + i;
+        vec4 scaled = abs(vec4(values[from], values[from + 1], values[from + 2], values[from + 3]));
+        scaled *= vec4(i == 0 ? inverses.x : inverses.y, inverses.yyy);
+        levels[from >> 2] = packed(floor(scaled + 0.4));
+        if (KEEPS_COEFFICIENTS) chosen_levels[from >> 2] = 0;
+        ivec4 reached = mix(ivec4(-4), ivec4(0, 1, 2, 3), greaterThanEqual(scaled, vec4(0.5)));
+        int last = max(max(reached.x, reached.y), max(reached.z, reached.w));
+        if (last >= 0) own_last = max(own_last, (i & coded.x - 1) + (i >> row_bits) + last);
     }
     atomicMax(last_levels[slot()], own_last, gl_ScopeWorkgroup, gl_StorageSemanticsNone,
               gl_SemanticsRelaxed);
@@ -303,49 +325,55 @@ float coded_cost(uint plane, ivec2 size) {
     // Most coefficients are after the last level, and take no bits.
     int last_level = last_levels[slot()];
     ivec2 region = min(coded, ivec2(last_level + 1));
-    // The best levels next to those, then what these cost
-    [[dont_unroll]] for (int pass = 1; pass < 3; pass++) {
-        for (int i = id; i < region.x * region.y; i += int(LANES)) {
-            ivec2 at = ivec2(i % region.x, i / region.x);
-            if (at.x + at.y > last_level) continue;
-            int from = base + at.y * coded.x + at.x;
-            float quantizer = i == 0 ? quantizers.x : quantizers.y;
-            float scaled = abs(values[from]) / quantizer, error = unit * quantizer * quantizer;
-            if (pass == 1) {
-                if (scaled < 0.5) continue;
-                vec4 costs = level_costs(coded, at, 0);
-                float least = error * scaled * scaled + costs.x, best = 0.0;
-                float level = floor(scaled);
-                [[unroll]] for (int k = 0; k < 2; k++, level++) {
-                    if (level == 0.0 || level > scaled + 0.7) continue;
-                    float cost = error * (scaled - level) * (scaled - level) + level_bits(costs, level);
-                    if (cost < least) {
-                        least = cost;
-                        best = level;
-                    }
+    region.x = region.x + 3 >> 2;
+    float for_column = 1.0 / float(region.x);
+    // The best levels next to those, and what these cost
+    for (int i = id; i < region.x * region.y; i += int(LANES)) {
+        int y = int((float(i) + 0.5) * for_column);
+        ivec2 at = ivec2(4 * (i - y * region.x), y);
+        if (at.x + at.y > last_level) continue;
+        int from = base + (at.y << row_bits) + at.x;
+        vec4 scaled = abs(vec4(values[from], values[from + 1], values[from + 2], values[from + 3]));
+        scaled *= vec4(i == 0 ? inverses.x : inverses.y, inverses.yyy);
+        vec4 errors = unit * quantizers.y * quantizers.y * vec4(1.0);
+        if (i == 0) errors.x = unit * quantizers.x * quantizers.x;
+        vec4 costs[4] = level_costs(coded, row_bits, at), best = vec4(0.0);
+        [[unroll]] for (int k = 0; k < 4; k++) {
+            float least = costs[k].x, level = floor(scaled[k]);
+            [[unroll]] for (int j = 0; j < 2; j++, level++) {
+                if (level == 0.0 || level > scaled[k] + 0.7) continue;
+                // Compared to no level
+                float cost = errors[k] * level * (level - 2.0 * scaled[k]) + level_bits(costs[k], level);
+                if (cost < least) {
+                    least = cost;
+                    best[k] = level;
                 }
-                ADD(levels[from], uint(best) << 16);
-                continue;
             }
-            float level = float(levels[from] >> 16);
-            float cost = level_bits(level_costs(coded, at, 1), level)
-                + error * ((scaled - level) * (scaled - level) - scaled * scaled);
-            ADD(diagonal_costs[first_diagonal + at.x + at.y], int(round(16.0 * cost)));
+            if (at.x + k + at.y <= last_level) {
+                ADD(diagonal_costs[first_diagonal + at.x + k + at.y], int(round(16.0 * least)));
+            }
         }
-        barrier();
+        if (KEEPS_COEFFICIENTS) chosen_levels[from >> 2] = packed(best);
     }
+    barrier();
 
     // The best last diagonal
     float sum = 0.0, least = 1e30;
     int last = 0;
     vec2 position_bits = plane == 0 ? vec2(3.1, 1.25) : vec2(1.2, 2.0);
-    for (int i = 0; i <= last_level; i++) {
-        sum += float(diagonal_costs[first_diagonal + i]) / 16.0;
+    // Diagonals after the last level cost nothing, so that these are not better.
+    for (int i = 0; i <= last_level; i += 4) {
+        int from = first_diagonal + i;
+        vec4 more = vec4(diagonal_costs[from], diagonal_costs[from + 1], diagonal_costs[from + 2],
+                         diagonal_costs[from + 3]) / 16.0;
         // The last coefficient has other bits for its level.
-        float cost = sum + position_bits.x + position_bits.y * log2(float(i + 1)) - 1.5;
-        if (cost < least) {
-            least = cost;
-            last = i;
+        vec4 bits = position_bits.x + position_bits.y * log2(vec4(i) + vec4(1, 2, 3, 4)) - 1.5;
+        [[unroll]] for (int k = 0; k < 4; k++) {
+            sum += more[k];
+            if (sum + bits[k] < least) {
+                least = sum + bits[k];
+                last = i + k;
+            }
         }
     }
     float empty = weights[plane] * total + 0.5 * lambda;
@@ -353,8 +381,11 @@ float coded_cost(uint plane, ivec2 size) {
     has_coefficients = least < 0.0;
     if (!KEEPS_COEFFICIENTS) return empty + lambda * min(least, 0.0);
     for (int i = id; i < count; i += int(LANES)) {
-        float level = i % coded.x + i / coded.x <= last ? float(levels[base + i] >> 16) : 0.0;
-        values[base + i] = level * (i == 0 ? quantizers.x : quantizers.y) * sign(values[base + i]);
+        float level = (i & coded.x - 1) + (i >> row_bits) <= last
+            ? float(chosen_levels[base + i >> 2] >> 8 * (i & 3) & 255) : 0.0;
+        float quantizer = i == 0 ? quantizers.x : quantizers.y;
+        if (level == 255.0) level = floor(abs(values[base + i]) / quantizer + 0.5);
+        values[base + i] = level * quantizer * sign(values[base + i]);
     }
     barrier();
 #endif

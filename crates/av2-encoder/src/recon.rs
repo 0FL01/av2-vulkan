@@ -86,6 +86,8 @@ impl Quantizers {
             intra_bits: 0.0,
             intra_most: 0.0,
             divided_bits: 0.0,
+            still_bits: 0.0,
+            closest: [0; 2],
         }
     }
 

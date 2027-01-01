@@ -74,6 +74,12 @@ the few ways that are left for each block, quantizes, and writes the symbols.
    left, so that the skipped ones take no workgroups. Small areas share a workgroup: up to 8 units
    of 4x4 samples get 8 of its 64 invocations, and up to 16 units get 16. Chroma comes after luma,
    and only for the kinds that can still be among the best.
+   Before all that, `plan_still.comp` compares each superblock with the
+   same place of its references. Where a reference differs by less than what 160 bits are worth, the
+   superblock is still: it is one block that copies that reference, and nothing else of it is planned
+   or compared. The comparison is between the source and the decoded reference, so
+   small changes in a row cannot add up. Smaller areas whose source is nearly that of a reference before
+   it was coded (`fixed_cells`) do not search there: what differs is only what coding has changed.
    The CPU then adds up the best way to divide
    each area, and the analysis codes it that way with the best kind of motion. Only where intra modes
    are good, it tries the ways within 5% of the best (not the whole area if it is not one of them), up
@@ -81,8 +87,8 @@ the few ways that are left for each block, quantizes, and writes the symbols.
    and warps that a kind of motion leads to for a block, only the two with the least transformed luma differences
    are coded to compare them, with DCTs, and then the best one with all transform types.
    This takes about 6 to 8% more data in
-   groups of 16 pictures. The ways to divide a whole superblock are
-   tried at the same time. Trying only the best way takes about 10% more, for a small part of
+   groups of 16 pictures. Whole superblocks are only
+   divided in the best way. Trying only the best way takes about 10% more, for a small part of
    the work. The streams therefore differ from those without a GPU.
 
    The device keeps the pictures that it has seen (`PlanPicture::id`), so each is only copied to it
@@ -95,8 +101,8 @@ the few ways that are left for each block, quantizes, and writes the symbols.
    prediction of 32x32 blocks: all blocks in one step, next to the source. This is much better than the
    source, and all blocks of the plan can then be compared at the same time. For each block that may be
    worth intra modes it compares all 61 luma modes, and for chroma the mode of luma with the prediction
-   from luma. Squares of 16, 32 and 64 samples can be divided in up to 2, 3 and 3 ways. The CPU gets
-   the best four modes and up to three ways and compares these next to the samples that it has really
+   from luma. The CPU gets the best four modes, and with them the costs for up to two ways to
+   divide a square, and compares these next to the samples that it has really
    decoded, with the exact costs.
 3. `recon.rs` transforms and quantizes. Of all types of transforms for a block of luma, the two that
    seem best by a simple sum over their coefficients get levels. Each level is the one with the least cost, by a table of
@@ -319,6 +325,35 @@ an inter frame. What did this, in the order of the gain:
 Not worth it: decoded neighbors also in inter frames, fewer angles of intra modes (2.5% more data on key
 frames), only vectors that the plan wants, fewer starts or rounds of the vector search, fewer candidates in the small
 pictures, lower limits for warps and pairs, more than five files at once.
+
+### Still areas and cheaper shaders
+
+Later on 2027-01-01, on the same device with the same power (`low-power`, 30 W for the whole chip):
+
+| | Before | After | Data | Luma PSNR |
+|---|---|---|---|---|
+| episode as above, 2917 pictures | 16.7 | 27.7 pictures per second | +0.4% | -0.03 dB |
+| five clips of 33 pictures with their key frames | 14.2 | 24.3 | +0.2% | |
+| film with much grain, 33 pictures, `q` 130, one file | 2.3 | 4.0 | -0.5% | 0.00 dB |
+
+- Still superblocks, see above. They help cartoons, and hardly a film with grain.
+- One way to divide a whole superblock, and two instead of three for smaller squares. This is 20 and
+  7% faster, for 0.5 and 0.3% more data.
+- `modes.comp` takes 32 instead of 88 ms for a key frame. It predicts whole rows or columns instead
+  of finding the place of each sample, and has the sums for DC, smooth and angular modes in
+  common. Divisions of integers and large shared memory are slow on this device: shifts, products with
+  reciprocals and levels that are packed as bytes do the same.
+- The filters for eighths of a sample have only 6 taps that are not 0. So a block needs 5 rows more
+  than its own and not 7, and three instead of four words of each.
+
+The device has work for about 80% of the time. More passes, files, frames in flight, or threads do not
+change that, and neither do fewer: six threads are as fast as 16. What the chip may draw is
+fixed, so only less work makes this faster.
+
+Not worth it: leaving out ways to divide an area after a sum of transformed differences (46% more data) or
+after the costs of simple motion (0.4 to 0.7% for 4% of speed), every second angle of inter frames
+(0.9%), one type of transform (1.0%), a first round with fast DCTs (0.3 to 1.0%, no faster), and no
+trials of CDEF for frames that no other refers to (0.2%, no faster).
 
 ## What is missing
 

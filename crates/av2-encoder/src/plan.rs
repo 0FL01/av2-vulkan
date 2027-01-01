@@ -6,6 +6,7 @@ use crate::recon::Quantizers;
 use crate::stages::stage;
 use crate::trial::{Estimate, Planned, Shape, Trials};
 use crate::{Error, Original, Passes, SUPERBLOCK, lock};
+use av2_bitstream::ref_frame::TIP;
 use av2_bitstream::{BlockSize, Partition};
 use av2_dsp::plane::Plane;
 use av2_gpu::{
@@ -22,6 +23,8 @@ const MARGIN: f32 = 0.05;
 /// Areas are not divided if their squared error is worth fewer bits than this, because motion of
 /// parts removes only a part of the error.
 const DIVIDED_BITS: f32 = 160.0;
+/// A superblock is still if its error without movement is worth fewer bits than this.
+const STILL_BITS: f32 = 160.0;
 /// Intra modes are good in an area if they cost less than this times the cost of motion.
 const NEAR_INTRA: f32 = 1.1;
 /// Intra modes are tried in inter frames if their cost exceeds that of motion by up to this part of
@@ -120,6 +123,8 @@ pub fn small_blocks(
     let areas: Vec<PlanArea> = std::iter::once(whole).chain(parts).collect();
     let pictures = [source].into_iter().chain(references.iter().copied());
     let pictures = pictures.map(|picture| PlanPicture { planes: &picture.planes, id: picture.id });
+    let others: Vec<&Plane> = references.iter().map(|reference| &reference[0]).collect();
+    let fixed = fixed_cells(&source[0], &others);
     let output = lock(&device.prepare).run(&PlanInput {
         pictures: &pictures.collect::<Vec<_>>(),
         decoded: None,
@@ -129,6 +134,7 @@ pub fn small_blocks(
         numbers: &PlanNumbers { lambda_root, ..Default::default() },
         step,
         goal,
+        fixed: Some(&fixed),
     })?;
     let name = match goal {
         PlanGoal::Denoise => "0b device: denoise",
@@ -156,8 +162,7 @@ fn intra_cost(costs: &[[f32; 2]; INTRA_MODES], lambda: f32) -> f32 {
     luma + chroma + INTRA_BITS * lambda
 }
 
-/// How many ways to divide a square are tried on the device for key frames, by its size: 16, 32 and
-/// 64 samples
+/// How many ways to divide a square are tried on the device, by its size: 16, 32 and 64 samples
 const WAYS: [usize; 3] = [2, 3, 3];
 
 /// Ways that seem to cost more than this times the best are not tried.
@@ -204,6 +209,7 @@ pub fn key_superblocks(
         numbers: &numbers,
         step: 1,
         goal: PlanGoal::Frame,
+        fixed: None,
     };
     let output = stage("3k key: intra costs", || device.plan().run(&input))?;
     let count = areas.list.len();
@@ -343,6 +349,41 @@ fn one_shape(
     Shape::Parts(*partition, *bits, parts.iter().zip(&division.parts).map(part).collect())
 }
 
+/// The squared error of 8x8 samples of two sources, up to which they are the same
+const FIXED: i32 = 128;
+
+/// Where nothing moves between the source and those of the references, as in [`PlanInput::fixed`]
+fn fixed_cells(source: &Plane, others: &[&Plane]) -> Vec<u64> {
+    let (columns, rows) = (source.width / SUPERBLOCK, source.height / SUPERBLOCK);
+    let count = others.len();
+    let mut cells = vec![0u64; rows * columns * count];
+    // In this form compilers find the instructions that multiply and add.
+    let squares = |a: &[u16; 8], b: &[u16; 8]| -> i32 {
+        let difference = |i: usize| i32::from(a[i].wrapping_sub(b[i]) as i16);
+        (0..8).map(|i| difference(i) * difference(i)).sum()
+    };
+    cells.par_chunks_mut(columns * count).enumerate().for_each(|(row, cells)| {
+        for (reference, other) in others.iter().enumerate() {
+            for y in 0..SUPERBLOCK / 8 {
+                let a: [&[[u16; 8]]; 8] =
+                    std::array::from_fn(|i| source.row(row * SUPERBLOCK + 8 * y + i).as_chunks().0);
+                let b: [&[[u16; 8]]; 8] =
+                    std::array::from_fn(|i| other.row(row * SUPERBLOCK + 8 * y + i).as_chunks().0);
+                for x in 0..columns * 8 {
+                    let error = |lines: std::ops::Range<usize>| -> i32 {
+                        lines.map(|i| squares(&a[i][x], &b[i][x])).sum()
+                    };
+                    // Most of those that differ do so at once.
+                    let first = error(0..2);
+                    let is_fixed = first <= FIXED && first + error(2..8) <= FIXED;
+                    cells[x / 8 * count + reference] |= u64::from(is_fixed) << (8 * y + x % 8);
+                }
+            }
+        }
+    });
+    cells
+}
+
 /// What a device finds out about each superblock. Also returns about the squared errors of luma if the
 /// frame was only an interpolation, if it has one.
 pub fn superblocks(
@@ -381,6 +422,10 @@ pub fn superblocks(
     numbers.tip_bits = bits.tip();
     (numbers.intra_bits, numbers.intra_most) = (INTRA_BITS, 1.0 + INTRA_MARGIN);
     numbers.divided_bits = DIVIDED_BITS;
+    numbers.still_bits = STILL_BITS;
+    numbers.closest = inter.closest.map(|reference| reference as i32);
+    let others: Vec<&Plane> = inter.sources.iter().map(|other| &other.source[0]).collect();
+    let fixed = stage("3 fixed", || fixed_cells(&source[0], &others));
     let output = stage("3a plan inter: device", || {
         device.plan().run(&PlanInput {
             pictures: &pictures,
@@ -391,6 +436,7 @@ pub fn superblocks(
             numbers: &numbers,
             step: inter.step,
             goal: PlanGoal::Frame,
+            fixed: Some(&fixed),
         })
     })?;
     for (name, time) in PLAN_PARTS.into_iter().zip(output.times.into_iter().flatten()) {
@@ -400,6 +446,13 @@ pub fn superblocks(
     let single_costs: Vec<f32> = (0..count).map(|i| numbers.lambda_root * bits.single(i)).collect();
     let lambda = quant.lambda;
     let count = areas.list.len();
+    let still = |i: usize| {
+        let zero = [0; 2];
+        output.still(i).map(|reference| match reference < inter.sources.len() {
+            true => Vectors::single(reference, zero),
+            false => Vectors { refs: [TIP, -1], mvs: [zero; 2], warp: None },
+        })
+    };
     let estimate = |(motion, intra): (&[f32; 6], &[[f32; 2]; INTRA_MODES])| {
         let (motion, intra_cost) = (least_motion(motion), intra_cost(intra, lambda));
         let chroma = intra.iter().map(|costs| costs[1]).fold(f32::INFINITY, f32::min);
@@ -407,13 +460,22 @@ pub fn superblocks(
         let motion = if motion < UNKNOWN { motion + lambda } else { NO_MOTION };
         (intra_cost, Estimate { motion, chroma: is_worth_it.then_some(chroma) })
     };
-    let estimates = output.costs.par_iter().zip(&output.intra_costs[..]).map(estimate);
-    let (intra, estimates): (Vec<f32>, Vec<Estimate>) = estimates.unzip();
-    let shape = |i: usize| {
+    let mut estimates = vec![Estimate { motion: 0.0, chroma: None }; rows * columns * count];
+    let shape = |(i, estimates): (usize, &mut [Estimate])| {
+        if output.still(i).is_some() {
+            return Shape::Block(0);
+        }
         let range = i * count..(i + 1) * count;
-        inter_shape(areas, &estimates[range.clone()], &intra[range], lambda)
+        let costs = output.costs[range.clone()].iter().zip(&output.intra_costs[range]);
+        let intra = estimates.iter_mut().zip(costs).map(|(out, costs)| {
+            let (intra, estimate) = estimate(costs);
+            *out = estimate;
+            intra
+        });
+        let intra: Vec<f32> = intra.collect();
+        inter_shape(areas, estimates, &intra, lambda)
     };
-    let shapes: Vec<Shape> = (0..rows * columns).into_par_iter().map(shape).collect();
+    let shapes: Vec<Shape> = estimates.par_chunks_mut(count).enumerate().map(shape).collect();
     let trials = Trials {
         pass: &device.modes,
         source,
@@ -424,7 +486,10 @@ pub fn superblocks(
     };
     let planned = stage("3d trials", || trials.plan(&shapes, &estimates, lambda))?;
     let position = |i: usize| (i % columns * SUPERBLOCK, i / columns * SUPERBLOCK);
-    let known = |(i, planned)| known(areas, &output, i, position(i), &single_costs, planned);
+    let known = |(i, planned)| match still(i) {
+        Some(still) => Known::still(still, planned),
+        None => known(areas, &output, i, position(i), &single_costs, planned),
+    };
     let known = planned.into_par_iter().enumerate().map(known).collect();
     let references = output.found.len() / output.pairs.len();
     // The interpolation is the last reference, and the whole superblock the first area.

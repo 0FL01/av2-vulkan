@@ -49,8 +49,12 @@ uvec4 bytes_at(uint at) {
 
 void main() {
     int count = reference_count - has_tip;
-    int item = int(gl_WorkGroupID.x) + first, superblock = item / count, reference = item % count;
+    int item = int(gl_WorkGroupID.x) + first, reference = item % count;
+    uint superblock;
+    if (!get_moving(item / count, superblock)) return;
     uint id = gl_LocalInvocationIndex;
+    // `starts` is 0 then.
+    if (still[0].y != 0 && fixed_cells[superblock * count + reference] == uvec2(0xffffffffu)) return;
     uint result = 2 * (superblock * reference_count + reference);
     ivec2 at = int(SIZE) * ivec2(superblock % columns, superblock / columns), center = ivec2(0);
     // Small pictures begin with their borders.

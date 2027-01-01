@@ -25,13 +25,14 @@ vec4 model;
 // The cost of a plane of the area
 float plane_cost(uint plane, ivec2 at, ivec2 size) {
     ivec2 units = size / 4;
+    int row_bits = findMSB(units.x);
     PlaneLayout source = layouts[plane];
     int ss = plane > 0 ? 1 : 0;
     own_energy = 0.0;
     // Filters depend on the size of the block.
     int filter_set = size.x <= 4 ? 1 : 0;
     for (int i = lane(); i < units.x * units.y; i += int(LANES)) {
-        ivec2 offset = 4 * ivec2(i % units.x, i / units.x);
+        ivec2 offset = 4 * ivec2(i & units.x - 1, i >> row_bits);
         ivec2 moved_by = ivec2(0);
         if (is_warped) {
             // Each unit moves as its middle does.

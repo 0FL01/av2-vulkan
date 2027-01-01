@@ -1,0 +1,62 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+// Finds the superblocks that a picture shares with its references: in most videos little moves. It
+// compares each with the same place in each reference, and in the interpolation. Where the best of
+// these leaves an error that is worth few bits, no search can gain much, and the other passes of the
+// plan do not look at the superblock. The others go to a list. There is a workgroup for each one.
+#include "atomics.glsl"
+#define WRITES_STILL
+#include "plan.glsl"
+
+layout(local_size_x = 64) in;
+
+const int MOST = 8; // references
+// The squared errors of luma and of chroma, in units of SQUARES
+const float SQUARES = BIT_DEPTH == 8 ? 1.0 : 16.0;
+shared uint sums[2 * MOST];
+
+// The squared error of 4x4 samples of a plane
+float error_of(uint plane, ivec2 at, int reference) {
+    PlaneLayout source = layouts[plane], picture = layouts[3 * (reference + 1) + plane];
+    float sum = 0.0;
+    [[unroll]] for (int y = 0; y < 4; y++) {
+        vec4 d = samples_at(source, at + ivec2(0, y)) - samples_at(picture, at + ivec2(0, y));
+        sum += dot(d, d);
+    }
+    return sum;
+}
+
+void main() {
+    uint superblock = gl_WorkGroupID.x;
+    int id = int(gl_LocalInvocationIndex);
+    if (id < 2 * MOST) sums[id] = 0;
+    barrier();
+    ivec2 at = 64 * ivec2(superblock % columns, superblock / columns) + 8 * ivec2(id % 8, id / 8);
+    [[dont_unroll]] for (int i = 0; i < reference_count; i++) {
+        float luma = 0.0;
+        [[unroll]] for (int k = 0; k < 4; k++) luma += error_of(0, at + 4 * ivec2(k & 1, k >> 1), i);
+        float chroma = error_of(1, at / 2, i) + error_of(2, at / 2, i);
+        ADD(sums[2 * i], uint(luma / SQUARES));
+        ADD(sums[2 * i + 1], uint(chroma / SQUARES));
+    }
+    barrier();
+    if (id != 0) return;
+    float least = UNKNOWN;
+    int best = 0;
+    for (int i = 0; i < reference_count; i++) {
+        float luma = SQUARES * float(sums[2 * i]), chroma = SQUARES * float(sums[2 * i + 1]);
+        float bits = has_tip == 1 && i == reference_count - 1 ? tip_bits : single_bits[i];
+        float cost = weights[0] * luma + weights[1] * chroma + lambda * bits;
+        if (cost < least) {
+            least = cost;
+            best = i;
+        }
+        found[found_at(superblock, 0, i)] = Found(0, UNKNOWN, luma);
+    }
+    bool is_still = least < lambda * still_bits;
+    still[1 + superblock].y = is_still ? 1 + best : 0;
+    if (is_still) return;
+    uint to = atomicAdd(still[0].x, 1, gl_ScopeQueueFamily, gl_StorageSemanticsNone, gl_SemanticsRelaxed);
+    still[1 + to].x = superblock;
+}

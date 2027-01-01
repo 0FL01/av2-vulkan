@@ -168,6 +168,102 @@ vec4 source_row(int index, ivec2 at) {
     return vec4(v.x & 0xffff, v.x >> 16, v.y & 0xffff, v.y >> 16);
 }
 
+// The four taps of the filter for luma at a part of 64 between two samples
+vec4 taps_at(int part) {
+    int from = INTERPOLATION + (part >> 1 & 31) * 4;
+    return vec4(tables[from], tables[from + 1], tables[from + 2], tables[from + 3]) / 128.0;
+}
+
+// Four samples next to each other on an edge, from the one at `at` on, with a filter
+vec4 along_edge(int set, int at, vec4 taps, int last) {
+    float e[7];
+    [[unroll]] for (int i = 0; i < 7; i++) {
+        e[i] = float(edge(set, clamp(at + i - 1, -1, last)));
+    }
+    return taps.x * vec4(e[0], e[1], e[2], e[3]) + taps.y * vec4(e[1], e[2], e[3], e[4])
+        + taps.z * vec4(e[2], e[3], e[4], e[5]) + taps.w * vec4(e[3], e[4], e[5], e[6]);
+}
+
+// Predicts 4x4 samples of luma in the direction of `block`, about as intraSample() does.
+mat4 directional_unit(ivec2 offset) {
+    int angle = int(block.direction);
+    mat4 rows = mat4(0.0), columns_ = mat4(0.0);
+    if (angle > 90 && angle < 180) {
+        // Each row has the same filter for what comes from above, and each column for the left.
+        ivec2 slopes = ivec2(slope(180 - angle), slope(angle - 90));
+        bool has_above = (offset.x + 3 << 6) - (offset.y + 1) * slopes.x >= -64;
+        bool has_left = (offset.x << 6) - (offset.y + 4) * slopes.x < -64;
+        [[unroll]] for (int i = 0; i < 4; i++) {
+            if (has_above) {
+                int from = (offset.x << 6) - (offset.y + i + 1) * slopes.x;
+                rows[i] = along_edge(0, from >> 6, taps_at(from), w - 1);
+            }
+            if (has_left) {
+                int from = (offset.y << 6) - (offset.x + i + 1) * slopes.y;
+                columns_[i] = along_edge(1, from >> 6, taps_at(from), h - 1);
+            }
+        }
+        if (!has_left) return rows;
+        columns_ = transpose(columns_);
+        if (!has_above) return columns_;
+        [[unroll]] for (int i = 0; i < 4; i++) {
+            ivec4 from = (offset.x + ivec4(0, 1, 2, 3) << 6) - (offset.y + i + 1) * slopes.x;
+            rows[i] = mix(columns_[i], rows[i], greaterThanEqual(from, ivec4(-64)));
+        }
+        return rows;
+    }
+    bool steep = angle < 90;
+    int last = w + h - 1;
+    ivec2 slopes = steep ? ivec2(slope(angle), slope(90 - angle)) : ivec2(slope(angle - 180), slope(270 - angle));
+    bool has_both = has(IBP);
+    [[unroll]] for (int i = 0; i < 4; i++) {
+        if (steep || has_both) {
+            int from = (offset.y + i + 1) * slopes.x;
+            rows[i] = along_edge(0, (from >> 6) + offset.x, taps_at(from), last);
+        }
+        if (!steep || has_both) {
+            int from = (offset.x + i + 1) * slopes.y;
+            columns_[i] = along_edge(1, (from >> 6) + offset.y, taps_at(from), last);
+        }
+    }
+    if (!has_both) return steep ? rows : transpose(columns_);
+    // The closer edge counts more.
+    mat4 own = steep ? rows : columns_, other = steep ? transpose(columns_) : transpose(rows);
+    ivec2 at = steep ? offset : offset.yx, shifts = steep ? ivec2(w, h) >> 5 : ivec2(h, w) >> 5;
+    vec4 along = vec4((at.x + ivec4(0, 1, 2, 3) >> shifts.x) + 1);
+    float rise = float(slope(90 - max(steep ? angle : 270 - angle, 39)));
+    [[unroll]] for (int i = 0; i < 4; i++) {
+        vec4 rises = rise * along;
+        vec4 part = rises / (rises + 64.0 * float((at.y + i >> shifts.y) + 1));
+        own[i] = mix(other[i], own[i], part);
+    }
+    return steep ? own : transpose(own);
+}
+
+// Predicts 4x4 samples of `block`.
+mat4 predicted_unit(ivec2 offset) {
+    mat4 result;
+    if (STAGE == COMPARE && kind == DIRECTIONAL) {
+        int angle = int(block.direction);
+        [[unroll]] for (int i = 0; i < 4; i++) {
+            if (angle == 90) result[i][0] = float(edge(0, offset.x + i));
+            if (angle == 180) result[i] = vec4(edge(1, offset.y + i));
+        }
+        if (angle == 180) return result;
+        if (angle == 90) {
+            vec4 row = vec4(result[0][0], result[1][0], result[2][0], result[3][0]);
+            return mat4(row, row, row, row);
+        }
+        result = directional_unit(offset);
+        [[unroll]] for (int i = 0; i < 4; i++) result[i] = floor(result[i] + 0.5);
+        return result;
+    }
+    [[dont_unroll]] for (int k = 0; k < 16; k++) {
+        result[k >> 2][k & 3] = float(intraSample(offset.x + (k & 3), offset.y + (k >> 2)));
+    }
+    return result;
+}
+
 // Predicts `block`. Returns the cost of its residual, which is in `values` then.
 float predicted_cost() {
     uint id = lane();
@@ -177,13 +273,11 @@ float predicted_cost() {
     ivec2 size = ivec2(w, h), units = size / 4;
     own_energy = 0.0;
     for (int i = int(id); i < units.x * units.y; i += int(LANES)) {
-        ivec2 offset = 4 * ivec2(i % units.x, i / units.x);
+        ivec2 offset = 4 * ivec2(i & units.x - 1, i >> log2W - 2);
+        mat4 prediction = predicted_unit(offset);
         vec4 residual[4];
-        [[dont_unroll]] for (int k = 0; k < 16; k++) {
-            residual[k >> 2][k & 3] = float(intraSample(offset.x + (k & 3), offset.y + (k >> 2)));
-        }
         [[unroll]] for (int y = 0; y < 4; y++) {
-            residual[y] = source_row(planeIndex, ivec2(x0, y0) + offset + ivec2(0, y)) - residual[y];
+            residual[y] = source_row(planeIndex, ivec2(x0, y0) + offset + ivec2(0, y)) - prediction[y];
         }
         store_unit(size, offset, residual);
     }

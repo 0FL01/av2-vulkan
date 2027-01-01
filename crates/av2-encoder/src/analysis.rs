@@ -381,10 +381,6 @@ impl Hasher for Mixer {
 
 pub type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Mixer>>;
 
-/// The best trees for blocks (`true`) and for squares that may be divided, by the blocks of the
-/// superblock before them
-type Cache = HashMap<(bool, Area, Vec<Cell>), Best>;
-
 /// What is known about the areas of a superblock, which are reached in many ways
 #[derive(Clone, Default)]
 pub struct Known {
@@ -392,6 +388,8 @@ pub struct Known {
     pub planned: Option<Planned>,
     /// Whether a device looked at the areas of an inter frame
     pub has_plan: bool,
+    /// The only way to predict the superblock, if little moves in it
+    pub still: Option<Vectors>,
     /// The best trees, with the blocks of the superblock before them, their cost and samples
     trees: HashMap<(Area, Vec<Cell>), Best>,
     /// How areas were divided when they were reached first
@@ -418,6 +416,11 @@ pub struct Known {
 impl Known {
     pub fn planned(planned: Planned) -> Self {
         Self { planned: Some(planned), ..Self::default() }
+    }
+
+    /// For a superblock that has only one way to predict it
+    pub fn still(vectors: Vectors, planned: Planned) -> Self {
+        Self { has_plan: true, still: Some(vectors), ..Self::planned(planned) }
     }
 
     /// The same for each way to divide a superblock that is worth a trial, so that these can be
@@ -573,6 +576,8 @@ pub struct Source<'a> {
     pub planes: &'a [Plane],
     /// See [`av2_gpu::PlanPicture::id`]
     pub id: u64,
+    /// The picture that it was coded from
+    pub source: &'a [Plane; 3],
     /// How many pictures later than the reference this one is shown
     pub distance: i32,
 }
@@ -1066,9 +1071,7 @@ impl<'a> Analysis<'a> {
 
     fn superblock(&self, state: &mut State, known: &mut Known, at: (usize, usize)) -> (f32, Tree) {
         if let Some(planned) = known.planned.take() {
-            // Without other ways, it gets to each area once.
-            let mut cache = planned.has_choice().then(Cache::default);
-            let found = self.planned(state, known, &planned, &mut cache, f32::INFINITY);
+            let found = self.planned(state, known, &planned, f32::INFINITY);
             return found.expect("there is no limit");
         }
         let starts: Vec<_> = self.inter.map_or(Vec::new(), |inter| {
@@ -1084,20 +1087,18 @@ impl<'a> Analysis<'a> {
         state: &mut State,
         known: &mut Known,
         planned: &Planned,
-        cache: &mut Option<Cache>,
         limit: f32,
     ) -> Option<(f32, Tree)> {
         let lambda = self.quant.lambda;
-        let (is_block, (at, size)) = match planned {
-            Planned::Block(area, ..) => (true, *area),
-            Planned::Best(area, _) => (false, *area),
+        let (at, size) = match planned {
+            Planned::Block(area, ..) | Planned::Best(area, _) => *area,
             Planned::Parts(size, partition, bits, parts) => {
                 let (mut cost, mut trees) = (bits * lambda, Vec::new());
                 for part in parts {
                     if cost >= limit {
                         return None;
                     }
-                    let (more, tree) = self.planned(state, known, part, cache, limit - cost)?;
+                    let (more, tree) = self.planned(state, known, part, limit - cost)?;
                     cost += more;
                     trees.push(tree);
                 }
@@ -1107,13 +1108,6 @@ impl<'a> Analysis<'a> {
                 ));
             }
         };
-        let blocks = cache.as_ref().map_or(Vec::new(), |_| state.field.blocks(at));
-        let key = (is_block, (at, size), blocks);
-        if let Some((cost, tree, samples)) = cache.as_ref().and_then(|cache| cache.get(&key)) {
-            paste(&mut state.planes, at, size, samples);
-            state.store(tree);
-            return Some((*cost, tree.clone()));
-        }
         let count = state.count();
         let found = match planned {
             Planned::Best(_, ways) => {
@@ -1121,7 +1115,7 @@ impl<'a> Analysis<'a> {
                 for way in ways {
                     state.forget(count, at, size);
                     let limit = best.as_ref().map_or(limit, |best| best.0);
-                    let Some((cost, tree)) = self.planned(state, known, way, cache, limit) else {
+                    let Some((cost, tree)) = self.planned(state, known, way, limit) else {
                         continue;
                     };
                     if cost < limit {
@@ -1164,9 +1158,6 @@ impl<'a> Analysis<'a> {
         if matches!(planned, Planned::Block(..)) {
             state.forget(count, at, size);
             state.store(&found.1);
-        }
-        if let Some(cache) = cache {
-            cache.insert(key, (found.0, found.1.clone(), copy(&state.planes, at, size)));
         }
         Some(found)
     }
@@ -1496,6 +1487,9 @@ impl<'a> Analysis<'a> {
         let has_both = (1..count).any(|reference| is_past(reference) != is_past(0));
         let reference_bits = ReferenceBits::new(around, count, has_both, inter.has_tip);
         let find = |refs: [i8; 2]| candidates.find((at.1 / 4, at.0 / 4), size, refs);
+        if let Some(vectors) = &known.still {
+            return self.still_block(inter, (at, size), vectors, &reference_bits, find);
+        }
         let has_plan = known.has_plan;
         let Known {
             searches, pairs, tips, trials, finals, rough, fits, kinds, warps: models, ..
@@ -1665,6 +1659,35 @@ impl<'a> Analysis<'a> {
             best.trial = trial.clone();
         }
         best
+    }
+
+    /// Codes a block with the only vectors that are worth it.
+    fn still_block(
+        &self,
+        inter: &Inter,
+        area: Area,
+        vectors: &Vectors,
+        reference_bits: &ReferenceBits,
+        find: impl Fn([i8; 2]) -> Vec<[Mv; 2]>,
+    ) -> Block {
+        // Not each vector can be coded from those around it.
+        let distance = |found: &Vectors| {
+            let parts = found.mvs.iter().flatten().zip(vectors.mvs.iter().flatten());
+            parts.map(|(a, b)| a.abs_diff(*b)).sum::<u32>()
+        };
+        let options = motion::options(vectors, inter.step, find);
+        let (motion, vectors, bits) = options
+            .into_iter()
+            .min_by(|a, b| distance(&a.1).cmp(&distance(&b.1)).then(a.2.total_cmp(&b.2)))
+            .expect("there are candidates");
+        let base = match vectors.refs {
+            [TIP, _] => reference_bits.tip(),
+            [a, -1] => reference_bits.single(a as usize),
+            [a, b] => reference_bits.pair([a as usize, b as usize]),
+        };
+        let trial = self.with_vectors(inter, area, &vectors, (0.0, None), f32::INFINITY, false);
+        let cost = trial.cost + self.quant.lambda * (base + bits);
+        Block { cost, vectors, motion, trial }
     }
 
     /// Codes a block with inter prediction. `luma` is the sum of transformed differences, and the

@@ -59,6 +59,8 @@ layout(std430, binding = 4) readonly buffer Numbers {
     float intra_bits; // besides the coefficients
     float intra_most; // compared to the cost of motion
     float divided_bits; // the fewest that it takes to divide an area
+    float still_bits;   // what the error of a superblock without movement is worth at most
+    int closest[2];     // the references of the interpolation
 };
 // For each superblock, area and reference
 layout(std430, binding = 5) buffer Vectors { Found found[]; };
@@ -80,6 +82,18 @@ layout(std430, binding = 11) buffer Groups { uvec4 groups[]; };
 
 // For each 8x8 luma samples, the vectors of the interpolation to its two references
 layout(std430, binding = 12) readonly buffer TipVectors { ivec2 tip_vectors[]; };
+
+// First how many superblocks are not still, or ALL. After that these, and for each superblock 0 if it is
+// not still, or 1 more than the best reference for it.
+#ifdef WRITES_STILL
+layout(std430, binding = 16) buffer Still { uvec2 still[]; };
+#else
+layout(std430, binding = 16) readonly buffer Still { uvec2 still[]; };
+#endif
+const uint ALL = 0xffffffffu;
+// For each superblock and reference without the interpolation, which 8x8 samples are the same in the
+// source of the reference: a bit for each. Only if still[0].y is not 0
+layout(std430, binding = 17) readonly buffer Fixed { uvec2 fixed_cells[]; };
 
 const uint LIST_COLUMNS = 64;
 
@@ -115,8 +129,37 @@ float difference_bits(ivec2 d) {
     return sum == 0 ? 1.0 : 4.0 + 2.5 * log2(float(sum));
 }
 
+// The superblock with a number among those that are not still. False if there are not so many
+bool get_moving(uint number, out uint superblock) {
+    superblock = number;
+    if (still[0].x == ALL) return true;
+    if (number >= still[0].x) return false;
+    superblock = still[1 + number].x;
+    return true;
+}
+
 int found_at(uint superblock, uint area, uint reference) {
     return int((superblock * area_count + area) * reference_count + reference);
+}
+
+bool is_fixed_in(uint superblock, uvec2 cells, int reference) {
+    uvec2 known = fixed_cells[superblock * (reference_count - has_tip) + reference];
+    return (known & cells) == cells;
+}
+
+// Whether nothing moves in an area between the source of a reference and that of the picture. Then no
+// search is needed: what differs is what coding has changed.
+bool is_fixed(uint superblock, uint area, int reference) {
+    if (still[0].y == 0) return false;
+    uvec4 v = uvec4(areas[area].x, areas[area].x >> 8, areas[area].x >> 16, areas[area].x >> 24) & 255;
+    v /= 8;
+    uint row = ((1u << v.z) - 1) << v.x;
+    uvec2 cells = uvec2(0);
+    for (uint y = v.y; y < v.y + v.w; y++) cells[y / 4] |= row << (8 * (y % 4));
+    if (has_tip == 1 && reference == reference_count - 1) {
+        return is_fixed_in(superblock, cells, closest[0]) && is_fixed_in(superblock, cells, closest[1]);
+    }
+    return is_fixed_in(superblock, cells, reference);
 }
 
 // Whether no division of the area around this one can be better than the whole
@@ -281,19 +324,35 @@ vec4 samples_at(PlaneLayout p, ivec2 at) {
 // are exact here, and faster to multiply than integers.
 vec4 unit[4];
 
-// A row of a unit after the horizontal filter, from packed samples of 8 bits that begin 3 to the
+// A row of a unit after the horizontal filter, from packed samples of 8 bits that begin 2 to the
 // left: 64 times the difference to 128.
 vec4 filtered_row(uint first_sample, int a, int b) {
     uint word = first_sample / 4, bit = 8 * (first_sample & 3);
-    uvec4 w = uvec4(samples[word], samples[word + 1], samples[word + 2], samples[word + 3]);
+    uvec3 w = uvec3(samples[word], samples[word + 1], samples[word + 2]);
     // As signed numbers, because not all devices multiply signed and unsigned ones
     w ^= 0x80808080u;
-    uint x = joined(w.x, w.y, bit), y = joined(w.y, w.z, bit), z = joined(w.z, w.w, bit);
+    uint x = joined(w.x, w.y, bit), y = joined(w.y, w.z, bit), z = w.z >> bit;
     return vec4(
         dotPacked4x8EXT(a, int(x)) + dotPacked4x8EXT(b, int(y)),
         dotPacked4x8EXT(a, int(joined(x, y, 8))) + dotPacked4x8EXT(b, int(joined(y, z, 8))),
         dotPacked4x8EXT(a, int(joined(x, y, 16))) + dotPacked4x8EXT(b, int(joined(y, z, 16))),
         dotPacked4x8EXT(a, int(joined(x, y, 24))) + dotPacked4x8EXT(b, int(joined(y, z, 24))));
+}
+
+// The same with 16 bits for each sample
+vec4 filtered_wide_row(uint first_sample, vec4 a, vec2 b) {
+    uint word = first_sample >> 1;
+    uvec4 v = uvec4(samples[word], samples[word + 1], samples[word + 2], samples[word + 3]);
+    uint last = samples[word + 4];
+    if ((first_sample & 1) == 1) {
+        v = v >> 16 | uvec4(v.yzw, last) << 16;
+        last >>= 16;
+    }
+    vec4 s = vec4(v.x & 0xffff, v.x >> 16, v.y & 0xffff, v.y >> 16);
+    vec4 t = vec4(v.z & 0xffff, v.z >> 16, v.w & 0xffff, v.w >> 16);
+    float u = float(last & 0xffff);
+    return floor((a.x * s + a.y * vec4(s.yzw, t.x) + a.z * vec4(s.zw, t.xy) + a.w * vec4(s.w, t.xyz)
+        + b.x * t + b.y * vec4(t.yzw, u) + 4.0) / 8.0);
 }
 
 // Predicts a unit. `position` is in units of 1/16 sample.
@@ -305,40 +364,35 @@ void predict_unit(PlaneLayout p, ivec2 position, int filter_set) {
         [[unroll]] for (int y = 0; y < 4; y++) unit[y] = samples_at(p, at + ivec2(0, y));
         return;
     }
+    // The first and the last of the 8 taps are always 0.
+    vec4 rows[9];
     int index = 2 * (filter_set * 16 + phase.x);
-    vec4 rows[11];
-    uint first_sample = p.offset + (at.y - 3) * p.stride + at.x - 3;
-    if (BIT_DEPTH == 8) {
-        // Without the rounding between the two filters
-        int a = int(PACKED_TAPS[index]), b = int(PACKED_TAPS[index + 1]);
-        [[unroll]] for (int y = 0; y < 11; y++) {
-            rows[y] = filtered_row(first_sample + y * p.stride, a, b);
+    uint first_sample = p.offset + (at.y - 2) * p.stride + at.x - 2;
+    uint both[2] = {PACKED_TAPS[index], PACKED_TAPS[index + 1]};
+    int a = int(joined(both[0], both[1], 8)), b = int(both[1] >> 8);
+    vec4 wide = vec4(TAPS[index].yzw, TAPS[index + 1].x);
+    vec2 wide_end = TAPS[index + 1].yz;
+    // Without the rounding between the two filters for 8 bits
+    #define FILTERED(y) (BIT_DEPTH == 8 ? filtered_row(first_sample + (y) * p.stride, a, b) \
+        : filtered_wide_row(first_sample + (y) * p.stride, wide, wide_end))
+    [[unroll]] for (int y = 2; y < 6; y++) rows[y] = FILTERED(y);
+    float scale = BIT_DEPTH == 8 ? 1.0 / 64.0 : 1.0 / 16.0;
+    float offset = BIT_DEPTH == 8 ? 128.5 : 0.5, most = float((1 << BIT_DEPTH) - 1);
+    if (phase.y == 0) {
+        [[unroll]] for (int y = 0; y < 4; y++) {
+            unit[y] = clamp(floor(rows[y + 2] * scale + offset), 0.0, most);
         }
-    } else {
-        vec4 a = TAPS[index], b = TAPS[index + 1];
-        [[unroll]] for (int y = 0; y < 11; y++) {
-            uint from = first_sample + y * p.stride, word = from >> 1;
-            uvec4 v = uvec4(samples[word], samples[word + 1], samples[word + 2], samples[word + 3]);
-            uvec2 w = uvec2(samples[word + 4], samples[word + 5]);
-            if ((from & 1) == 1) {
-                v = v >> 16 | uvec4(v.yzw, w.x) << 16;
-                w = w >> 16 | uvec2(w.y, 0) << 16;
-            }
-            vec4 s = vec4(v.x & 0xffff, v.x >> 16, v.y & 0xffff, v.y >> 16);
-            vec4 t = vec4(v.z & 0xffff, v.z >> 16, v.w & 0xffff, v.w >> 16);
-            vec4 u = vec4(w.x & 0xffff, w.x >> 16, w.y & 0xffff, 0);
-            rows[y] = floor((a.x * s + a.y * vec4(s.yzw, t.x) + a.z * vec4(s.zw, t.xy)
-                + a.w * vec4(s.w, t.xyz) + b.x * t + b.y * vec4(t.yzw, u.x)
-                + b.z * vec4(t.zw, u.xy) + b.w * vec4(t.w, u.xyz) + 4.0) / 8.0);
-        }
+        return;
+    }
+    [[unroll]] for (int y = 0; y < 9; y++) {
+        if (y < 2 || y >= 6) rows[y] = FILTERED(y);
     }
     index = 2 * (filter_set * 16 + phase.y);
-    vec4 a = TAPS[index], b = TAPS[index + 1];
-    float scale = BIT_DEPTH == 8 ? 1.0 / 8192.0 : 1.0 / 2048.0;
-    float offset = BIT_DEPTH == 8 ? 128.5 : 0.5, most = float((1 << BIT_DEPTH) - 1);
+    vec4 first_taps = vec4(TAPS[index].yzw, TAPS[index + 1].x) / 128.0;
+    vec2 last_taps = TAPS[index + 1].yz / 128.0;
     [[unroll]] for (int y = 0; y < 4; y++) {
-        vec4 sum = a.x * rows[y] + a.y * rows[y + 1] + a.z * rows[y + 2] + a.w * rows[y + 3]
-            + b.x * rows[y + 4] + b.y * rows[y + 5] + b.z * rows[y + 6] + b.w * rows[y + 7];
+        vec4 sum = first_taps.x * rows[y] + first_taps.y * rows[y + 1] + first_taps.z * rows[y + 2]
+            + first_taps.w * rows[y + 3] + last_taps.x * rows[y + 4] + last_taps.y * rows[y + 5];
         unit[y] = clamp(floor(sum * scale + offset), 0.0, most);
     }
 }

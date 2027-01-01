@@ -64,9 +64,9 @@ void fix_other(uint reference, ivec2 mv) {
     barrier();
     ivec2 units = area.zw / 4;
     PlaneLayout source = layouts[0], picture = layouts[3 * (reference + 1)];
-    int base = slot() * int(LANES) * 8;
+    int base = slot() * int(LANES) * 8, row_bits = findMSB(units.x);
     for (int i = lane(); i < units.x * units.y; i += int(LANES)) {
-        ivec2 at = area.xy + 4 * ivec2(i % units.x, i / units.x);
+        ivec2 at = area.xy + 4 * ivec2(i & units.x - 1, i >> row_bits);
         predict_unit(picture, at * 16 + 2 * mv.yx, 0);
         [[unroll]] for (int y = 0; y < 4; y++) {
             ivec4 v = ivec4(2.0 * samples_at(source, at + ivec2(0, y)) - unit[y]);
@@ -109,13 +109,15 @@ void evaluate(int count, uint reference, int kind) {
     ivec2 units = area.zw / 4;
     // Areas that are not small only need every other unit.
     bool skips = units.x > 1 && units.x * units.y >= 16;
-    int items = units.x * units.y * count / (skips ? 2 : 1);
+    int in_each = units.x * units.y >> (skips ? 1 : 0), items = in_each * count;
+    int row_bits = findMSB(units.x), each_bits = findMSB(in_each);
     PlaneLayout source = layouts[0], picture = layouts[3 * (reference + 1)];
     for (int i = lane(); i < items; i += int(LANES)) {
-        int which = i % count, c = i / count;
+        // Invocations next to each other have the same candidate, and so the same filters.
+        int which = i >> each_bits, c = i & in_each - 1;
         // Like a chessboard
-        if (skips) c = 2 * c + (2 * c / units.x & 1);
-        ivec2 at = area.xy + 4 * ivec2(c % units.x, c / units.x);
+        if (skips) c = 2 * c + (2 * c >> row_bits & 1);
+        ivec2 at = area.xy + 4 * ivec2(c & units.x - 1, c >> row_bits);
         ivec2 mv = candidate(which, picture, kind == SAMPLES);
         if (kind != SAMPLES) [[unroll]] for (int y = 0; y < 4; y++) {
             if (PAIRS == 1) {
@@ -173,10 +175,10 @@ const int STEPS = 5, COARSE_STEPS = 2;
 const int DISTANCES[STEPS] = {16, 8, 8, 4, 0};
 const int ROUNDS[STEPS] = {3, 6, 1, 1, 1};
 
-// Finds the best vector around some, and leaves it in `best`. For one reference, `best_error` is
+// Finds the best vector around some, and leaves it in `best`. If it `is_known_`, it is the first one. For one reference, `best_error` is
 // its squared error. Nothing is left to do if `is_found`. There is one place in the shader that
 // evaluates candidates, because compilers copy all functions to where they are called.
-void find(uint reference, int step, bool is_found) {
+void find(uint reference, int step, bool is_found, bool is_known_) {
     PlaneLayout picture = layouts[3 * (reference + 1)];
     is_start = true;
     int round = 0;
@@ -241,7 +243,7 @@ void find(uint reference, int step, bool is_found) {
         } else {
             is_start = false;
         }
-        is_found = step >= STEPS;
+        is_found = step >= STEPS || is_known_;
     }
 }
 
@@ -265,6 +267,7 @@ void main() {
             mvs[i] = unpack_mv(found[found_at(superblock, index, both[i])].mv);
         }
     }
+    bool is_known_ = false;
     [[dont_unroll]] for (int side = PAIRS == 1 ? 1 : 0; side >= 0; side--) {
         if (PAIRS == 1) {
             fix_other(references[1 - side], mvs[1 - side]);
@@ -275,8 +278,13 @@ void main() {
             // interpolation there is little movement left.
             bool is_tip = has_tip == 1 && references[0] == reference_count - 1;
             if (area.z != area.w || is_tip && area.z < 64) first_step = COARSE_STEPS + 1;
+            is_known_ = has_item && is_fixed(superblock, index, references[0]);
+            if (is_known_) {
+                starts_near = ivec2[3](ivec2(0), ivec2(0), ivec2(0));
+                first_step = COARSE_STEPS + 1;
+            }
         }
-        find(references[side], first_step, !has_item);
+        find(references[side], first_step, !has_item, is_known_);
         mvs[side] = best;
     }
     if (!has_item || lane() != 0) return;
