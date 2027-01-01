@@ -5,8 +5,8 @@ It targets the [AV2 v1.0.0 specification](https://av2.aomedia.org/). The decoder
 came first. The encoder uses its parser and its reconstruction.
 
 **Status: early work. It decodes key frames and inter frames, on the CPU or with all
-sample work on the GPU. There is a C library, a demo player (`av2play`) and a VLC module
-patch; speed is still to be worked on.**
+sample work on the GPU. There is a C library, a demo player (`av2play`) and a VLC 3
+plugin; speed is still to be worked on.**
 
 | Part | State |
 | --- | --- |
@@ -36,7 +36,7 @@ scaled references, and all prediction tools for inter blocks.
 - `crates/av2-player`: `av2play`, a minimal windowed player (winit + Vulkan swapchain,
   zero-copy shared GPU device by default).
 - `crates/av2-encoder`: the encoder (`av2enc`), see docs/encoder.md.
-- `contrib/vlc-av2`: a VLC codec module patch, modeled on VLC's dav1d module.
+- [`contrib/vlc-av2`](contrib/vlc-av2/README.md): external VLC 3 CPU playback plugin for raw OBU and IVF (native Linux and Flatpak).
 - `contrib/ffmpeg-av2`: FFmpeg `FFCodec` decoder (`libav2dec.c`, zero-copy
   `AVBufferRef` + packed 8-bit) and encoder (`libav2enc.c`) wrappers, plus a
   TU-framed `av2obu` demuxer/muxer patch for FFmpeg 7.1.
@@ -127,12 +127,11 @@ docs/encoder.md.
   `--gpu <name>`, Space to pause/resume, `.`/Right to step one frame while paused,
   Left/Home to seek to the previous keyframe/start, `R` to restart, `S` to save the
   current frame as PPM, `F`/`F11` to toggle fullscreen, and Q/Esc to quit.
-- `contrib/vlc-av2/` has a VLC codec module (`av2.c`) and `contrib/ffmpeg-av2/` has an
-  FFmpeg decoder wrapper (`libav2dec.c`) plus `ffmpeg-7.1-av2.patch` and
-  `build-ffmpeg.sh`. Both support 8/10/12-bit layouts, preserve PTS, CICP color
-  metadata, and SAR, and reuse the Vulkan context via `av2_decoder_flush`.
-  `tools/check-contrib.sh` syntax-checks both plugins and runs a C linkage smoke test
-  against `libav2`; `libav2dec.c` is also built and verified bit-exact inside FFmpeg 7.1.
+- [VLC 3](contrib/vlc-av2/README.md): `contrib/vlc-av2/bundle.sh` builds a Flathub VLC
+  extension; `contrib/vlc-av2/build.sh` builds a standalone native plugin. Both use the CPU.
+  The FFmpeg decoder in `contrib/ffmpeg-av2/` can also use Vulkan. `tools/check-contrib.sh`
+  builds the VLC module when the VLC 3 SDK is available, syntax-checks the FFmpeg wrappers
+  and runs a C linkage smoke test against an existing `libav2` build.
 
 ## Performance
 

@@ -5,97 +5,13 @@ CC="${CC:-gcc}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-# 1. Syntax-check VLC plugin against minimal stub headers.
-mkdir -p "$tmp/vlc"
-cat > "$tmp/vlc/vlc_common.h" <<'EOF'
-#ifndef VLC_COMMON_H
-#define VLC_COMMON_H
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <string.h>
-typedef uint32_t vlc_fourcc_t;
-typedef int64_t vlc_tick_t;
-typedef struct vlc_object_t { int unused; } vlc_object_t;
-#define VLC_TICK_INVALID INT64_MIN
-#define VLC_FOURCC(a,b,c,d) ((vlc_fourcc_t)(a) | ((vlc_fourcc_t)(b)<<8) | ((vlc_fourcc_t)(c)<<16) | ((vlc_fourcc_t)(d)<<24))
-#define VLC_CODEC_GREY VLC_FOURCC('G','R','E','Y')
-#define VLC_CODEC_GREY_10L VLC_FOURCC('G','0','L','1')
-#define VLC_CODEC_GREY_12L VLC_FOURCC('G','2','L','1')
-#define VLC_CODEC_I420 VLC_FOURCC('I','4','2','0')
-#define VLC_CODEC_I420_10L VLC_FOURCC('I','0','L','1')
-#define VLC_CODEC_I420_12L VLC_FOURCC('I','2','L','2')
-#define VLC_CODEC_I422 VLC_FOURCC('I','4','2','2')
-#define VLC_CODEC_I422_10L VLC_FOURCC('I','2','L','1')
-#define VLC_CODEC_I422_12L VLC_FOURCC('I','2','L','3')
-#define VLC_CODEC_I444 VLC_FOURCC('I','4','4','4')
-#define VLC_CODEC_I444_10L VLC_FOURCC('I','4','L','1')
-#define VLC_CODEC_I444_12L VLC_FOURCC('I','4','L','2')
-#define VLC_SUCCESS 0
-#define VLC_EGENERIC -1
-#define VLC_ENOMEM -2
-#define unlikely(x) (x)
-#define N_(x) (x)
-static inline void msg_Warn(void *o, const char *fmt, ...) { (void)o; (void)fmt; }
-static inline void msg_Err(void *o, const char *fmt, ...) { (void)o; (void)fmt; }
-static inline void *vlc_obj_malloc(vlc_object_t *o, size_t n) { (void)o; (void)n; return NULL; }
-static inline bool var_InheritBool(vlc_object_t *o, const char *name) { (void)o; (void)name; return false; }
-#endif
-EOF
-cat > "$tmp/vlc/vlc_plugin.h" <<'EOF'
-#ifndef VLC_PLUGIN_H
-#define VLC_PLUGIN_H
-#define SUBCAT_INPUT_VCODEC 1
-#define vlc_module_begin() static void vlc_stub_mod(void) {
-#define set_shortname(x) (void)(x);
-#define set_description(x) (void)(x);
-#define set_capability(x, y) (void)(x); (void)(y);
-#define set_callbacks(a, b) (void)(a); (void)(b);
-#define set_subcategory(x) (void)(x);
-#define add_bool(a, b, c, d) (void)(a); (void)(b); (void)(c); (void)(d);
-#define vlc_module_end() (void)vlc_stub_mod; }
-#endif
-EOF
-cat > "$tmp/vlc/vlc_codec.h" <<'EOF'
-#ifndef VLC_CODEC_H
-#define VLC_CODEC_H
-#include <vlc_common.h>
-#define VLCDEC_SUCCESS 0
-#define VLCDEC_EGENERIC -1
-#define VLCDEC_ECRITICAL -2
-#define BLOCK_FLAG_CORRUPTED 1
-#define BLOCK_FLAG_END_OF_SEQUENCE 2
-enum { COLOR_PRIMARIES_UNDEF, COLOR_PRIMARIES_BT601_525, COLOR_PRIMARIES_BT601_625, COLOR_PRIMARIES_BT709, COLOR_PRIMARIES_BT2020 };
-enum { TRANSFER_FUNC_UNDEF, TRANSFER_FUNC_SRGB, TRANSFER_FUNC_BT709, TRANSFER_FUNC_SMPTE_ST2084, TRANSFER_FUNC_HLG };
-enum { COLOR_SPACE_UNDEF, COLOR_SPACE_BT601, COLOR_SPACE_BT709, COLOR_SPACE_BT2020 };
-enum { COLOR_RANGE_UNDEF, COLOR_RANGE_LIMITED, COLOR_RANGE_FULL };
-typedef struct {
-    vlc_fourcc_t i_chroma;
-    unsigned i_width, i_height;
-    unsigned i_visible_width, i_visible_height;
-    unsigned i_sar_num, i_sar_den;
-    unsigned i_frame_rate, i_frame_rate_base;
-    int primaries, transfer, space, color_range;
-} video_format_t;
-typedef struct { vlc_fourcc_t i_codec; video_format_t video; } es_format_t;
-typedef struct { uint8_t *p_pixels; ptrdiff_t i_pitch; } plane_t;
-typedef struct { plane_t p[3]; bool b_progressive; vlc_tick_t date; } picture_t;
-typedef struct { const uint8_t *p_buffer; size_t i_buffer; uint32_t i_flags; vlc_tick_t i_pts; vlc_tick_t i_dts; } block_t;
-typedef struct decoder_t {
-    const es_format_t *fmt_in;
-    es_format_t fmt_out;
-    void *p_sys;
-    int (*pf_decode)(struct decoder_t *, block_t *);
-    void (*pf_flush)(struct decoder_t *);
-} decoder_t;
-static inline void block_Release(block_t *b) { (void)b; }
-static inline int decoder_UpdateVideoFormat(decoder_t *d) { (void)d; return 0; }
-static inline picture_t *decoder_NewPicture(decoder_t *d) { (void)d; return NULL; }
-static inline void decoder_QueueVideo(decoder_t *d, picture_t *p) { (void)d; (void)p; }
-#endif
-EOF
-"$CC" -std=c11 -Wall -Wextra -Werror -fsyntax-only -I crates/av2-ffi/include -I "$tmp/vlc" contrib/vlc-av2/av2.c
-echo "vlc plugin syntax check: OK"
+# 1. Build the real VLC 3 plugin when the development headers are installed.
+if pkg-config --exists 'vlc-plugin >= 3' 'vlc-plugin < 4'; then
+    bash contrib/vlc-av2/build.sh
+    echo "VLC plugin build: OK"
+else
+    echo "VLC 3 SDK not found; skipping plugin build (see contrib/vlc-av2/README.md)"
+fi
 
 # 2. Syntax-check FFmpeg decoder and encoder plugins against minimal stub headers.
 mkdir -p "$tmp/ff/libavutil"
