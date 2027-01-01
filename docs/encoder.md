@@ -198,6 +198,8 @@ time 4.7 instead of 3.3 pictures per second, for 0.5 to 0.8% more data:
 - The first search compares squared errors of bytes: in the small picture, and then around the best
   vector of that and around no movement in the whole one.
 - Only squares search with large steps. Other areas start from the vectors of those around them.
+- The last steps to quarters and eighths of a sample are one vector, where a parabola through the
+  errors around the best one has its minimum. This saves another 7 to 10 ms for 0.02% more data.
 - Intra modes of inter frames start with DC. The others follow where that is not much too expensive.
 
 What did not help: skipping the areas that are no squares where a square and its quarters have very

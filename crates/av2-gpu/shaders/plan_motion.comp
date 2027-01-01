@@ -35,17 +35,20 @@ uint chosen_numbers;
 bool is_start; // the first three numbers are `starts_near`, and the others no movement
 ivec2 starts_near[3];
 ivec2 middle;
-int apart; // the distance to the vectors around `middle`
+int apart; // the distance to the vectors around `middle`, or 0 for only `fitted`
+ivec2 fitted;
 
 ivec2 best;
 float best_cost;
 float best_error;
+float best_sum;
 
 ivec2 numbered(int i, PlaneLayout p, bool is_whole) {
     ivec2 mv = middle + apart * AROUND[i];
     if (is_start) {
         mv = i == 0 ? starts_near[0] : i == 1 ? starts_near[1] : i == 2 ? starts_near[2] : middle;
     }
+    if (apart == 0) mv = fitted;
     mv = limited(mv, p);
     return is_whole ? mv & ~7 : mv;
 }
@@ -156,6 +159,7 @@ bool choose(int count, PlaneLayout picture, int kind) {
         if (cost < best_cost) {
             best_cost = cost;
             best = mv;
+            best_sum = float(sums[slot() * MOST + i]);
             best_error = float(errors[slot() * MOST + i]);
             is_better = true;
         }
@@ -165,9 +169,9 @@ bool choose(int count, PlaneLayout picture, int kind) {
 
 // The distances between the vectors that are tried, and how often. The first steps compare
 // samples, and the others transformed differences of the four nearest vectors.
-const int STEPS = 6, COARSE_STEPS = 2;
-const int DISTANCES[STEPS] = {16, 8, 8, 4, 2, 1};
-const int ROUNDS[STEPS] = {3, 6, 1, 1, 1, 1};
+const int STEPS = 5, COARSE_STEPS = 2;
+const int DISTANCES[STEPS] = {16, 8, 8, 4, 0};
+const int ROUNDS[STEPS] = {3, 6, 1, 1, 1};
 
 // Finds the best vector around some, and leaves it in `best`. For one reference, `best_error` is
 // its squared error. Nothing is left to do if `is_found`. There is one place in the shader that
@@ -193,7 +197,7 @@ void find(uint reference, int step, bool is_found) {
         }
         // The first steps only try whole samples, which need no filter.
         bool is_exact = step >= COARSE_STEPS;
-        int most = is_found ? 0 : is_start || is_exact ? 4 : 8, count = 0;
+        int most = is_found ? 0 : is_start ? 4 : DISTANCES[step] == 0 ? 1 : is_exact ? 4 : 8, count = 0;
         middle = best;
         apart = DISTANCES[step];
         chosen_numbers = 0;
@@ -212,7 +216,20 @@ void find(uint reference, int step, bool is_found) {
         evaluate(count, reference, kind);
         if (is_found) continue;
         if (is_start) best_cost = 1e30;
+        float middle_sum = best_sum;
         bool is_better = choose(count, picture, kind);
+        if (is_exact && !is_start && apart > 0) {
+            // The costs on both sides of the middle tell where the best vector between them is.
+            fitted = best;
+            if (count == 4) {
+                int first_sum = slot() * MOST;
+                vec2 before_ = vec2(sums[first_sum + 2], sums[first_sum]);
+                vec2 after = vec2(sums[first_sum + 3], sums[first_sum + 1]);
+                vec2 bend = max(before_ + after - 2.0 * middle_sum, vec2(1.0));
+                vec2 moved = clamp(0.5 * float(apart) * (before_ - after) / bend, -float(apart), float(apart));
+                fitted = ivec2(floor((vec2(middle) + moved) / float(mv_step) + 0.5)) * mv_step;
+            }
+        }
         round = is_start ? 0 : round + 1;
         before = center;
         if (!is_start && (!is_better || round == ROUNDS[step])) {
@@ -224,7 +241,7 @@ void find(uint reference, int step, bool is_found) {
         } else {
             is_start = false;
         }
-        is_found = step >= STEPS || !is_start && DISTANCES[step] < mv_step;
+        is_found = step >= STEPS;
     }
 }
 
